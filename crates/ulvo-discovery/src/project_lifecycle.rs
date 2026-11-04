@@ -1752,12 +1752,11 @@ impl ProjectOrchestrator {
 
                     // Check active system processes referencing environment path
                     if is_quiescent {
-                        if let Ok(sys_pids) = ulvo_adapters::check_active_processes_for_env(&path) {
-                            if !sys_pids.is_empty() {
-                                is_quiescent = false;
-                                active_pids = sys_pids;
-                                state = EnvironmentLifecycleState::Executing;
-                            }
+                        let sys_pids = ulvo_adapters::check_active_processes_for_env(&path)?;
+                        if !sys_pids.is_empty() {
+                            is_quiescent = false;
+                            active_pids = sys_pids;
+                            state = EnvironmentLifecycleState::Executing;
                         }
                     }
 
@@ -1790,10 +1789,7 @@ impl ProjectOrchestrator {
                     let has_scripts = path.join("Scripts").join("python.exe").is_file();
 
                     if has_cfg || has_lock || has_scripts {
-                        let mut active_pids = Vec::new();
-                        if let Ok(sys_pids) = ulvo_adapters::check_active_processes_for_env(&path) {
-                            active_pids = sys_pids;
-                        }
+                        let active_pids = ulvo_adapters::check_active_processes_for_env(&path)?;
                         let is_quiescent = active_pids.is_empty();
                         if is_quiescent {
                             aborted_count += 1;

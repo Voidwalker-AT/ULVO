@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use ulvo_core::migration::*;
 use ulvo_core::ProjectManifest;
 use crate::{
@@ -448,26 +447,67 @@ pub fn check_active_processes_for_env(env_path: &Path) -> Result<Vec<u32>, Strin
         }
     }
 
-    // Supplementary check via PowerShell CIM query passing path via environment variable
+    // Command-line references are not visible to the native image-path scan.
+    // Keep the supplementary CIM check, but never wait indefinitely or interpret
+    // an incomplete inspection as evidence that an environment is unused.
     let script = "$t = $env:ULVO_TARGET_ENV; if ($t) { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and (($_.ExecutablePath -and $_.ExecutablePath.ToLower().Contains($t)) -or ($_.CommandLine -and $_.CommandLine.ToLower().Contains($t))) } | Select-Object -ExpandProperty ProcessId }";
-    if let Ok(output) = Command::new("powershell")
-        .args(&["-NoProfile", "-Command", script])
-        .env("ULVO_TARGET_ENV", &canon_env)
-        .output()
-    {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if let Ok(pid) = line.trim().parse::<u32>() {
-                    if pid != std::process::id() && !matching_pids.contains(&pid) {
-                        matching_pids.push(pid);
-                    }
-                }
-            }
+    let powershell = crate::windows_root()?.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let text = crate::run_bounded_with_env(
+        &powershell, &["-NoProfile", "-NonInteractive", "-Command", script],
+        &[("ULVO_TARGET_ENV", &canon_env)], std::time::Duration::from_secs(5),
+    ).map_err(|e| format!("environment process inspection incomplete: {e}"))?;
+    for pid in parse_process_ids(&text)? {
+        if pid != std::process::id() && !matching_pids.contains(&pid) {
+            matching_pids.push(pid);
         }
     }
 
     Ok(matching_pids)
+}
+
+fn parse_process_ids(text: &str) -> Result<Vec<u32>, String> {
+    if text.len() >= 65_536 { return Err("environment process inspection output exceeded capture bound".into()); }
+    text.lines().filter(|line| !line.trim().is_empty()).map(|line| {
+        line.trim().parse::<u32>().map_err(|_| "environment process inspection returned invalid PID output".into())
+    }).collect()
+}
+
+#[cfg(test)]
+mod process_output_tests {
+    use super::parse_process_ids;
+
+    #[test]
+    fn incomplete_or_malformed_process_output_is_not_quiescence() {
+        assert_eq!(parse_process_ids("\r\n 12\r\n34\n").unwrap(), vec![12, 34]);
+        assert!(parse_process_ids("\n").unwrap().is_empty());
+        assert!(parse_process_ids("Access denied").is_err());
+        assert!(parse_process_ids("12\nERROR\n").is_err());
+        assert!(parse_process_ids(&"1".repeat(65_536)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_probe_failure_is_reported_not_an_empty_pid_list() {
+        // Invalid environment values fail before any CIM subprocess can launch.
+        assert!(super::check_active_processes_for_env(std::path::Path::new("invalid\0path")).is_err());
+    }
+
+    #[test]
+    fn waiting_child() {
+        if std::env::var_os("ULVO_PROCESS_TEST_WAIT").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn process_deadline_does_not_report_partial_success() {
+        let result = crate::run_bounded_with_env(
+            &std::env::current_exe().unwrap(),
+            &["--exact", "migration_ops::process_output_tests::waiting_child"],
+            &[("ULVO_PROCESS_TEST_WAIT", "1")], std::time::Duration::from_millis(50),
+        );
+        assert!(result.unwrap_err().contains("timeout"));
+    }
 }
 
 /// Check if any files in the environment are actively locked
@@ -648,8 +688,8 @@ pub fn check_retirement_gates(
     });
 
     // Gate E: Active Process Liveness Check
-    let active_pids = check_active_processes_for_env(env_path).unwrap_or_default();
-    let gate_e_passed = active_pids.is_empty();
+    let process_check = check_active_processes_for_env(env_path);
+    let gate_e_passed = matches!(&process_check, Ok(pids) if pids.is_empty());
     gates.push(VerificationGateReport {
         gate_id: "GATE_E".into(),
         name: "Active Process Liveness Check".into(),
@@ -657,7 +697,10 @@ pub fn check_retirement_gates(
         message: if gate_e_passed {
             "Zero active processes executing from or referencing this environment".into()
         } else {
-            format!("Found {} active process(es) using this environment: {:?}", active_pids.len(), active_pids)
+            match process_check {
+                Ok(pids) => format!("Found {} active process(es) using this environment: {:?}", pids.len(), pids),
+                Err(error) => error,
+            }
         },
     });
 
