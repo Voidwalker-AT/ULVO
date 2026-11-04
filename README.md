@@ -1,5 +1,8 @@
 # ULVO v1.2.0-beta.1
 
+Contributor navigation: [maintained tests and development](CONTRIBUTING.md) and
+[historical artifact catalog](docs/HISTORICAL_ARTIFACTS.md).
+
 **Windows 11 x64 Early Access · GitHub Pre-release candidate**
 
 ULVO coordinates development runtimes, toolchains, native package managers and

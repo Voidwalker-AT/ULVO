@@ -1,7 +1,21 @@
-# Tauri + React + Typescript
+# ULVO desktop development
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+This is the existing Tauri control center with a React/TypeScript frontend and
+shared Rust services. The application requires Windows WebView2 for native GUI
+execution. It is optional for CLI use; this maintenance pass does not redesign it.
 
-## Recommended IDE Setup
+With already provisioned, locked frontend dependencies, run from this directory:
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+```text
+npm run test:adoption
+npm run build
+```
+
+The first command covers synthetic IPC/SSR behavior; the second checks TypeScript
+and produces the frontend assets. Neither proves native window behavior. Rust
+workspace tests include the desktop crate; native GUI acceptance remains a separate
+owned-window workflow. Do not install or upgrade dependencies implicitly.
+
+See [contributor/test entrypoints](../../CONTRIBUTING.md),
+[architecture](../../docs/ARCHITECTURE.md), and
+[historical artifact catalog](../../docs/HISTORICAL_ARTIFACTS.md).
