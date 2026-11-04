@@ -1,9 +1,10 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use ulvo_core::VaultRegistry;
+mod daily;
 
 #[derive(Parser)]
-#[command(name = "ulvo", version, about = "ULVO — Universal Language & Virtual Environment Orchestrator")]
+#[command(name = "ulvo", version, about = "ULVO — Universal Language & Virtual Environment Orchestrator", after_help = "Daily use:\n  ulvo info\n  ulvo env\n  ulvo run -- python script.py\n  ulvo ls\n\nUse an explicit project path to override current-project discovery. No agent is needed.")]
 struct Cli {
     #[arg(long, global = true)]
     json: bool,
@@ -12,21 +13,30 @@ struct Cli {
     #[arg(long, global = true)]
     config_root: Option<PathBuf>,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Concise local status and getting-started guidance; no discovery scan
+    Status,
+    /// List recorded projects without scanning or updating the registry
+    Ls,
+    /// Inspect the nearest project, or an explicit project directory
+    Info { project_path: Option<PathBuf> },
+    /// List environments with active ULVO-owned process/lease records
+    Ps,
     /// Offline first-run setup; no downloads or project migration are implied
     Setup { #[command(subcommand)] command: SetupCommands },
     /// Bounded structured operation diagnostics
-    Logs { #[command(subcommand)] command: LogCommands },
+    Logs { #[command(subcommand)] command: Option<LogCommands> },
     /// Plan or explicitly apply reversible metadata repair
     Repair {
         #[arg(long, conflicts_with = "apply")] plan: bool,
         #[arg(long, requires = "plan")] backup: Option<PathBuf>,
         #[arg(long)] apply: Option<String>,
     },
+    #[command(visible_alias = "tools")]
     Inventory {
         #[arg(long)]
         all_backends: bool,
@@ -51,9 +61,10 @@ enum Commands {
         subcommand: ProjectCommands,
     },
     /// Run a command inside an ephemeral or managed ULVO project environment
+    #[command(allow_missing_positional = true)]
     Run {
         /// Project directory path
-        project_path: PathBuf,
+        project_path: Option<PathBuf>,
         /// Keep the environment after execution rather than reclaiming it (default: false, ephemeral)
         #[arg(long)]
         keep_env: bool,
@@ -67,7 +78,7 @@ enum Commands {
     /// Environment lifecycle management commands
     Env {
         #[command(subcommand)]
-        subcommand: EnvCommands,
+        subcommand: Option<EnvCommands>,
     },
     /// Automated workspace-wide Python virtual-environment migration system
     Migrate {
@@ -409,6 +420,7 @@ enum EnvCommands {
         project_path: PathBuf,
     },
     /// Comprehensive audit of all materialized environments in the ULVO vault
+    #[command(visible_alias = "ls")]
     Audit,
     /// Safely prune and reclaim all inactive, orphaned, and aborted environments in the ULVO vault
     Prune {
@@ -492,7 +504,29 @@ fn run(cli: Cli) -> Result<i32, String> {
     // Startup-only process configuration, never User/Machine environment state.
     std::env::set_var("ULVO_VAULT_ROOT", &paths.vault_root);
     std::env::set_var("ULVO_CONFIG_ROOT", &paths.config_root);
-    match cli.command {
+    let command = match cli.command.unwrap_or(Commands::Status) {
+        Commands::Info { project_path } => Commands::Inspect {
+            project_path: daily::project_path(&paths.vault_root, project_path.as_deref())?,
+        },
+        Commands::Env { subcommand: None } => {
+            // uv python find normally persists interpreter/cache metadata even
+            // for status. The daily inspection must stay offline and avoid that
+            // write. These settings affect this CLI process only, never the GUI
+            // or subsequent project execution in another invocation.
+            std::env::set_var("UV_NO_CACHE", "true");
+            std::env::set_var("UV_OFFLINE", "true");
+            std::env::set_var("UV_PYTHON_DOWNLOADS", "never");
+            Commands::Env { subcommand: Some(EnvCommands::Status {
+                project_path: daily::project_path(&paths.vault_root, None)?,
+            }) }
+        },
+        other => other,
+    };
+    match command {
+        Commands::Status => daily::status(&paths.vault_root, cli.json),
+        Commands::Ls => daily::list(&paths.vault_root, cli.json),
+        Commands::Ps => daily::processes(&paths.vault_root, cli.json),
+        Commands::Info { .. } => unreachable!("info normalized above"),
         Commands::Repair { plan, backup, apply } => {
             let repair = ulvo_services::RepairService::new(paths.config_root, paths.vault_root);
             let result = if let Some(id) = apply { repair.apply(&id)? } else if plan { repair.plan(backup)? } else { return Err("select --plan or --apply <approved-plan-id>".into()); };
@@ -513,7 +547,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         }
         Commands::Logs { command } => {
             let logs = ulvo_services::DiagnosticStore::new(paths.config_root);
-            match command {
+            match command.unwrap_or(LogCommands::List) {
                 LogCommands::List => println!("{}", serde_json::to_string_pretty(&logs.list()?).map_err(|e| e.to_string())?),
                 LogCommands::Show { operation_id } => println!("{}", serde_json::to_string_pretty(&logs.show(&operation_id)?).map_err(|e| e.to_string())?),
                 LogCommands::Export { destination } => { logs.export(&destination)?; println!("Diagnostic export written"); }
@@ -1140,6 +1174,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         }
         Commands::Run { project_path, keep_env, reclaim: _, command } => {
             let vault_path = ulvo_discovery::resolve_vault_root(None)?;
+            let project_path = daily::project_path(&vault_path, project_path.as_deref())?;
             let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path)?;
             let exec_res = orchestrator.run_structured(&project_path, &command, keep_env)?;
             if cli.json {
@@ -1218,7 +1253,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         Commands::Env { subcommand } => {
             let vault_path = ulvo_discovery::resolve_vault_root(None)?;
             let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path)?;
-            match subcommand {
+            match subcommand.expect("environment default normalized above") {
                 EnvCommands::Status { project_path } => {
                     let result = orchestrator.status(&project_path)?;
                     if cli.json {
@@ -1847,10 +1882,13 @@ fn run(cli: Cli) -> Result<i32, String> {
 fn main() {
     let cli = Cli::parse();
     let json = cli.json;
+    // Inspections must not create diagnostic directories or add events merely
+    // because they were invoked. Execution and explicit management keep logging.
+    let inspection = daily::is_inspection(cli.command.as_ref());
     let log_root = ulvo_adapters::resolve_paths(cli.vault_root.as_deref(), cli.config_root.as_deref()).ok().map(|p| p.config_root);
     if let Some(root) = &log_root { ulvo_services::install_crash_handler(root.clone(), "cli"); }
     let outcome = run(cli);
-    if let Some(root) = log_root {
+    if let Some(root) = log_root.filter(|_| !inspection) {
         let (classification, message) = match &outcome {
             Ok(0) => ("VERIFIED", "CLI operation completed".to_string()),
             Ok(code) => ("FAILED", format!("CLI operation exited with code {code}")),
@@ -2844,5 +2882,22 @@ mod tests {
         let text = serde_json::to_string(&model).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["host_backend"], "wsl");
+    }
+
+    #[test]
+    fn daily_parser_preserves_command_arguments_and_legacy_forms() {
+        for args in [vec!["ulvo", "run", "--", "python", "-c", "print(1)"],
+            vec!["ulvo", "run", "project space Ω", "--", "python", "-c", "print(1)"],
+            vec!["ulvo", "run", "project", "python", "-V"]] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            let Some(Commands::Run { project_path, command, .. }) = cli.command else { panic!("run not parsed"); };
+            assert_eq!(command[0], "python", "{args:?}");
+            assert_eq!(project_path.is_none(), args[2] == "--");
+        }
+        for args in [vec!["ulvo"], vec!["ulvo", "env"], vec!["ulvo", "env", "ls"],
+            vec!["ulvo", "tools", "--json"], vec!["ulvo", "logs"], vec!["ulvo", "ls"], vec!["ulvo", "info"], vec!["ulvo", "ps"]] {
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["ulvo", "run"]).is_err());
     }
 }
