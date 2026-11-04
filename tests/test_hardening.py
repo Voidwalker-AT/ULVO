@@ -13,8 +13,13 @@ ROOT = repository_root(__file__)
 
 
 class HardeningTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # New fixtures are ignored test output, not additional historical proof.
+        guarded_path(ROOT, 'tests/tmp').mkdir(exist_ok=True)
+
     def test_relocated_root_and_missing_sentinel(self):
-        base = fresh_directory(ROOT, f'docs/evidence/hardening-20261016/relocated-{uuid.uuid4().hex}')
+        base = fresh_directory(ROOT, f'tests/tmp/relocated-{uuid.uuid4().hex}')
         for part in ('tests', '.git'):
             guarded_path(ROOT, base / part).mkdir()
         write_new(ROOT, base / 'Cargo.toml', (ROOT / 'Cargo.toml').read_text())
@@ -31,7 +36,7 @@ class HardeningTests(unittest.TestCase):
             guarded_path(ROOT, 'docs/../outside.txt')
 
     def test_link_and_collision_rejected(self):
-        out = fresh_directory(ROOT, f'docs/evidence/hardening-20261016/guard-case-{uuid.uuid4().hex}')
+        out = fresh_directory(ROOT, f'tests/tmp/guard-case-{uuid.uuid4().hex}')
         write_new(ROOT, out / 'file.txt', 'preserve')
         with self.assertRaises(FileExistsError):
             write_new(ROOT, out / 'file.txt', 'overwrite')
@@ -57,12 +62,41 @@ class HardeningTests(unittest.TestCase):
             self.assertNotIn('/mnt/e/Workspace/Active/ULVO', text)
         self.assertNotIn("'--verify'", (ROOT / 'tests/validate.py').read_text())
 
-    def test_report_dependency_table_matches_lock(self):
+    def test_historical_report_dependency_table_matches_its_lock(self):
         report = (ROOT / 'docs/PHASE0_IMPLEMENTATION_REPORT.md').read_text()
-        packages = tomllib.loads((ROOT / 'Cargo.lock').read_text())['package']
+        # The immutable Phase 0 report describes this recorded source revision,
+        # not today's seven-crate/Tauri lock. Keep every original row assertion.
+        revision = 'ba94498505305a0e8e2d022f1fdb6edb7ea6b0f9'
+        lock = subprocess.check_output(['git', '-C', str(ROOT), 'show',
+                                        f'{revision}:Cargo.lock'], text=True)
+        packages = tomllib.loads(lock)['package']
         for p in packages:
             self.assertIn(f'| {p["name"]} | {p["version"]} |', report)
         self.assertIn('`docs/evidence/13-git-review.txt`', report)
+
+    def test_guard_rejects_wrong_workspace_members(self):
+        base = fresh_directory(ROOT, f'tests/tmp/wrong-workspace-{uuid.uuid4().hex}')
+        for part in ('tests', '.git'):
+            guarded_path(ROOT, base / part).mkdir()
+        write_new(ROOT, base / 'Cargo.toml', '[workspace]\nmembers=[]\n')
+        write_new(ROOT, base / 'Cargo.lock', '')
+        write_new(ROOT, base / 'tests/helper.py', '')
+        with self.assertRaisesRegex(RuntimeError, 'expected ULVO workspace'):
+            repository_root(base / 'tests/helper.py')
+
+    def test_current_workspace_packages_and_registry_checksums_match_lock(self):
+        manifest = tomllib.loads((ROOT / 'Cargo.toml').read_text())
+        packages = tomllib.loads((ROOT / 'Cargo.lock').read_text())['package']
+        for member in manifest['workspace']['members']:
+            package = tomllib.loads((ROOT / member / 'Cargo.toml').read_text())['package']
+            version = package['version']
+            if isinstance(version, dict) and version.get('workspace'):
+                version = manifest['workspace']['package']['version']
+            self.assertTrue(any(p['name'] == package['name'] and p['version'] == version
+                                and 'source' not in p for p in packages), member)
+        for package in packages:
+            if package.get('source', '').startswith('registry+'):
+                self.assertRegex(package.get('checksum', ''), r'^[a-f0-9]{64}$')
 
 
 if __name__ == '__main__':

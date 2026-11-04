@@ -1,13 +1,26 @@
+[CmdletBinding()]
+param([string]$VaultRoot)
 $ErrorActionPreference = "Stop"
-
-$env:CARGO_HOME = "E:\Workspace\Active\ULVO\vault\runtimes\rust\cargo"
-$env:RUSTUP_HOME = "E:\Workspace\Active\ULVO\vault\runtimes\rust\rustup"
-$env:PATH = "E:\Workspace\Active\ULVO\vault\runtimes\rust\cargo\bin;E:\Workspace\Active\ULVO\vault\toolchains\msys2\ucrt64\bin;C:\msys64\ucrt64\bin;$($env:PATH)"
-
-$cargoExe = "E:\Workspace\Active\ULVO\vault\runtimes\rust\cargo\bin\cargo.exe"
+$root = Split-Path -Parent $PSScriptRoot
+if (!$VaultRoot) { $VaultRoot = Join-Path $root 'vault' }
+$VaultRoot = [IO.Path]::GetFullPath($VaultRoot)
+$env:CARGO_HOME = Join-Path $VaultRoot 'runtimes/rust/cargo'
+$env:RUSTUP_HOME = Join-Path $VaultRoot 'runtimes/rust/rustup'
+$cargoBin = Join-Path $env:CARGO_HOME 'bin'
+$nativeBin = Join-Path $VaultRoot 'toolchains/msys2/ucrt64/bin'
+$env:PATH = "$cargoBin;$nativeBin;$($env:PATH)"
+$cargoExe = Join-Path $cargoBin 'cargo.exe'
+if (!(Test-Path -LiteralPath $cargoExe -PathType Leaf)) {
+    throw 'Managed Cargo is unavailable. Select an existing -VaultRoot; this runner never installs dependencies.'
+}
 Write-Host "Running all workspace unit tests..." -ForegroundColor Cyan
-& $cargoExe test --workspace
-if ($LASTEXITCODE -ne 0) {
-    throw "Cargo workspace tests failed with exit code $LASTEXITCODE"
+Push-Location -LiteralPath $root
+try {
+    & $cargoExe test --offline --locked --workspace
+    if ($LASTEXITCODE -ne 0) {
+        throw "Cargo workspace tests failed with exit code $LASTEXITCODE"
+    }
+} finally {
+    Pop-Location
 }
 Write-Host "All workspace unit tests passed cleanly." -ForegroundColor Green

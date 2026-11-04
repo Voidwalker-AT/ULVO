@@ -26,9 +26,10 @@ def repository_root(script):
         if not (root / name).exists():
             raise RuntimeError('repository sentinels missing')
     manifest = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))
-    if set(manifest.get('workspace', {}).get('members', [])) != {
-        f'crates/ulvo-{part}' for part in ('core', 'adapters', 'discovery', 'cli')
-    }:
+    expected = {f'crates/ulvo-{part}' for part in
+                ('core', 'adapters', 'discovery', 'services', 'agent', 'cli')}
+    expected.add('apps/ulvo-desktop/src-tauri')
+    if set(manifest.get('workspace', {}).get('members', [])) != expected:
         raise RuntimeError('not the expected ULVO workspace')
     return root
 
