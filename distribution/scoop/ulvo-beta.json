@@ -1,0 +1,14 @@
+{
+  "version": "1.2.0-beta.1",
+  "description": "Windows development environment orchestrator (early access; legal review pending)",
+  "homepage": "https://github.com/Voidwalker-AT/ULVO",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Voidwalker-AT/ULVO/releases/download/v1.2.0-beta.1/ulvo-v1.2.0-beta.1-windows-x64-portable.zip",
+      "hash": "5a79658c8098ea82cc72d7090d7f14ec67ef64f074c4c1511e88de35da2fc3a3"
+    }
+  },
+  "bin": "bin/ulvo.exe",
+  "notes": "PREPARED ONLY. This published beta is immutable and has pending native notice review. Not a stable release. Do not publish this manifest until the release owner accepts redistribution. Keep the vault outside the package directory so package upgrades/uninstall do not remove it. Desktop remains optional and requires WebView2. No install script or background service is run."
+}

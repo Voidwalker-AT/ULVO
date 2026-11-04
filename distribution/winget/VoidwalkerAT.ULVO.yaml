@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.9.0.schema.json
+{
+  "PackageIdentifier": "VoidwalkerAT.ULVO",
+  "PackageVersion": "1.2.0-beta.1",
+  "PackageLocale": "en-US",
+  "Publisher": "Voidwalker-AT",
+  "PackageName": "ULVO",
+  "License": "MIT",
+  "ShortDescription": "Windows development environment orchestrator (early access)",
+  "PackageUrl": "https://github.com/Voidwalker-AT/ULVO",
+  "LicenseUrl": "https://github.com/Voidwalker-AT/ULVO/blob/92dc8713d8a27a01183f0aa8fb13e1c83ad04833/LICENSE",
+  "Moniker": "ulvo",
+  "MinimumOSVersion": "10.0.22000.0",
+  "InstallerType": "zip",
+  "NestedInstallerType": "portable",
+  "NestedInstallerFiles": [
+    {
+      "RelativeFilePath": "bin/ulvo.exe",
+      "PortableCommandAlias": "ulvo"
+    }
+  ],
+  "Installers": [
+    {
+      "Architecture": "x64",
+      "InstallerUrl": "https://github.com/Voidwalker-AT/ULVO/releases/download/v1.2.0-beta.1/ulvo-v1.2.0-beta.1-windows-x64-portable.zip",
+      "InstallerSha256": "5A79658C8098EA82CC72D7090D7F14EC67EF64F074C4C1511E88DE35DA2FC3A3"
+    }
+  ],
+  "ManifestType": "singleton",
+  "ManifestVersion": "1.9.0"
+}

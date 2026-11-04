@@ -1,5 +1,10 @@
 # ULVO Command-Line Interface Reference
 
+The CLI modernization branch adds [daily-use defaults and aliases](CLI_DAILY.md).
+See the [source-derived command inventory](CLI_COMMAND_INVENTORY.md) for the full
+command tree and command classifications. These development changes are not in
+the immutable published beta.1 binary. Legacy forms below remain available.
+
 The `ulvo` binary is a Windows-native command-line tool (`x86_64-pc-windows-gnu`) providing read-only toolchain discovery, project manifest inspection, vault registry management, and workspace storage intelligence.
 
 `ulvo storage report <path>` audits the explicit directory. Logical bytes, unique file allocation, and observed volume free-space delta are distinct measurements; an unlinked-file allocation estimate is not a guarantee of reclaimed volume space. Project registry concurrency conflicts require reloading and retrying the operation. See [hardening and recovery limits](WORKSTATION_HARDENING.md).
