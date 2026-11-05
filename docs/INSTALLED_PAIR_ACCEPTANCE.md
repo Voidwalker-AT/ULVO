@@ -4,7 +4,9 @@
 workflow into maintained source. Its helpers use specific names, including
 `Invoke-UlvoCliAcceptance`. Before invoking an executable it audits every helper
 with `Get-Command -All`: exactly one function from this script must resolve, and
-the CLI helper must expose the expected parameters. Built-in aliases remain intact.
+the CLI helper must expose the expected parameters. The audit does not dispatch
+other helpers before proving their identities; its own function object is invoked
+directly so a shadowing alias is rejected too. Built-in aliases remain intact.
 
 The script preserves raw stdout/stderr and actual native exit codes. Unexpected
 native exits throw with their exit code attached; the top-level script propagates
@@ -37,7 +39,9 @@ Run the regression with:
 
 Separate fresh runs with `-InjectCollision` and `-UnexpectedExit` respectively
 verify pre-invocation refusal of a new test-owned alias and exact exit-code 2
-propagation. The collision alias exists only in its negative-control process;
+propagation. `-CollisionHelper Get-UlvoAcceptancePathKey` and
+`-CollisionHelper Assert-UlvoAcceptanceCommandResolution` exercise the other
+pre-invocation guard boundaries. The collision alias exists only in its negative-control process;
 the built-in `cli` alias is never removed or changed. Direct executable baselines
 must independently match captured version stdout and invalid-command stderr.
 The regression also verifies simultaneous stdout/stderr and exit 7 through an

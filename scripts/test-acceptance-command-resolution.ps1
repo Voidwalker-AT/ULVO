@@ -7,7 +7,9 @@ observed, never changed. -InjectCollision creates only a new process-local alias
 for the new helper name and requires the audit to reject it before invocation.
 #>
 param([string]$AcceptanceScript,[string]$Installation,[string]$EvidenceDirectory,
-    [string]$PythonExecutable,[switch]$InjectCollision,[switch]$UnexpectedExit)
+    [string]$PythonExecutable,[switch]$InjectCollision,[switch]$UnexpectedExit,
+    [ValidateSet('Invoke-UlvoCliAcceptance','Get-UlvoAcceptancePathKey','Assert-UlvoAcceptanceCommandResolution')]
+    [string]$CollisionHelper='Invoke-UlvoCliAcceptance')
 $ErrorActionPreference='Stop'
 # Complete standard module autoload before taking the alias baseline. Importing
 # these modules may add their aliases; the harness must preserve the resulting
@@ -23,13 +25,14 @@ $script:UlvoAcceptanceExecutable=Join-Path $Installation 'bin/ulvo.exe'
 if($InjectCollision){
     # This new alias exists only in this negative-control process. cli and other
     # built-in aliases are not modified, removed, or executed.
-    New-Alias -Name Invoke-UlvoCliAcceptance -Value Clear-Item -Scope Script
+    if(Get-Alias -Name $CollisionHelper -ErrorAction SilentlyContinue){throw 'Never replace a pre-existing alias in the regression'}
+    New-Alias -Name $CollisionHelper -Value Clear-Item -Scope Script
     try{
-        [void](Assert-UlvoAcceptanceCommandResolution -ReportPath (Join-Path $EvidenceDirectory 'collision-audit.json'))
+        [void](& (Get-Command Assert-UlvoAcceptanceCommandResolution -CommandType Function) -ReportPath (Join-Path $EvidenceDirectory 'collision-audit.json'))
         throw 'Negative control was not detected'
     }catch{
         if($_.Exception.Message -notlike 'Acceptance helper command collision/binding failure:*'){throw}
-        @{passed=$true;injected_alias_rejected=$true;executable_invoked=$false;clear_item_invoked=$false}|
+        @{passed=$true;collision_helper=$CollisionHelper;injected_alias_rejected=$true;executable_invoked=$false;clear_item_invoked=$false}|
             ConvertTo-Json|Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'result.json') -Encoding utf8
         exit 0
     }

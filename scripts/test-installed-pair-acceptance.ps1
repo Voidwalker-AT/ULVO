@@ -86,8 +86,10 @@ function Assert-UlvoAcceptanceCommandResolution([string]$ReportPath){
     foreach($name in $names){
         $all=@(Get-Command -Name $name -All -ErrorAction SilentlyContinue)
         $audit+=@{name=$name;resolutions=@($all|Select-Object Name,CommandType,Source,Definition);function_files=@($all|Where-Object {$_.CommandType -eq 'Function'}|ForEach-Object {$_.ScriptBlock.File})}
+        # Do not call another helper while its command identity is still being
+        # audited. A shadowed path helper must never be dispatched by this guard.
         if($all.Count -ne 1 -or $all[0].CommandType -ne 'Function' -or
-            (Get-UlvoAcceptancePathKey $all[0].ScriptBlock.File) -cne (Get-UlvoAcceptancePathKey $script:UlvoAcceptanceScript)){$bad+=$name}
+            [IO.Path]::GetFullPath($all[0].ScriptBlock.File) -ine [IO.Path]::GetFullPath($script:UlvoAcceptanceScript)){$bad+=$name}
     }
     $parameters=(Get-Command Invoke-UlvoCliAcceptance -CommandType Function).Parameters
     foreach($name in @('Label','Words','Cwd','Expected','Json')){if(!$parameters.ContainsKey($name)){$bad+='missing-parameter-'+$name}}
@@ -96,6 +98,9 @@ function Assert-UlvoAcceptanceCommandResolution([string]$ReportPath){
     return $true
 }
 if($LibraryOnly){return}
+# Invoke the known function object, so an alias for the guard is also detected
+# by the audit instead of being dispatched. Audit before any helper invocation.
+[void](& (Get-Command Assert-UlvoAcceptanceCommandResolution -CommandType Function))
 # Audit precedes any executable invocation. Do not overwrite earlier evidence.
 if(Test-Path -LiteralPath $Output){throw 'Use a fresh acceptance output directory'}
 $repoRoot=Split-Path $PSScriptRoot -Parent
@@ -109,7 +114,7 @@ if($Fixture){
 
 try{
     if(!(Test-Path -LiteralPath $Output)){[void](New-Item -ItemType Directory -Path $Output)}
-    [void](Assert-UlvoAcceptanceCommandResolution -ReportPath (Join-Path $Output 'command-resolution.json'))
+    [void](& (Get-Command Assert-UlvoAcceptanceCommandResolution -CommandType Function) -ReportPath (Join-Path $Output 'command-resolution.json'))
     if($ValidateOnly){
         $words=@('-B','-c','import sys,json; print(json.dumps(sys.argv[1:]))','space path Ω 开发','trailing\','embedded"quote')
         $value=Invoke-UlvoNativeAcceptance -Label 'argument-quoting-preflight' -Executable $Python -Words $words -Cwd $Root -Json
