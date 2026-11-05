@@ -14,24 +14,31 @@ fn agent_child() {
 }
 
 #[test]
+#[cfg(windows)]
 fn idle_client_does_not_block_status_and_shutdown() {
-    let root = std::env::temp_dir().join(format!("ulvo_transport_{}", std::process::id()));
+    let install = std::env::temp_dir().join(format!("ulvo_transport_{}", std::process::id()));
+    let root = install.join("vault");
+    fs::create_dir_all(install.join("bin")).unwrap();
     fs::create_dir_all(&root).unwrap();
+    // Execute the test server from the same trusted installed layout that
+    // production clients verify; never weaken executable checks for tests.
+    let executable = install.join("bin/ulvo-agent.exe");
+    fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let mut child = ChildGuard(Command::new(std::env::current_exe().unwrap())
+    let mut child = ChildGuard(Command::new(&executable)
         .args(["--exact", "agent_child", "--test-threads=1"])
         .env("ULVO_TRANSPORT_TEST_ROOT", &root)
         .env("ULVO_TRANSPORT_TEST_PORT", port.to_string())
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !root.join("agent.port").exists() && Instant::now() < deadline {
+    while !root.join("agent.instance.json").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(root.join("agent.port").exists(), "agent startup deadline exceeded");
-    let mut duplicate = ChildGuard(Command::new(std::env::current_exe().unwrap())
+    assert!(root.join("agent.instance.json").exists(), "agent startup deadline exceeded");
+    let mut duplicate = ChildGuard(Command::new(&executable)
         .args(["--exact", "agent_child", "--test-threads=1"])
         .env("ULVO_TRANSPORT_TEST_ROOT", &root)
         .env("ULVO_TRANSPORT_TEST_PORT", "0")

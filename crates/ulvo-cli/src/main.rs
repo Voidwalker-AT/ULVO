@@ -2130,13 +2130,15 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
                 ui::json(serde_json::to_string_pretty(&diag).map_err(|e| e.to_string())?);
             } else {
                 ui::heading("ULVO Background Agent Diagnostics:");
-                ui::activity("Status",diag.is_running);
+                if diag.is_running { ui::activity("Status",true); }
+                else { ui::field("Status", "Unknown (unverified)"); }
                 ui::field("PID", format!("{}", diag.pid.map(|p| p.to_string()).unwrap_or_else(|| "None".to_string())));
                 ui::field("Port", format!("{} (file: {})", diag.port, if diag.port_exists { "present" } else { "missing" }));
                 ui::field("PID File", format!("{} (present: {})", diag.pid_path, diag.pid_exists));
                 ui::field("Port File", format!("{}", diag.port_path));
                 ui::field("Token File", format!("{} (present: {})", diag.token_path, diag.token_exists));
-                ui::field("Active Leases", format!("{}", diag.active_leases));
+                if diag.is_running { ui::field("Active Leases", diag.active_leases); }
+                else { ui::field("Active Leases", "Unknown (unverified)"); }
                 ui::field("Diagnostic Info", format!("{}", diag.message));
             }
             Ok(0)
@@ -2162,8 +2164,12 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
             }
         }
         AgentCommands::Restart => {
-            let _ = svc.agent().stop_daemon();
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // A verified live instance must complete shutdown before restart.
+            // If state is uncertain, ensure_running checks the server lock and
+            // refuses duplication; a dead instance can recover its publication.
+            if svc.agent().get_diagnostics().is_running {
+                svc.agent().stop_daemon()?;
+            }
             match svc.agent().ensure_running() {
                 Ok(pid) => {
                     if cli_json {
@@ -2184,15 +2190,9 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
             }
         }
         AgentCommands::Reconcile => {
-            let res = svc.agent().send_request(ulvo_services::AgentAction::ReconcileLeases)
-                .or_else(|_| {
-                    ui::line(format!("Agent daemon not running; running reconciliation in-process..."));
-                    svc.agent().run_reconciliation_cycle().map(|data| ulvo_services::AgentResponse {
-                        success: true,
-                        message: "In-process reconciliation complete".into(),
-                        data: Some(data),
-                    })
-                })?;
+            // Authentication/ownership failure must not authorize a local
+            // reclamation fallback against a different or uncertain instance.
+            let res = svc.agent().send_request(ulvo_services::AgentAction::ReconcileLeases)?;
             if cli_json {
                 ui::json(serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
             } else {
@@ -2219,7 +2219,7 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
                     } else {
                         ui::heading(format!("ULVO Agent stop: {}", e));
                     }
-                    Ok(0)
+                    Ok(1)
                 }
             }
         }

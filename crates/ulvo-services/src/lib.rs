@@ -15,6 +15,7 @@ pub mod adoption;
 pub mod projects;
 pub mod storage;
 pub mod agent_ipc;
+mod agent_process;
 pub mod build_governance;
 pub mod watch_supervisor;
 
