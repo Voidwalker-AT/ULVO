@@ -330,12 +330,13 @@ fn get_agent_diagnostics(state: State<'_, DesktopState>) -> Result<AgentDiagnost
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let resolved = ulvo_adapters::resolve_paths(None, None);
-    let configuration_error = resolved.as_ref().err().cloned();
-    let paths = resolved.unwrap_or_else(|_| {
-        let config = ulvo_adapters::user_data_root().expect("Windows user data folder unavailable");
-        ulvo_adapters::ResolvedPaths { vault_root: config.join("vault"), config_root: config, source: "configuration_error".into(), workspace_roots: vec![] }
+    // A failed configured root must never become an unrelated writable vault.
+    // Resolve before constructing services, logging, watchers or agent clients.
+    let paths = ulvo_adapters::resolve_paths(None, None).unwrap_or_else(|error| {
+        eprintln!("ULVO configuration error: {error}");
+        std::process::exit(2);
     });
+    let configuration_error = None;
     let default_vault = paths.vault_root.clone();
     install_crash_handler(paths.config_root.clone(), "gui");
     let configured = configuration_error.is_none() && SetupService::new(paths).status().map(|s| s.configured).unwrap_or(false);

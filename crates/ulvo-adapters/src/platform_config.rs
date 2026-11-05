@@ -100,25 +100,37 @@ pub fn resolve_paths_in(explicit: Option<&Path>, environment: Option<&Path>, con
         serde_json::from_str(&crate::bounded_read(&settings)?).map_err(|e| format!("invalid user preferences: {e}"))?
     } else { BootstrapPreferences::default() };
     let mut source = "user_default";
-    // Per-install preferences and a proven existing adjacent vault preserve
-    // older installations. Never inspect arbitrary CWD ancestors.
+    // Preserve installed layouts, then the standard Cargo target/{debug,release}
+    // layout. Only explicit installation metadata or a proven registry selects
+    // an installation; never inspect arbitrary CWD ancestors or create a vault.
     if !settings.exists() {
-        if let Some(install) = exe.and_then(Path::parent).and_then(Path::parent) {
+        let installed_root = exe.and_then(Path::parent).and_then(Path::parent);
+        let development_root = exe.and_then(Path::parent).filter(|profile|
+            matches!(profile.file_name().and_then(|s| s.to_str()), Some("debug" | "release")))
+            .and_then(Path::parent).filter(|target| target.file_name().is_some_and(|s| s == "target"))
+            .and_then(Path::parent);
+        for install in installed_root.into_iter().chain(development_root) {
             let installed = install.join("config/preferences.json");
             let legacy = install.join("vault");
             if installed.is_file() {
                 prefs = serde_json::from_str(&crate::bounded_read(&installed)?).map_err(|e| format!("invalid installation preferences: {e}"))?;
                 source = "installation_preferences";
+                break;
             } else if legacy.join("registry/vault_registry.json").is_file() {
                 prefs.vault_path = Some(legacy);
                 source = "existing_installation_vault";
+                break;
             }
         }
     } else { source = "user_preferences"; }
+    let configured = prefs.vault_path.is_some();
     let root = if let Some(path) = explicit { source = "command_line"; path.to_path_buf() }
         else if let Some(path) = environment { source = "process_environment"; path.to_path_buf() }
         else { prefs.vault_path.unwrap_or_else(|| config.join("vault")) };
     let root = validate_absolute_directory(&root)?;
+    if explicit.is_none() && environment.is_none() && configured && !root.is_dir() {
+        return Err(format!("configured vault '{}' is missing or inaccessible ({source}); restore its volume or correct preferences.json, or select an existing vault with --vault-root / ULVO_VAULT_ROOT. No fallback vault was created", root.display()));
+    }
     for workspace in &prefs.workspace_roots { validate_absolute_directory(workspace)?; }
     Ok(ResolvedPaths { config_root: config, vault_root: root, source: source.into(), workspace_roots: prefs.workspace_roots })
 }
@@ -132,13 +144,14 @@ mod tests {
         let base = root("precedence");
         std::fs::create_dir_all(&base).unwrap();
         let persisted = base.join("persisted vault Δ");
+        std::fs::create_dir_all(&persisted).unwrap();
         std::fs::write(base.join("preferences.json"), serde_json::to_vec(&BootstrapPreferences { vault_path: Some(persisted.clone()), ..Default::default() }).unwrap()).unwrap();
         let environment = base.join("environment");
         let explicit = base.join("explicit");
         assert_eq!(resolve_paths_in(Some(&explicit), Some(&environment), &base, None).unwrap().vault_root, explicit);
         assert_eq!(resolve_paths_in(None, Some(&environment), &base, None).unwrap().vault_root, environment);
         assert_eq!(resolve_paths_in(None, None, &base, None).unwrap().vault_root, persisted);
-        assert!(!persisted.exists());
+        assert!(!explicit.exists() && !environment.exists());
         assert!(resolve_paths_in(None, Some(Path::new("relative")), &base, None).is_err());
     }
     #[test]
@@ -160,5 +173,73 @@ mod tests {
         let result = resolve_paths_in(None, None, &base.join("user"), Some(&install.join("bin/ulvo.exe"))).unwrap();
         assert_eq!(result.vault_root, vault);
         assert_eq!(result.source, "existing_installation_vault");
+    }
+
+    #[test]
+    fn development_and_installed_entrypoints_share_proven_installation() {
+        let base = root("entrypoints");
+        let vault = base.join("vault");
+        std::fs::create_dir_all(vault.join("registry")).unwrap();
+        std::fs::write(vault.join("registry/vault_registry.json"), "{}").unwrap();
+        for exe in ["bin/ulvo.exe", "bin/ulvo-agent.exe", "bin/ulvo-desktop.exe", "target/release/ulvo.exe", "target/debug/ulvo.exe"] {
+            let result = resolve_paths_in(None, None, &base.join("user"), Some(&base.join(exe))).unwrap();
+            assert_eq!(result.vault_root, vault);
+            assert_eq!(result.source, "existing_installation_vault");
+        }
+        let other = resolve_paths_in(None, None, &base.join("user"), Some(&base.join("unrelated/release/ulvo.exe"))).unwrap();
+        assert_eq!(other.vault_root, base.join("user/vault"));
+        assert!(!base.join("user").exists());
+    }
+
+    #[test]
+    fn user_and_process_choices_win_over_development_installation() {
+        let base = root("choices");
+        let install = base.join("app");
+        let installed = base.join("installed");
+        let user = base.join("user");
+        let selected = base.join("selected");
+        for p in [&installed, &selected, &install.join("config"), &user] { std::fs::create_dir_all(p).unwrap(); }
+        let write = |file: PathBuf, vault: PathBuf| std::fs::write(file, serde_json::to_vec(&BootstrapPreferences { vault_path: Some(vault), ..Default::default() }).unwrap()).unwrap();
+        write(install.join("config/preferences.json"), installed.clone());
+        let exe = install.join("target/release/ulvo.exe");
+        assert_eq!(resolve_paths_in(None, None, &user, Some(&exe)).unwrap().vault_root, installed);
+        write(user.join("preferences.json"), selected.clone());
+        assert_eq!(resolve_paths_in(None, None, &user, Some(&exe)).unwrap().vault_root, selected);
+        let override_root = base.join("explicit");
+        assert_eq!(resolve_paths_in(None, Some(&override_root), &user, Some(&exe)).unwrap().vault_root, override_root);
+        assert_eq!(resolve_paths_in(Some(&selected), Some(&override_root), &user, Some(&exe)).unwrap().vault_root, selected);
+    }
+
+    #[test]
+    fn missing_configured_vault_fails_without_creating_default() {
+        let base = root("missing");
+        let install = base.join("app");
+        std::fs::create_dir_all(install.join("config")).unwrap();
+        let missing = base.join("disconnected vault");
+        let prefs = serde_json::to_vec(&BootstrapPreferences { vault_path: Some(missing.clone()), ..Default::default() }).unwrap();
+        let exe = install.join("target/release/ulvo.exe");
+        std::fs::write(install.join("config/preferences.json"), &prefs).unwrap();
+        let user = base.join("user");
+        assert!(resolve_paths_in(None, None, &user, Some(&exe)).unwrap_err().contains("configured vault"));
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("preferences.json"), prefs).unwrap();
+        assert!(resolve_paths_in(None, None, &user, Some(&exe)).unwrap_err().contains("No fallback"));
+        let chosen = base.join("explicit new vault");
+        assert_eq!(resolve_paths_in(Some(&chosen), None, &user, Some(&exe)).unwrap().vault_root, chosen);
+        assert_eq!(resolve_paths_in(None, Some(&chosen), &user, Some(&exe)).unwrap().vault_root, chosen);
+        assert!(!chosen.exists() && !missing.exists() && !user.join("vault").exists());
+    }
+
+    #[test]
+    fn original_installation_lookup_keeps_priority_over_cargo_fallback() {
+        let base = root("original_lookup");
+        let original = base.join("target/vault");
+        let repository = base.join("vault");
+        for vault in [&original, &repository] {
+            std::fs::create_dir_all(vault.join("registry")).unwrap();
+            std::fs::write(vault.join("registry/vault_registry.json"), "{}").unwrap();
+        }
+        let result = resolve_paths_in(None, None, &base.join("user"), Some(&base.join("target/release/ulvo.exe"))).unwrap();
+        assert_eq!(result.vault_root, original);
     }
 }
