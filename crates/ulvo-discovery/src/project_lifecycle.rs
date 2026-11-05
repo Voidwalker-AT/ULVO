@@ -1693,32 +1693,8 @@ impl ProjectOrchestrator {
 
                 let ownership_file = path.join(".ulvo_ownership.json");
                 let lease_file = path.join(".ulvo_lease.json");
-                let (phys_bytes, file_count) = ulvo_adapters::calculate_physical_dir_size(&path);
+                let (phys_bytes, logical_bytes, file_count) = ulvo_adapters::calculate_directory_sizes(&path);
                 total_physical += phys_bytes;
-
-                // Compute logical bytes
-                let mut logical_bytes = 0u64;
-                let mut stack = vec![path.clone()];
-                while let Some(curr) = stack.pop() {
-                    if is_reparse_point(&curr) {
-                        continue;
-                    }
-                    if let Ok(sub_entries) = std::fs::read_dir(&curr) {
-                        for sub in sub_entries.flatten() {
-                            let sp = sub.path();
-                            if is_reparse_point(&sp) {
-                                continue;
-                            }
-                            if sp.is_dir() {
-                                stack.push(sp);
-                            } else if sp.is_file() {
-                                if let Ok(meta) = sp.metadata() {
-                                    logical_bytes += meta.len();
-                                }
-                            }
-                        }
-                    }
-                }
                 total_logical += logical_bytes;
 
                 if ownership_file.is_file() {

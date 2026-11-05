@@ -482,7 +482,8 @@ mod process_output_tests {
         assert!(parse_process_ids("\n").unwrap().is_empty());
         assert!(parse_process_ids("Access denied").is_err());
         assert!(parse_process_ids("12\nERROR\n").is_err());
-        assert!(parse_process_ids(&"1".repeat(65_536)).is_err());
+        // Every PID is individually valid: only the capture bound rejects this.
+        assert!(parse_process_ids(&"1\n".repeat(32_768)).unwrap_err().contains("capture bound"));
     }
 
     #[cfg(windows)]
@@ -490,6 +491,40 @@ mod process_output_tests {
     fn process_probe_failure_is_reported_not_an_empty_pid_list() {
         // Invalid environment values fail before any CIM subprocess can launch.
         assert!(super::check_active_processes_for_env(std::path::Path::new("invalid\0path")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retirement_gate_refuses_incomplete_process_inspection() {
+        let invalid = std::path::Path::new("invalid\0path");
+        let report = super::check_retirement_gates(invalid, invalid, invalid, 1000, 1);
+        let gate = report.gates.iter().find(|gate| gate.gate_id == "GATE_E").unwrap();
+        assert!(!gate.passed);
+        assert!(gate.message.contains("process inspection incomplete"));
+        assert!(!report.all_passed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_inspection_finds_command_line_reference_and_empty_result() {
+        struct OwnedChild(std::process::Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let root = std::env::temp_dir().join(format!("ulvo_process_reference_{}", std::process::id()));
+        let active = root.join("active");
+        let idle = root.join("unused");
+        std::fs::create_dir_all(&active).unwrap();
+        let child = OwnedChild(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "migration_ops::process_output_tests::waiting_child", "--skip"])
+            .arg(&active).env("ULVO_PROCESS_TEST_WAIT", "1")
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).spawn().unwrap());
+        // Its executable is outside the candidate; only command-line inspection
+        // can find this unleased reference. Keep the owned handle until checked.
+        let pids = super::check_active_processes_for_env(&active).unwrap();
+        assert!(pids.contains(&child.0.id()));
+        assert!(super::check_active_processes_for_env(&idle).unwrap().is_empty());
     }
 
     #[test]

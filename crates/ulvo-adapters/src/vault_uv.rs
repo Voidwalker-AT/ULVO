@@ -429,7 +429,16 @@ pub fn calculate_dir_size(dir: &Path) -> (u64, usize) {
 }
 
 pub fn calculate_physical_dir_size(dir: &Path) -> (u64, usize) {
+    let (physical, _, files) = calculate_directory_sizes(dir);
+    (physical, files)
+}
+
+/// Measure allocation once per filesystem identity and logical length once per
+/// directory entry. Both totals describe the same traversal; hardlink names
+/// contribute individually to logical size, while their allocation is shared.
+pub fn calculate_directory_sizes(dir: &Path) -> (u64, u64, usize) {
     let mut total_allocated_bytes = 0u64;
+    let mut total_logical_bytes = 0u64;
     let mut file_count = 0usize;
     let mut stack = vec![dir.to_path_buf()];
     let mut identities = std::collections::HashSet::new();
@@ -448,16 +457,21 @@ pub fn calculate_physical_dir_size(dir: &Path) -> (u64, usize) {
                     stack.push(p);
                 } else if p.is_file() {
                     if let Ok((id, size_info)) = crate::fs_identity::query_file_identity_and_size(&p) {
+                        total_logical_bytes += size_info.logical_bytes;
                         if identities.insert(id) {
                             total_allocated_bytes += size_info.allocated_bytes.unwrap_or(0);
                         }
                         file_count += 1;
+                    } else if let Ok(meta) = p.metadata() {
+                        // Logical length may remain readable when the identity
+                        // query fails. Do not substitute it for allocation.
+                        total_logical_bytes += meta.len();
                     }
                 }
             }
         }
     }
-    (total_allocated_bytes, file_count)
+    (total_allocated_bytes, total_logical_bytes, file_count)
 }
 
 #[cfg(windows)]
@@ -1276,6 +1290,22 @@ mod tests {
         let (bytes, files) = super::calculate_physical_dir_size(&dir);
         assert_eq!(files, 2);
         assert_eq!(bytes, allocation);
+        let (physical, logical, entries) = super::calculate_directory_sizes(&dir);
+        assert_eq!((physical, entries), (bytes, files));
+        assert_eq!(logical, 2 * 5001, "each hardlink name contributes logical bytes");
+    }
+    #[test]
+    fn combined_directory_sizes_preserve_nested_entries_and_empty_files() {
+        let dir = std::env::temp_dir().join(format!("ulvo_combined_sizes_{}", std::process::id()));
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("empty"), []).unwrap();
+        std::fs::write(nested.join("payload"), vec![0x31; 7003]).unwrap();
+        let allocation = crate::query_file_identity_and_size(&nested.join("payload"))
+            .unwrap().1.allocated_bytes.unwrap();
+        let (physical, logical, files) = super::calculate_directory_sizes(&dir);
+        assert_eq!((physical, logical, files), (allocation, 7003, 2));
+        assert_eq!(super::calculate_directory_sizes(&dir.join("missing")), (0, 0, 0));
     }
     #[cfg(windows)]
     #[test]
