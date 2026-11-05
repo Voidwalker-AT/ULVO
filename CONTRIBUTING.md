@@ -17,6 +17,7 @@ because their names contain `test`. Some are machine-specific operational harnes
 | CLI presentation contracts | `python scripts/test-cli-presentation.py --help` | Isolated synthetic fixture, color/JSON/width/alias checks; optional comparison binary; no runtime installation |
 | Vault resolution | `python scripts/test-root-resolution.py --help` | Isolated installed/Cargo layouts, precedence, missing-root refusal; optional desktop error-path check |
 | Agent lifecycle security | `python scripts/test-agent-lifecycle.py --help` | Windows owned fixtures, retained-handle identity, sentinel survival, readiness/port faults and legacy-agent rejection; see `docs/AGENT_LIFECYCLE.md` |
+| CLI/agent acceptance binding | `scripts/test-acceptance-command-resolution.ps1` and `scripts/test-installed-pair-acceptance.ps1 -Fixture` | Real frozen executables in owned installations, both PowerShell versions, alias refusal/streams/exit codes and lifecycle; see `docs/INSTALLED_PAIR_ACCEPTANCE.md`; production invocation requires a separately approved fresh transaction |
 | Frontend unit/IPC behavior | `npm run test:adoption` in `apps/ulvo-desktop` | Nine focused synthetic IPC/SSR tests; not native UI observation |
 | Frontend compile | `npm run build` in `apps/ulvo-desktop` | Existing locked dependencies; writes generated frontend dist |
 | Portable archive acceptance | `python scripts/verify-beta-distribution.py --help` | Explicit immutable archive/reference; isolated setup, CLI/agent and preservation checks |
