@@ -14,6 +14,7 @@ because their names contain `test`. Some are machine-specific operational harnes
 | Workspace wrapper | `scripts/run-workspace-tests.ps1 [-VaultRoot <existing-vault>]` | Repository-relative default Cargo suite; PowerShell-context CIM qualification remains blocked |
 | Repository guard | `python -m unittest discover -s tests -p test_hardening.py -v` | Requires Python 3.11+ and Git; fixtures go to ignored `tests/tmp` |
 | CLI executable acceptance | `python scripts/test-cli-modernization.py --help` | Existing managed Python/project required; explicit binary/vault/project/output paths; bounded CUDA and selected real-project tests |
+| CLI presentation contracts | `python scripts/test-cli-presentation.py --help` | Isolated synthetic fixture, color/JSON/width/alias checks; optional comparison binary; no runtime installation |
 | Frontend unit/IPC behavior | `npm run test:adoption` in `apps/ulvo-desktop` | Nine focused synthetic IPC/SSR tests; not native UI observation |
 | Frontend compile | `npm run build` in `apps/ulvo-desktop` | Existing locked dependencies; writes generated frontend dist |
 | Portable archive acceptance | `python scripts/verify-beta-distribution.py --help` | Explicit immutable archive/reference; isolated setup, CLI/agent and preservation checks |

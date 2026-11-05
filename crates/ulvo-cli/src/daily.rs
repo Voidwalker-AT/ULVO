@@ -1,3 +1,4 @@
+use crate::ui;
 use std::path::{Path, PathBuf};
 use crate::{Commands, EnvCommands, LogCommands, ProjectCommands};
 
@@ -68,24 +69,35 @@ pub fn status(vault: &Path, json: bool) -> Result<i32, String> {
     let reg = registry(vault)?;
     let current = resolve_current(&std::env::current_dir().map_err(|e| e.to_string())?, &reg);
     if json {
-        println!("{}", serde_json::json!({"schema_version": 1, "version": env!("CARGO_PKG_VERSION"),
+        ui::json(serde_json::json!({"schema_version": 1, "version": env!("CARGO_PKG_VERSION"),
             "registered_projects": reg.projects().len(), "vault_exists": vault.is_dir(),
             "current_project": current.as_ref().ok(), "project_diagnostic": current.err()}));
     } else {
-        println!("ULVO {} | {} recorded projects", env!("CARGO_PKG_VERSION"), reg.projects().len());
-        if let Ok(root) = current { println!("Project: {}", root.display()); }
-        println!("Inspect: ulvo info    Environment: ulvo env    Projects: ulvo ls");
-        println!("Execute: ulvo run -- <command>    Setup: ulvo setup status");
+        crate::ui::heading(format!("ULVO  v{}", env!("CARGO_PKG_VERSION")));
+        crate::ui::note("Universal Language & Virtual Environment Orchestrator");
+        crate::ui::line("");
+        crate::ui::heading("SYSTEM");
+        crate::ui::field("Vault", vault.display());
+        crate::ui::field("Agent", "Unknown (not queried)");
+        crate::ui::field("Projects", format!("{} recorded (no scan)",reg.projects().len()));
+        crate::ui::field("Project", current.as_ref().map(|p|p.display().to_string()).unwrap_or_else(|_|"None resolved".into()));
+        crate::ui::line("");
+        crate::ui::heading("QUICK COMMANDS");
+        for (command,description) in [("ulvo ls","List recorded projects"),("ulvo info","Inspect current project"),("ulvo run -- ...","Execute a command"),("ulvo env","Environment status"),("ulvo doctor","Run diagnostics")] {
+            crate::ui::field(command,description);
+        }
+        crate::ui::line("");
+        crate::ui::note("Run 'ulvo --help' for all commands.");
     }
     Ok(0)
 }
 
 pub fn list(vault: &Path, json: bool) -> Result<i32, String> {
     let reg = registry(vault)?;
-    if json { println!("{}", serde_json::to_string_pretty(reg.projects()).map_err(|e| e.to_string())?); }
+    if json { ui::json(serde_json::to_string_pretty(reg.projects()).map_err(|e| e.to_string())?); }
     else {
-        println!("{} recorded projects (no scan)", reg.projects().len());
-        for p in reg.projects() { println!("{:<12?} {}  {}", p.registration_state, p.name, p.canonical_path); }
+        crate::ui::heading(format!("{} recorded projects (no scan)", reg.projects().len()));
+        crate::ui::table(&["State","Project","Path"],reg.projects().iter().map(|p|vec![format!("{:?}",p.registration_state),p.name.clone(),p.canonical_path.clone()]).collect());
     }
     Ok(0)
 }
@@ -94,10 +106,10 @@ pub fn processes(vault: &Path, json: bool) -> Result<i32, String> {
     let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault.to_path_buf())?;
     let report = orchestrator.audit_vault_environments()?;
     let active: Vec<_> = report.items.into_iter().filter(|p| !p.active_pids.is_empty()).collect();
-    if json { println!("{}", serde_json::to_string_pretty(&active).map_err(|e| e.to_string())?); }
+    if json { ui::json(serde_json::to_string_pretty(&active).map_err(|e| e.to_string())?); }
     else {
-        println!("{} environments with active ULVO process records", active.len());
-        for item in active { println!("{:?}  {:?}", item.project_path, item.active_pids); }
+        crate::ui::line(format!("{} environments with active ULVO process records", active.len()));
+        for item in active { crate::ui::line(format!("{:?}  {:?}", item.project_path, item.active_pids)); }
     }
     Ok(0)
 }

@@ -4114,6 +4114,7 @@ dependencies = [
  "ulvo-core",
  "ulvo-discovery",
  "ulvo-services",
+ "unicode-segmentation",
 ]
 
 [[package]]

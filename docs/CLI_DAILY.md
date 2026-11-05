@@ -52,5 +52,6 @@ remains unqualified pending shell compatibility work and an approved generation
 approach without unnecessary dependency churn.
 
 See [command inventory](CLI_COMMAND_INVENTORY.md),
+[terminal presentation and encoding](CLI_PRESENTATION.md),
 [design decisions and limits](CLI_MODERNIZATION.md), and
 [distribution preparation](../distribution/README.md).

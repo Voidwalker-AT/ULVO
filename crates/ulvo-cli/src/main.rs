@@ -2,10 +2,22 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use ulvo_core::VaultRegistry;
 mod daily;
+mod help;
+mod presentation;
+use presentation as ui;
 
 #[derive(Parser)]
-#[command(name = "ulvo", version, about = "ULVO — Universal Language & Virtual Environment Orchestrator", after_help = "Daily use:\n  ulvo info\n  ulvo env\n  ulvo run -- python script.py\n  ulvo ls\n\nUse an explicit project path to override current-project discovery. No agent is needed.")]
+#[command(name = "ulvo", version, about = "ULVO — Universal Language & Virtual Environment Orchestrator", after_help = "Examples:\n  ulvo ls\n  ulvo info\n  ulvo env\n  ulvo run -- python script.py\n  ulvo doctor\n\nUse an explicit project path to override current-project discovery. No agent is needed.")]
 struct Cli {
+    /// Color policy; NO_COLOR and --no-color take precedence
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: ui::Color,
+    /// Disable color on both output streams, including help
+    #[arg(long, global = true)]
+    no_color: bool,
+    /// Use ASCII status symbols; filenames and values remain unchanged
+    #[arg(long, global = true)]
+    ascii: bool,
     #[arg(long, global = true)]
     json: bool,
     #[arg(long, global = true)]
@@ -36,6 +48,7 @@ enum Commands {
         #[arg(long, requires = "plan")] backup: Option<PathBuf>,
         #[arg(long)] apply: Option<String>,
     },
+    /// List detected tools; probe versions only with --verify
     #[command(visible_alias = "tools")]
     Inventory {
         #[arg(long)]
@@ -44,13 +57,16 @@ enum Commands {
         #[arg(long)]
         verify: bool,
     },
+    /// Inspect a project directory and its native manifests
     Inspect {
         project_path: PathBuf,
     },
+    /// Inspect and manage registered vault resources
     Vault {
         #[command(subcommand)]
         subcommand: VaultCommands,
     },
+    /// Review workspace discovery and storage reports
     Workspace {
         #[command(subcommand)]
         subcommand: WorkspaceCommands,
@@ -530,7 +546,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         Commands::Repair { plan, backup, apply } => {
             let repair = ulvo_services::RepairService::new(paths.config_root, paths.vault_root);
             let result = if let Some(id) = apply { repair.apply(&id)? } else if plan { repair.plan(backup)? } else { return Err("select --plan or --apply <approved-plan-id>".into()); };
-            println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); Ok(0)
+            ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); Ok(0)
         }
         Commands::Setup { command } => {
             let setup = ulvo_services::SetupService::new(paths.clone());
@@ -543,47 +559,48 @@ fn run(cli: Cli) -> Result<i32, String> {
                 SetupCommands::Apply { approved_plan_id } => setup.apply(&approved_plan_id)?,
                 SetupCommands::Cancel => setup.cancel()?,
             };
-            println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); Ok(0)
+            ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); Ok(0)
         }
         Commands::Logs { command } => {
             let logs = ulvo_services::DiagnosticStore::new(paths.config_root);
             match command.unwrap_or(LogCommands::List) {
-                LogCommands::List => println!("{}", serde_json::to_string_pretty(&logs.list()?).map_err(|e| e.to_string())?),
-                LogCommands::Show { operation_id } => println!("{}", serde_json::to_string_pretty(&logs.show(&operation_id)?).map_err(|e| e.to_string())?),
-                LogCommands::Export { destination } => { logs.export(&destination)?; println!("Diagnostic export written"); }
+                LogCommands::List => ui::json(serde_json::to_string_pretty(&logs.list()?).map_err(|e| e.to_string())?),
+                LogCommands::Show { operation_id } => ui::json(serde_json::to_string_pretty(&logs.show(&operation_id)?).map_err(|e| e.to_string())?),
+                LogCommands::Export { destination } => { logs.export(&destination)?; ui::line(format!("Diagnostic export written")); }
                 LogCommands::Capture { tool, timeout_seconds, args } => {
                     let registry = ulvo_discovery::load_vault_registry_readonly(&paths.vault_root)?;
                     let resolver = ulvo_adapters::GatewayResolver::new(&registry).with_vault_root(paths.vault_root);
                     let (id, code) = logs.capture(&resolver, &tool, &args, timeout_seconds)?;
-                    println!("Operation {id}; exit {code}. Use logs show to inspect redacted output."); return Ok(code);
+                    ui::line(format!("Operation {id}; exit {code}. Use logs show to inspect redacted output.")); return Ok(code);
                 }
             }; Ok(0)
         }
         Commands::Inventory { all_backends, verify } => {
             let result = ulvo_discovery::inventory(all_backends, verify);
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO inventory ({:?})", result.host_backend);
+                ui::heading(format!("ULVO inventory ({:?})", result.host_backend));
+                let mut rows=Vec::new();
                 for tool in result.toolchains {
-                    println!("{:?} {} {} [{:?}, {:?}] {}", tool.backend, tool.tool,
-                        tool.version.as_deref().unwrap_or("version unknown"), tool.verification,
-                        tool.ownership, tool.executable);
-                    if let Some(d) = tool.diagnostic { println!("  {d}"); }
+                    rows.push(vec![tool.tool,tool.version.unwrap_or_else(||"version unknown".into()),format!("{:?}",tool.backend),format!("{:?}",tool.verification),format!("{:?}",tool.ownership),tool.executable]);
+                    if let Some(d) = tool.diagnostic { ui::note(d); }
                 }
-                for diagnostic in result.diagnostics { println!("Note: {diagnostic}"); }
+                ui::table(&["Tool","Version","Backend","Verification","Ownership","Executable"],rows);
+                for diagnostic in result.diagnostics { ui::warning(&diagnostic); }
             }
             Ok(0)
         }
         Commands::Inspect { project_path } => {
             let result = ulvo_discovery::inspect(&project_path)?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
             } else {
-                println!("Project: {}", result.path);
-                println!("Native manifests: {}", result.native_manifests.join(", "));
-                println!("ULVO manifest: {}", if result.ulvo_manifest.is_some() { "valid" } else { "absent" });
-                for diagnostic in result.diagnostics { println!("Note: {diagnostic}"); }
+                ui::heading("Project inspection");
+                ui::field("Project", &result.path);
+                ui::field("Native manifests", result.native_manifests.join(", "));
+                ui::field("ULVO manifest", if result.ulvo_manifest.is_some() { "valid" } else { "absent" });
+                for diagnostic in result.diagnostics { ui::warning(&diagnostic); }
             }
             Ok(0)
         }
@@ -599,13 +616,13 @@ fn run(cli: Cli) -> Result<i32, String> {
                             total_resources: resources.len(),
                             resources: resources.into_iter().cloned().collect(),
                         };
-                        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
                     } else if resources.is_empty() {
-                        println!("No managed resources found in vault: {}", vault_path.display());
+                        ui::line(format!("No managed resources found in vault: {}", vault_path.display()));
                     } else {
-                        println!("ULVO Vault Managed Resources ({}) [{}]:", vault_path.display(), resources.len());
+                        ui::heading(format!("ULVO Vault Managed Resources ({}) [{}]:", vault_path.display(), resources.len()));
                         for r in resources {
-                            println!(
+                            ui::line(format!(
                                 "  {:?} {:?} {} {} [{:?}, {:?}]",
                                 r.backend,
                                 r.resource_kind,
@@ -613,10 +630,10 @@ fn run(cli: Cli) -> Result<i32, String> {
                                 r.version.as_deref().unwrap_or("unknown"),
                                 r.verification_status,
                                 r.ownership,
-                            );
-                            println!("    ID:   {}", r.resource_id);
+                            ));
+                            ui::field("ID", format!("{}", r.resource_id));
                             if let Some(ref p) = r.installation_path {
-                                println!("    Path: {}", p);
+                                ui::field("Path", format!("{}", p));
                             }
                         }
                     }
@@ -630,31 +647,31 @@ fn run(cli: Cli) -> Result<i32, String> {
                             schema_version: 1,
                             resource: resource.clone(),
                         };
-                        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
                     } else {
-                        println!("Resource: {}", resource.resource_id);
-                        println!("  Kind:           {:?}", resource.resource_kind);
-                        println!("  Ecosystem:      {:?}", resource.ecosystem);
-                        println!("  Name:           {}", resource.name);
-                        println!("  Version:        {}", resource.version.as_deref().unwrap_or("unknown"));
-                        println!("  Platform:       {:?}", resource.platform);
-                        println!("  Architecture:   {:?}", resource.architecture);
-                        println!("  Backend:        {:?}", resource.backend);
-                        println!("  ABI:            {:?}", resource.abi);
-                        println!("  Installation:   {}", resource.installation_path.as_deref().unwrap_or("none"));
-                        println!("  Manager:        {}", resource.manager.as_deref().unwrap_or("none"));
-                        println!("  Ownership:      {:?}", resource.ownership);
-                        println!("  Status:         {:?}", resource.verification_status);
-                        println!("  Capabilities:   {}", resource.capabilities.join(", "));
+                        ui::line(format!("Resource: {}", resource.resource_id));
+                        ui::field("Kind", format!("{:?}", resource.resource_kind));
+                        ui::field("Ecosystem", format!("{:?}", resource.ecosystem));
+                        ui::field("Name", format!("{}", resource.name));
+                        ui::field("Version", format!("{}", resource.version.as_deref().unwrap_or("unknown")));
+                        ui::field("Platform", format!("{:?}", resource.platform));
+                        ui::field("Architecture", format!("{:?}", resource.architecture));
+                        ui::field("Backend", format!("{:?}", resource.backend));
+                        ui::field("ABI", format!("{:?}", resource.abi));
+                        ui::field("Installation", format!("{}", resource.installation_path.as_deref().unwrap_or("none")));
+                        ui::field("Manager", format!("{}", resource.manager.as_deref().unwrap_or("none")));
+                        ui::field("Ownership", format!("{:?}", resource.ownership));
+                        ui::field("Status", format!("{:?}", resource.verification_status));
+                        ui::field("Capabilities", format!("{}", resource.capabilities.join(", ")));
                         if let Some(ref prov) = resource.provenance {
-                            println!("  Provenance:");
-                            println!("    Source:       {}", prov.source_type);
-                            if let Some(ref u) = prov.canonical_url { println!("    URL:          {}", u); }
-                            if let Some(ref h) = prov.expected_sha256 { println!("    Expected SHA: {}", h); }
-                            if let Some(ref m) = prov.manifest_path { println!("    Manifest:     {}", m); }
+                            ui::line(format!("  Provenance:"));
+                            ui::field("Source", format!("{}", prov.source_type));
+                            if let Some(ref u) = prov.canonical_url { ui::field("URL", format!("{}", u)); }
+                            if let Some(ref h) = prov.expected_sha256 { ui::field("Expected SHA", format!("{}", h)); }
+                            if let Some(ref m) = prov.manifest_path { ui::field("Manifest", format!("{}", m)); }
                         }
                         if let Some(ref t) = resource.last_verified_at {
-                            println!("  Last Verified:  {}", t);
+                            ui::field("Last Verified", format!("{}", t));
                         }
                     }
                 }
@@ -671,15 +688,15 @@ fn run(cli: Cli) -> Result<i32, String> {
                             resource,
                             output,
                         };
-                        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
                     } else {
-                        println!("Verified Resource: {}", resource.resource_id);
-                        println!("  Name:           {}", resource.name);
-                        println!("  Status:         {:?}", resource.verification_status);
+                        ui::line(format!("Verified Resource: {}", resource.resource_id));
+                        ui::field("Name", format!("{}", resource.name));
+                        ui::field("Status", format!("{:?}", resource.verification_status));
                         if let Some(ref t) = resource.last_verified_at {
-                            println!("  Verified At:    {}", t);
+                            ui::field("Verified At", format!("{}", t));
                         }
-                        println!("  Probe Output:   {}", output);
+                        ui::field("Probe Output", format!("{}", output));
                     }
                 }
                 VaultCommands::Stats => {
@@ -695,29 +712,29 @@ fn run(cli: Cli) -> Result<i32, String> {
                             by_status: stats.by_status,
                             by_ownership: stats.by_ownership,
                         };
-                        println!("{}", serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Vault Statistics ({}):", vault_path.display());
-                        println!("  Total resources: {}", stats.total_resources);
+                        ui::heading(format!("ULVO Vault Statistics ({}):", vault_path.display()));
+                        ui::field("Total resources", format!("{}", stats.total_resources));
                         if !stats.by_kind.is_empty() {
-                            println!("  By Kind:");
-                            for (k, v) in &stats.by_kind { println!("    {k}: {v}"); }
+                            ui::line(format!("  By Kind:"));
+                            for (k, v) in &stats.by_kind { ui::line(format!("    {k}: {v}")); }
                         }
                         if !stats.by_ecosystem.is_empty() {
-                            println!("  By Ecosystem:");
-                            for (k, v) in &stats.by_ecosystem { println!("    {k}: {v}"); }
+                            ui::line(format!("  By Ecosystem:"));
+                            for (k, v) in &stats.by_ecosystem { ui::line(format!("    {k}: {v}")); }
                         }
                         if !stats.by_backend.is_empty() {
-                            println!("  By Backend:");
-                            for (k, v) in &stats.by_backend { println!("    {k}: {v}"); }
+                            ui::line(format!("  By Backend:"));
+                            for (k, v) in &stats.by_backend { ui::line(format!("    {k}: {v}")); }
                         }
                         if !stats.by_status.is_empty() {
-                            println!("  By Verification Status:");
-                            for (k, v) in &stats.by_status { println!("    {k}: {v}"); }
+                            ui::line(format!("  By Verification Status:"));
+                            for (k, v) in &stats.by_status { ui::line(format!("    {k}: {v}")); }
                         }
                         if !stats.by_ownership.is_empty() {
-                            println!("  By Ownership:");
-                            for (k, v) in &stats.by_ownership { println!("    {k}: {v}"); }
+                            ui::line(format!("  By Ownership:"));
+                            for (k, v) in &stats.by_ownership { ui::line(format!("    {k}: {v}")); }
                         }
                     }
                 }
@@ -727,22 +744,22 @@ fn run(cli: Cli) -> Result<i32, String> {
                         CasCommands::List => {
                             let manifest = cas_manager.load_manifest()?;
                             if cli.json {
-                                println!("{}", serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?);
+                                ui::json(serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?);
                             } else {
-                                println!("ULVO Universal CAS Dependency Store ({})", vault_path.display());
-                                println!("  Total Artifacts:      {}", manifest.total_artifacts);
-                                println!("  Unique CAS Payload:   {} bytes ({:.2} MB)", manifest.unique_cas_bytes, manifest.unique_cas_bytes as f64 / 1_048_576.0);
-                                println!("  Total Logical Bytes:  {} bytes ({:.2} MB)", manifest.total_logical_bytes, manifest.total_logical_bytes as f64 / 1_048_576.0);
+                                ui::heading(format!("ULVO Universal CAS Dependency Store ({})", vault_path.display()));
+                                ui::field("Total Artifacts", format!("{}", manifest.total_artifacts));
+                                ui::field("Unique CAS Payload", format!("{} bytes ({:.2} MB)", manifest.unique_cas_bytes, manifest.unique_cas_bytes as f64 / 1_048_576.0));
+                                ui::field("Total Logical Bytes", format!("{} bytes ({:.2} MB)", manifest.total_logical_bytes, manifest.total_logical_bytes as f64 / 1_048_576.0));
                                 if manifest.artifacts.is_empty() {
-                                    println!("\n  No artifacts currently stored in CAS object pool.");
+                                    ui::line(format!("\n  No artifacts currently stored in CAS object pool."));
                                 } else {
-                                    println!("\nStored Package Artifacts:");
+                                    ui::line(format!("\nStored Package Artifacts:"));
                                     for (hash, art) in &manifest.artifacts {
                                         let refs = manifest.reference_tracker.reference_count(hash);
                                         let mb = art.size_bytes as f64 / 1_048_576.0;
-                                        println!("  - {:<18} {:<12} ({:>6.2} MB) [eco: {:?}, refs: {}]",
-                                            art.package_name, art.version, mb, art.ecosystem, refs);
-                                        println!("    SHA-256: {}", hash);
+                                        ui::line(format!("  - {:<18} {:<12} ({:>6.2} MB) [eco: {:?}, refs: {}]",
+                                            art.package_name, art.version, mb, art.ecosystem, refs));
+                                        ui::field("SHA-256", format!("{}", hash));
                                     }
                                 }
                             }
@@ -762,15 +779,15 @@ fn run(cli: Cli) -> Result<i32, String> {
                                 }));
                             }
                             if cli.json {
-                                println!("{}", serde_json::json!({
+                                ui::json(serde_json::json!({
                                     "schema_version": 1,
                                     "all_verified": all_ok,
                                     "artifacts": results
                                 }));
                             } else {
-                                println!("ULVO CAS Cryptographic Integrity Verification");
-                                println!("  Total Artifacts Checked: {}", manifest.total_artifacts);
-                                println!("  Integrity Status:        {}", if all_ok { "ALL_PASSED" } else { "CORRUPTION_DETECTED" });
+                                ui::heading("ULVO CAS Cryptographic Integrity Verification");
+                                ui::field("Total Artifacts Checked", format!("{}", manifest.total_artifacts));
+                                ui::field("Integrity Status", format!("{}", if all_ok { "ALL_PASSED" } else { "CORRUPTION_DETECTED" }));
                             }
                             if !all_ok { return Err("One or more CAS artifacts failed cryptographic integrity verification".into()); }
                         }
@@ -778,69 +795,69 @@ fn run(cli: Cli) -> Result<i32, String> {
                             if execute {
                                 let report = cas_manager.garbage_collect(true, &[], &[])?;
                                 if cli.json {
-                                    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                                    ui::json(serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
                                 } else {
-                                    println!("ULVO Universal CAS Garbage Collection (EXECUTED)");
-                                    println!("  Unreferenced Found:      {}", report.unreferenced_artifacts_found);
-                                    println!("  Artifacts Reclaimed:     {}", report.artifacts_reclaimed);
-                                    println!("  Physical Bytes Freed:    {} bytes ({:.2} MB)",
+                                    ui::heading("ULVO Universal CAS Garbage Collection (EXECUTED)");
+                                    ui::field("Unreferenced Found", format!("{}", report.unreferenced_artifacts_found));
+                                    ui::field("Artifacts Reclaimed", format!("{}", report.artifacts_reclaimed));
+                                    ui::line(format!("  Physical Bytes Freed:    {} bytes ({:.2} MB)",
                                         report.physical_bytes_reclaimed,
-                                        report.physical_bytes_reclaimed as f64 / 1_048_576.0);
-                                    println!("  Remaining Artifacts:     {}", report.remaining_artifacts);
-                                    println!("  Remaining Stored Bytes:  {} bytes", report.remaining_bytes);
+                                        report.physical_bytes_reclaimed as f64 / 1_048_576.0));
+                                    ui::field("Remaining Artifacts", format!("{}", report.remaining_artifacts));
+                                    ui::field("Remaining Stored Bytes", format!("{} bytes", report.remaining_bytes));
                                     if let Some(ref j) = report.journal_path {
-                                        println!("  Journal:                 {}", j);
+                                        ui::field("Journal", format!("{}", j));
                                     }
                                 }
                             } else {
                                 let plan = cas_manager.plan_garbage_collection(&[], &[])?;
                                 if cli.json {
-                                    println!("{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
+                                    ui::json(serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
                                 } else {
-                                    println!("ULVO Universal CAS Garbage Collection Plan (READ-ONLY)");
-                                    println!("  Mode:                    DRY-RUN / PLANNING");
-                                    println!("  Eligible for Reclaim:    {}", plan.candidates_for_reclamation.len());
-                                    println!("  Preserved Artifacts:     {}", plan.preserved_artifacts.len());
-                                    println!("  Reclaimable Bytes:       {} bytes ({:.2} MB)",
+                                    ui::heading("ULVO Universal CAS Garbage Collection Plan (READ-ONLY)");
+                                    ui::field("Mode", format!("DRY-RUN / PLANNING"));
+                                    ui::field("Eligible for Reclaim", format!("{}", plan.candidates_for_reclamation.len()));
+                                    ui::field("Preserved Artifacts", format!("{}", plan.preserved_artifacts.len()));
+                                    ui::line(format!("  Reclaimable Bytes:       {} bytes ({:.2} MB)",
                                         plan.total_reclaimable_bytes,
-                                        plan.total_reclaimable_bytes as f64 / 1_048_576.0);
-                                    println!("  Safety Gates Passed:     {}", plan.clean_to_execute);
+                                        plan.total_reclaimable_bytes as f64 / 1_048_576.0));
+                                    ui::field("Safety Gates Passed", format!("{}", plan.clean_to_execute));
                                     if !plan.blocking_reasons.is_empty() {
-                                        println!("\n  Blocking Reasons:");
+                                        ui::line(format!("\n  Blocking Reasons:"));
                                         for r in &plan.blocking_reasons {
-                                            println!("    - {}", r);
+                                            ui::line(format!("    - {}", r));
                                         }
                                     }
                                     if !plan.candidates_for_reclamation.is_empty() {
-                                        println!("\n  Eligible Candidates:");
+                                        ui::line(format!("\n  Eligible Candidates:"));
                                         for c in &plan.candidates_for_reclamation {
-                                            println!("    - {:<18} {:<10} ({:.2} MB) [{}]",
-                                                c.package_name, c.version, c.size_bytes as f64 / 1_048_576.0, c.artifact_id);
+                                            ui::line(format!("    - {:<18} {:<10} ({:.2} MB) [{}]",
+                                                c.package_name, c.version, c.size_bytes as f64 / 1_048_576.0, c.artifact_id));
                                         }
                                     }
                                     if !plan.preserved_artifacts.is_empty() {
-                                        println!("\n  Preserved Artifacts:");
+                                        ui::line(format!("\n  Preserved Artifacts:"));
                                         for (id, reason) in &plan.preserved_artifacts {
-                                            println!("    - {}: {}", id, reason);
+                                            ui::line(format!("    - {}: {}", id, reason));
                                         }
                                     }
-                                    println!("\n  Note: Destructive unlinking is disabled in plan mode. Use --execute to apply.");
+                                    ui::line(format!("\n  Note: Destructive unlinking is disabled in plan mode. Use --execute to apply."));
                                 }
                             }
                         }
                         CasCommands::Caches => {
                             let coordinators = cas_manager.coordinate_native_caches()?;
                             if cli.json {
-                                println!("{}", serde_json::to_string_pretty(&coordinators).map_err(|e| e.to_string())?);
+                                ui::json(serde_json::to_string_pretty(&coordinators).map_err(|e| e.to_string())?);
                             } else {
-                                println!("ULVO Coordinated Native Ecosystem Caches ({})", vault_path.display());
-                                println!("  {:<10} | {:<14} | {:>10} | {:>6} | {:<8} | {}",
-                                    "Ecosystem", "Manager", "Allocated", "Items", "Active", "Relative Vault Path");
-                                println!("  {}", "-".repeat(85));
+                                ui::heading(format!("ULVO Coordinated Native Ecosystem Caches ({})", vault_path.display()));
+                                ui::line(format!("  {:<10} | {:<14} | {:>10} | {:>6} | {:<8} | {}",
+                                    "Ecosystem", "Manager", "Allocated", "Items", "Active", "Relative Vault Path"));
+                                ui::line(format!("  {}", "-".repeat(85)));
                                 for c in &coordinators {
                                     let mb = c.total_allocated_bytes as f64 / 1_048_576.0;
-                                    println!("  {:<10} | {:<14} | {:>7.2} MB | {:>6} | {:<8} | {}",
-                                        format!("{:?}", c.ecosystem), c.manager_name, mb, c.item_count, c.is_active, c.relative_vault_path);
+                                    ui::line(format!("  {:<10} | {:<14} | {:>7.2} MB | {:>6} | {:<8} | {}",
+                                        format!("{:?}", c.ecosystem), c.manager_name, mb, c.item_count, c.is_active, c.relative_vault_path));
                                 }
                             }
                         }
@@ -854,24 +871,24 @@ fn run(cli: Cli) -> Result<i32, String> {
                 WorkspaceCommands::Scan { path } | WorkspaceCommands::Report { path } => {
                     let report = ulvo_discovery::audit_workspace(&path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Workspace Intelligence Audit ({})", report.workspace_root);
+                        ui::heading(format!("ULVO Workspace Intelligence Audit ({})", report.workspace_root));
                         let scan_status_str = if report.scan_incomplete {
                             format!("INCOMPLETE ({} inaccessible entries)", report.inaccessible_count)
                         } else {
                             "COMPLETE".to_string()
                         };
-                        println!("  Scan Status:           {}", scan_status_str);
-                        println!("  Logical Storage:       {:.2} GB ({} files, {} unique physical allocations)",
-                            report.total_logical_gb, report.total_files, report.unique_physical_files);
+                        ui::field("Scan Status", format!("{}", scan_status_str));
+                        ui::line(format!("  Logical Storage:       {:.2} GB ({} files, {} unique physical allocations)",
+                            report.total_logical_gb, report.total_files, report.unique_physical_files));
                         let phys_str = match report.total_physical_allocated_gb {
                             Some(gb) => format!("{:.2} GB", gb),
                             None => "Unknown (incomplete physical allocation telemetry)".to_string(),
                         };
-                        println!("  Physical Allocation:   {}", phys_str);
-                        println!("  Hardlink Deduplication: {} files", report.hardlink_count);
-                        println!("\nTop-Level Categories:");
+                        ui::field("Physical Allocation", format!("{}", phys_str));
+                        ui::field("Hardlink Deduplication", format!("{} files", report.hardlink_count));
+                        ui::line(format!("\nTop-Level Categories:"));
                         for (cat, stats) in &report.category_breakdown {
                             let cat_phys = match stats.physical_allocated_gb {
                                 Some(gb) => format!("{:>6.2} GB physical", gb),
@@ -882,11 +899,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                             } else {
                                 String::new()
                             };
-                            println!("  {:<20} {:>8} files  {:>6.2} GB logical  {} {}",
-                                cat, stats.file_count, stats.logical_gb, cat_phys, inacc_note);
+                            ui::line(format!("  {:<20} {:>8} files  {:>6.2} GB logical  {} {}",
+                                cat, stats.file_count, stats.logical_gb, cat_phys, inacc_note));
                         }
-                        println!("\nPython Virtual Environments: {} detected", report.python_environments.len());
-                        println!("  Top Environments by Size:");
+                        ui::line(format!("\nPython Virtual Environments: {} detected", report.python_environments.len()));
+                        ui::line(format!("  Top Environments by Size:"));
                         for env in report.python_environments.iter().take(8) {
                             let mb = (env.logical_bytes as f64) / (1024.0 * 1024.0);
                             let phys_mb = match env.physical_allocated_bytes {
@@ -895,11 +912,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                             };
                             let edit_flag = if env.has_editable { " [editable]" } else { "" };
                             let native_flag = if env.has_native { " [native]" } else { "" };
-                            println!("    {:<40} {:>7.1} MB logical  {}  Python {:<8} ({} pkgs){}{}",
-                                env.relative_path, mb, phys_mb, env.python_version.as_deref().unwrap_or("unknown"), env.packages.len(), edit_flag, native_flag);
+                            ui::line(format!("    {:<40} {:>7.1} MB logical  {}  Python {:<8} ({} pkgs){}{}",
+                                env.relative_path, mb, phys_mb, env.python_version.as_deref().unwrap_or("unknown"), env.packages.len(), edit_flag, native_flag));
                         }
-                        println!("\nPackage Duplication Analysis:");
-                        println!("  Duplicated Package Distributions: {} detected", report.package_duplications.len());
+                        ui::line(format!("\nPackage Duplication Analysis:"));
+                        ui::field("Duplicated Package Distributions", format!("{} detected", report.package_duplications.len()));
                         for dup in report.package_duplications.iter().take(8) {
                             let wasted_mb = (dup.total_wasted_bytes as f64) / (1024.0 * 1024.0);
                             let flag = if dup.is_verified_identical {
@@ -907,38 +924,38 @@ fn run(cli: Cli) -> Result<i32, String> {
                             } else {
                                 "[compatible candidate - differing ABI/RECORD]"
                             };
-                            println!("    {:<25} == {:<12} ({:>2} copies, {:>7.1} MB wasted) {}",
-                                dup.package, dup.version, dup.instance_count, wasted_mb, flag);
+                            ui::line(format!("    {:<25} == {:<12} ({:>2} copies, {:>7.1} MB wasted) {}",
+                                dup.package, dup.version, dup.instance_count, wasted_mb, flag));
                         }
-                        println!("\nStorage Savings Model:");
-                        println!("  Conservative (verified identical dedup): {:>6.2} GB ({:.1}% of workspace)",
-                            report.storage_savings.conservative.recoverable_gb, report.storage_savings.conservative.percentage_of_workspace);
-                        println!("    Confidence: {}", report.storage_savings.conservative.confidence);
-                        println!("  Realistic (ephemeral envs + persistent dedup): {:>6.2} GB ({:.1}% of workspace)",
-                            report.storage_savings.realistic.recoverable_gb, report.storage_savings.realistic.percentage_of_workspace);
-                        println!("    Confidence: {}", report.storage_savings.realistic.confidence);
-                        println!("  Theoretical (100% ephemeral venvs)  : {:>6.2} GB ({:.1}% of workspace)",
-                            report.storage_savings.theoretical.recoverable_gb, report.storage_savings.theoretical.percentage_of_workspace);
-                        println!("    Confidence: {}", report.storage_savings.theoretical.confidence);
+                        ui::line(format!("\nStorage Savings Model:"));
+                        ui::line(format!("  Conservative (verified identical dedup): {:>6.2} GB ({:.1}% of workspace)",
+                            report.storage_savings.conservative.recoverable_gb, report.storage_savings.conservative.percentage_of_workspace));
+                        ui::field("Confidence", format!("{}", report.storage_savings.conservative.confidence));
+                        ui::line(format!("  Realistic (ephemeral envs + persistent dedup): {:>6.2} GB ({:.1}% of workspace)",
+                            report.storage_savings.realistic.recoverable_gb, report.storage_savings.realistic.percentage_of_workspace));
+                        ui::field("Confidence", format!("{}", report.storage_savings.realistic.confidence));
+                        ui::line(format!("  Theoretical (100% ephemeral venvs)  : {:>6.2} GB ({:.1}% of workspace)",
+                            report.storage_savings.theoretical.recoverable_gb, report.storage_savings.theoretical.percentage_of_workspace));
+                        ui::field("Confidence", format!("{}", report.storage_savings.theoretical.confidence));
                     }
                 }
                 WorkspaceCommands::PythonEnvs { path } => {
                     let envs = ulvo_discovery::scan_workspace_environments_only(&path)?;
                     if cli.json {
-                        println!("{}", serde_json::json!({
+                        ui::json(serde_json::json!({
                             "schema_version": 1,
                             "workspace_root": path.to_string_lossy(),
                             "total_environments": envs.len(),
                             "environments": envs
                         }));
                     } else {
-                        println!("Discovered Python Virtual Environments ({}) [{}]:", path.display(), envs.len());
+                        ui::line(format!("Discovered Python Virtual Environments ({}) [{}]:", path.display(), envs.len()));
                         for env in envs {
                             let mb = (env.logical_bytes as f64) / (1024.0 * 1024.0);
                             let edit_flag = if env.has_editable { " [editable]" } else { "" };
                             let native_flag = if env.has_native { " [native]" } else { "" };
-                            println!("  {:<50} {:>7.1} MB  Python {:<8}{}{}",
-                                env.relative_path, mb, env.python_version.as_deref().unwrap_or("unknown"), edit_flag, native_flag);
+                            ui::line(format!("  {:<50} {:>7.1} MB  Python {:<8}{}{}",
+                                env.relative_path, mb, env.python_version.as_deref().unwrap_or("unknown"), edit_flag, native_flag));
                         }
                     }
                 }
@@ -946,14 +963,14 @@ fn run(cli: Cli) -> Result<i32, String> {
                     let envs = ulvo_discovery::scan_workspace_environments_only(&path)?;
                     let dups = ulvo_adapters::analyze_package_duplication(&envs);
                     if cli.json {
-                        println!("{}", serde_json::json!({
+                        ui::json(serde_json::json!({
                             "schema_version": 1,
                             "workspace_root": path.to_string_lossy(),
                             "total_duplicate_distributions": dups.len(),
                             "duplicates": dups
                         }));
                     } else {
-                        println!("Duplicate Python Packages Across Environments ({}) [{}]:", path.display(), dups.len());
+                        ui::line(format!("Duplicate Python Packages Across Environments ({}) [{}]:", path.display(), dups.len()));
                         for dup in dups {
                             let wasted_mb = (dup.total_wasted_bytes as f64) / (1024.0 * 1024.0);
                             let flag = if dup.is_verified_identical {
@@ -961,8 +978,8 @@ fn run(cli: Cli) -> Result<i32, String> {
                             } else {
                                 "[compatible candidate]"
                             };
-                            println!("  {:<25} == {:<12} ({:>2} copies, {:>7.1} MB wasted) {}",
-                                dup.package, dup.version, dup.instance_count, wasted_mb, flag);
+                            ui::line(format!("  {:<25} == {:<12} ({:>2} copies, {:>7.1} MB wasted) {}",
+                                dup.package, dup.version, dup.instance_count, wasted_mb, flag));
                         }
                     }
                 }
@@ -972,30 +989,30 @@ fn run(cli: Cli) -> Result<i32, String> {
                     let total_bytes: u64 = envs.iter().map(|e| e.logical_bytes).sum();
                     let savings = ulvo_adapters::calculate_storage_savings(total_bytes, &envs, &dups);
                     if cli.json {
-                        println!("{}", serde_json::json!({
+                        ui::json(serde_json::json!({
                             "schema_version": 1,
                             "workspace_root": path.to_string_lossy(),
                             "storage_savings": savings
                         }));
                     } else {
-                        println!("ULVO Storage Optimization Potential ({}):", path.display());
-                        println!("  Conservative (Package-Store Dedup)   : {:.2} GB ({:.1}%)",
-                            savings.conservative.recoverable_gb, savings.conservative.percentage_of_workspace);
-                        println!("    Confidence: {}", savings.conservative.confidence);
+                        ui::heading(format!("ULVO Storage Optimization Potential ({}):", path.display()));
+                        ui::line(format!("  Conservative (Package-Store Dedup)   : {:.2} GB ({:.1}%)",
+                            savings.conservative.recoverable_gb, savings.conservative.percentage_of_workspace));
+                        ui::field("Confidence", format!("{}", savings.conservative.confidence));
                         for a in &savings.conservative.assumptions {
-                            println!("      - {}", a);
+                            ui::line(format!("      - {}", a));
                         }
-                        println!("  Realistic (uv cache + ephemeral envs): {:.2} GB ({:.1}%)",
-                            savings.realistic.recoverable_gb, savings.realistic.percentage_of_workspace);
-                        println!("    Confidence: {}", savings.realistic.confidence);
+                        ui::line(format!("  Realistic (uv cache + ephemeral envs): {:.2} GB ({:.1}%)",
+                            savings.realistic.recoverable_gb, savings.realistic.percentage_of_workspace));
+                        ui::field("Confidence", format!("{}", savings.realistic.confidence));
                         for a in &savings.realistic.assumptions {
-                            println!("      - {}", a);
+                            ui::line(format!("      - {}", a));
                         }
-                        println!("  Theoretical (100% ephemeral venvs)  : {:.2} GB ({:.1}%)",
-                            savings.theoretical.recoverable_gb, savings.theoretical.percentage_of_workspace);
-                        println!("    Confidence: {}", savings.theoretical.confidence);
+                        ui::line(format!("  Theoretical (100% ephemeral venvs)  : {:.2} GB ({:.1}%)",
+                            savings.theoretical.recoverable_gb, savings.theoretical.percentage_of_workspace));
+                        ui::field("Confidence", format!("{}", savings.theoretical.confidence));
                         for a in &savings.theoretical.assumptions {
-                            println!("      - {}", a);
+                            ui::line(format!("      - {}", a));
                         }
                     }
                 }
@@ -1010,14 +1027,14 @@ fn run(cli: Cli) -> Result<i32, String> {
                     let svc = ulvo_services::UlvoServices::new(&vault_path);
                     let result = svc.projects().scan_and_sync_workspace(Some(&path), Some(depth))?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Workspace Project Scan: {} (depth: {})", path.display(), depth);
-                        println!("Discovered/Updated: {} projects", result.len());
-                        println!("{:<14} {:<24} {:<10} {}", "STATE", "NAME", "ECOSYSTEM", "PATH");
-                        println!("{}", "-".repeat(80));
+                        ui::heading(format!("ULVO Workspace Project Scan: {} (depth: {})", path.display(), depth));
+                        ui::line(format!("Discovered/Updated: {} projects", result.len()));
+                        ui::line(format!("{:<14} {:<24} {:<10} {}", "STATE", "NAME", "ECOSYSTEM", "PATH"));
+                        ui::line(format!("{}", "-".repeat(80)));
                         for p in &result {
-                            println!("{:<14} {:<24} {:<10} {}", format!("{:?}", p.registration_state), p.name, p.ecosystem, p.canonical_path);
+                            ui::line(format!("{:<14} {:<24} {:<10} {}", format!("{:?}", p.registration_state), p.name, p.ecosystem, p.canonical_path));
                         }
                     }
                     Ok(0)
@@ -1026,13 +1043,13 @@ fn run(cli: Cli) -> Result<i32, String> {
                     let svc = ulvo_services::UlvoServices::new(&vault_path);
                     let result = svc.projects().list_registered_projects()?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Registered Projects: {} total", result.len());
-                        println!("{:<14} {:<24} {:<10} {}", "STATE", "NAME", "ECOSYSTEM", "PATH");
-                        println!("{}", "-".repeat(80));
+                        ui::heading(format!("ULVO Registered Projects: {} total", result.len()));
+                        ui::line(format!("{:<14} {:<24} {:<10} {}", "STATE", "NAME", "ECOSYSTEM", "PATH"));
+                        ui::line(format!("{}", "-".repeat(80)));
                         for p in &result {
-                            println!("{:<14} {:<24} {:<10} {}", format!("{:?}", p.registration_state), p.name, p.ecosystem, p.canonical_path);
+                            ui::line(format!("{:<14} {:<24} {:<10} {}", format!("{:?}", p.registration_state), p.name, p.ecosystem, p.canonical_path));
                         }
                     }
                     Ok(0)
@@ -1041,9 +1058,9 @@ fn run(cli: Cli) -> Result<i32, String> {
                     let svc = ulvo_services::UlvoServices::new(&vault_path);
                     let result = svc.projects().register_project(&path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("[OK] Registered project '{}' [{:?}] at {}", result.name, result.registration_state, result.canonical_path);
+                        ui::line(format!("[OK] Registered project '{}' [{:?}] at {}", result.name, result.registration_state, result.canonical_path));
                     }
                     Ok(0)
                 }
@@ -1056,44 +1073,44 @@ fn run(cli: Cli) -> Result<i32, String> {
                 ProjectCommands::Inspect { project_path } => {
                     let result = orchestrator.inspect(&project_path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Project Inspection ({})", result.path);
-                        println!("  Native manifests: {}", if result.native_manifests.is_empty() { "none".to_string() } else { result.native_manifests.join(", ") });
+                        ui::heading(format!("ULVO Project Inspection ({})", result.path));
+                        ui::field("Native manifests", format!("{}", if result.native_manifests.is_empty() { "none".to_string() } else { result.native_manifests.join(", ") }));
                         if let Some(ref m) = result.ulvo_manifest {
-                            println!("  ULVO manifest:    valid (name: '{}', schema: {})", m.project_name().unwrap_or("unnamed"), m.schema_version);
-                            println!("  Runtimes:         {:?}", m.runtimes);
+                            ui::field("ULVO manifest", format!("valid (name: '{}', schema: {})", m.project_name().unwrap_or("unnamed"), m.schema_version));
+                            ui::field("Runtimes", format!("{:?}", m.runtimes));
                             if let Some(ref pm) = m.package_manager {
-                                println!("  Package Manager:  {} (reqs: {:?})", pm.name.as_deref().unwrap_or("unknown"), pm.requirements);
+                                ui::field("Package Manager", format!("{} (reqs: {:?})", pm.name.as_deref().unwrap_or("unknown"), pm.requirements));
                             }
                             if let Some(ref lc) = m.lifecycle {
-                                println!("  Lifecycle:        {} (timeout: {}s, auto_reclaim: {:?})",
+                                ui::line(format!("  Lifecycle:        {} (timeout: {}s, auto_reclaim: {:?})",
                                     lc.policy.as_deref().unwrap_or("ephemeral"),
                                     lc.lease_timeout_seconds.unwrap_or(300),
                                     lc.allow_reclaim_on_quiescence.unwrap_or(false)
-                                );
+                                ));
                             }
                         } else {
-                            println!("  ULVO manifest:    absent");
+                            ui::field("ULVO manifest", format!("absent"));
                         }
-                        for diagnostic in result.diagnostics { println!("  Note: {diagnostic}"); }
+                        for diagnostic in result.diagnostics { ui::field("Note", format!("{diagnostic}")); }
                     }
                     Ok(0)
                 }
                 ProjectCommands::Resolve { project_path } => {
                     let result = orchestrator.resolve(&project_path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Project Resolution ({})", result.project_path);
-                        println!("  Project Name:            {}", result.project_name);
-                        println!("  Runtime Requested:       {}", result.runtime_requested);
-                        println!("  Runtime Resolved:        {}", result.runtime_resolved);
-                        println!("  Package Manager:         {}", result.package_manager);
-                        println!("  Requirement Files:       {}", if result.requirement_files.is_empty() { "none".to_string() } else { result.requirement_files.join(", ") });
-                        println!("  Environment Target:      {}", result.environment_target_path);
-                        println!("  Specification Hash:      {}", result.specification_hash);
-                        println!("  Lifecycle State:         {}", result.state);
+                        ui::heading(format!("ULVO Project Resolution ({})", result.project_path));
+                        ui::field("Project Name", format!("{}", result.project_name));
+                        ui::field("Runtime Requested", format!("{}", result.runtime_requested));
+                        ui::field("Runtime Resolved", format!("{}", result.runtime_resolved));
+                        ui::field("Package Manager", format!("{}", result.package_manager));
+                        ui::field("Requirement Files", format!("{}", if result.requirement_files.is_empty() { "none".to_string() } else { result.requirement_files.join(", ") }));
+                        ui::field("Environment Target", format!("{}", result.environment_target_path));
+                        ui::field("Specification Hash", format!("{}", result.specification_hash));
+                        ui::field("Lifecycle State", format!("{}", result.state));
                     }
                     Ok(0)
                 }
@@ -1101,23 +1118,23 @@ fn run(cli: Cli) -> Result<i32, String> {
                     let result = orchestrator.doctor(&project_path)?;
                     let all_passed = result.checks.iter().all(|c| c.passed);
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Project Doctor ({})", result.project_path);
-                        println!("  Overall Status:          {}", if all_passed { "PASSED" } else { "ATTENTION REQUIRED" });
-                        println!("  Manifest Valid:          {}", result.manifest_valid);
-                        println!("  uv Available:            {} ({})", result.uv_available, result.uv_version.as_deref().unwrap_or("not found"));
-                        println!("  Runtime Available:       {} (requested: {}, resolved: {})",
+                        ui::heading(format!("ULVO Project Doctor ({})", result.project_path));
+                        ui::field("Overall Status", format!("{}", if all_passed { "PASSED" } else { "ATTENTION REQUIRED" }));
+                        ui::field("Manifest Valid", format!("{}", result.manifest_valid));
+                        ui::field("uv Available", format!("{} ({})", result.uv_available, result.uv_version.as_deref().unwrap_or("not found")));
+                        ui::line(format!("  Runtime Available:       {} (requested: {}, resolved: {})",
                             result.runtime_available,
                             result.runtime_requested.as_deref().unwrap_or("none"),
                             result.runtime_resolved.as_deref().unwrap_or("none")
-                        );
-                        println!("  Dependencies Resolvable: {}", result.dependencies_resolvable);
-                        println!("  Environment State:       {} ({} active processes)", result.environment_state, result.active_processes);
-                        println!("\n  Diagnostic Checks:");
+                        ));
+                        ui::field("Dependencies Resolvable", format!("{}", result.dependencies_resolvable));
+                        ui::field("Environment State", format!("{} ({} active processes)", result.environment_state, result.active_processes));
+                        ui::line(format!("\n  Diagnostic Checks:"));
                         for check in &result.checks {
                             let flag = if check.passed { "[PASS]" } else { "[FAIL]" };
-                            println!("    {:<7} {}: {}", flag, check.name, check.message);
+                            ui::line(format!("    {:<7} {}: {}", flag, check.name, check.message));
                         }
                     }
                     Ok(if all_passed { 0 } else { 1 })
@@ -1125,22 +1142,22 @@ fn run(cli: Cli) -> Result<i32, String> {
                 ProjectCommands::Connector { project_path } => {
                     let result = orchestrator.audit_connector(&project_path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Thin Project Connector Audit ({})", result.project_path);
-                        println!("  Compliance Verdict:   {}", result.compliance_verdict);
-                        println!("  Manifest Path:        {}", result.manifest_path);
-                        println!("  Connector Directory:  {}", result.connector_dir);
-                        println!("  Total Size:           {} bytes ({:.2} KiB)", result.total_bytes, result.total_bytes as f64 / 1024.0);
-                        println!("  File Count:           {}", result.file_count);
-                        println!("  Target Budget (100K): {}", if result.is_within_target_budget { "PASSED (<= 100 KiB)" } else { "EXCEEDED (> 100 KiB)" });
-                        println!("  Max Budget (10M):     {}", if result.is_within_max_budget { "PASSED (<= 10 MiB)" } else { "VIOLATION (> 10 MiB)" });
-                        println!("  Prohibited Artifacts: {}", if result.prohibited_entries_detected.is_empty() { "none (clean)".to_string() } else { format!("DETECTED: {}", result.prohibited_entries_detected.join(", ")) });
-                        println!("  Native Manifests:     {}", if result.referenced_native_manifests.is_empty() { "none referenced".to_string() } else { result.referenced_native_manifests.join(", ") });
+                        ui::heading(format!("ULVO Thin Project Connector Audit ({})", result.project_path));
+                        ui::field("Compliance Verdict", format!("{}", result.compliance_verdict));
+                        ui::field("Manifest Path", format!("{}", result.manifest_path));
+                        ui::field("Connector Directory", format!("{}", result.connector_dir));
+                        ui::field("Total Size", format!("{} bytes ({:.2} KiB)", result.total_bytes, result.total_bytes as f64 / 1024.0));
+                        ui::field("File Count", format!("{}", result.file_count));
+                        ui::field("Target Budget (100K)", format!("{}", if result.is_within_target_budget { "PASSED (<= 100 KiB)" } else { "EXCEEDED (> 100 KiB)" }));
+                        ui::field("Max Budget (10M)", format!("{}", if result.is_within_max_budget { "PASSED (<= 10 MiB)" } else { "VIOLATION (> 10 MiB)" }));
+                        ui::field("Prohibited Artifacts", format!("{}", if result.prohibited_entries_detected.is_empty() { "none (clean)".to_string() } else { format!("DETECTED: {}", result.prohibited_entries_detected.join(", ")) }));
+                        ui::field("Native Manifests", format!("{}", if result.referenced_native_manifests.is_empty() { "none referenced".to_string() } else { result.referenced_native_manifests.join(", ") }));
                         if !result.diagnostics.is_empty() {
-                            println!("\n  Diagnostics:");
+                            ui::line(format!("\n  Diagnostics:"));
                             for diag in &result.diagnostics {
-                                println!("    - {diag}");
+                                ui::line(format!("    - {diag}"));
                             }
                         }
                     }
@@ -1150,22 +1167,22 @@ fn run(cli: Cli) -> Result<i32, String> {
                 ProjectCommands::Status { project_path } => {
                     let result = orchestrator.status(&project_path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Project Status ({})", result.project_path);
-                        println!("  Environment ID:       {}", result.environment_id);
-                        println!("  Environment Path:     {}", result.environment_path);
-                        println!("  Lifecycle State:      {}", result.state);
-                        println!("  Materialized:         {}", result.is_materialized);
-                        println!("  Active Processes:     {} (PIDs: {:?})", result.active_pids.len(), result.active_pids);
-                        println!("  Quiescent:            {}", result.is_quiescent);
-                        println!("  Can Reclaim:          {}", result.can_reclaim);
-                        println!("  Python Executable:    {}", result.python_executable.as_deref().unwrap_or("none"));
-                        println!("  Python Version:       {}", result.python_version.as_deref().unwrap_or("none"));
-                        println!("  Specification Hash:   {}", result.specification_hash.as_deref().unwrap_or("none"));
+                        ui::heading(format!("ULVO Project Status ({})", result.project_path));
+                        ui::field("Environment ID", format!("{}", result.environment_id));
+                        ui::field("Environment Path", format!("{}", result.environment_path));
+                        ui::field("Lifecycle State", format!("{}", result.state));
+                        ui::field("Materialized", format!("{}", result.is_materialized));
+                        ui::field("Active Processes", format!("{} (PIDs: {:?})", result.active_pids.len(), result.active_pids));
+                        ui::field("Quiescent", format!("{}", result.is_quiescent));
+                        ui::field("Can Reclaim", format!("{}", result.can_reclaim));
+                        ui::field("Python Executable", format!("{}", result.python_executable.as_deref().unwrap_or("none")));
+                        ui::field("Python Version", format!("{}", result.python_version.as_deref().unwrap_or("none")));
+                        ui::field("Specification Hash", format!("{}", result.specification_hash.as_deref().unwrap_or("none")));
                         if let Some(ref c) = result.connector {
-                            println!("  Connector Status:     {}", c.compliance_verdict);
-                            println!("  Connector Size:       {} bytes ({:.2} KiB)", c.total_bytes, c.total_bytes as f64 / 1024.0);
+                            ui::field("Connector Status", format!("{}", c.compliance_verdict));
+                            ui::field("Connector Size", format!("{} bytes ({:.2} KiB)", c.total_bytes, c.total_bytes as f64 / 1024.0));
                         }
                     }
                     Ok(0)
@@ -1178,7 +1195,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path)?;
             let exec_res = orchestrator.run_structured(&project_path, &command, keep_env)?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&exec_res).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&exec_res).map_err(|e| e.to_string())?);
             }
             Ok(exec_res.exit_code)
         }
@@ -1189,42 +1206,32 @@ fn run(cli: Cli) -> Result<i32, String> {
                 CacheCommands::Status => {
                     let rep = orchestrator.cache_status()?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Package Cache Governance Status");
-                        println!("  Vault Packages Dir:      {}", rep.vault_packages_dir);
-                        println!("  Total Physical Storage:  {} bytes ({:.2} MB, {:.2} GB)", rep.total_physical_bytes, rep.total_physical_bytes as f64 / 1_048_576.0, rep.total_physical_bytes as f64 / 1_073_741_824.0);
-                        println!("  Total Managed Files:     {}", rep.total_files);
-                        println!();
-                        println!("  Package Manager   | Policy      | Files       | Physical MB | Detail");
-                        println!("  ------------------------------------------------------------------------------------------");
-                        for pm in &rep.package_managers {
-                            println!("  {:<17} | {:<11?} | {:<11} | {:>11.2} | {}",
-                                pm.name,
-                                pm.classification,
-                                pm.file_count,
-                                pm.physical_bytes as f64 / 1_048_576.0,
-                                pm.detail
-                            );
-                        }
+                        ui::heading("ULVO Package Cache Governance Status");
+                        ui::field("Vault Packages Dir", format!("{}", rep.vault_packages_dir));
+                        ui::field("Total Physical Storage", format!("{} bytes ({:.2} MB, {:.2} GB)", rep.total_physical_bytes, rep.total_physical_bytes as f64 / 1_048_576.0, rep.total_physical_bytes as f64 / 1_073_741_824.0));
+                        ui::field("Total Managed Files", format!("{}", rep.total_files));
+                        ui::line("");
+                        ui::table(&["Package manager","Policy","Files","Physical MB","Detail"],rep.package_managers.iter().map(|pm|vec![pm.name.clone(),format!("{:?}",pm.classification),pm.file_count.to_string(),format!("{:.2}",pm.physical_bytes as f64 / 1_048_576.0),pm.detail.clone()]).collect());
                     }
                     Ok(0)
                 }
                 CacheCommands::Prune { dry_run } => {
                     let rep = orchestrator.cache_prune(dry_run)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Package Cache Prune ({})", if rep.is_dry_run { "DRY RUN" } else { "EXECUTED" });
-                        println!("  Target:                      {}", rep.vault_packages_dir);
-                        println!("  Unreferenced Archives Found: {}", rep.unreferenced_archives_found);
-                        println!("  Archives Reclaimed:          {}", rep.unreferenced_archives_reclaimed);
-                        println!("  Physical Storage Reclaimed:  {} bytes ({:.2} MB)", rep.physical_bytes_reclaimed, rep.physical_bytes_reclaimed as f64 / 1_048_576.0);
+                        ui::heading(format!("ULVO Package Cache Prune ({})", if rep.is_dry_run { "DRY RUN" } else { "EXECUTED" }));
+                        ui::field("Target", format!("{}", rep.vault_packages_dir));
+                        ui::field("Unreferenced Archives Found", format!("{}", rep.unreferenced_archives_found));
+                        ui::field("Archives Reclaimed", format!("{}", rep.unreferenced_archives_reclaimed));
+                        ui::field("Physical Storage Reclaimed", format!("{} bytes ({:.2} MB)", rep.physical_bytes_reclaimed, rep.physical_bytes_reclaimed as f64 / 1_048_576.0));
                         if let Some(delta) = rep.volume_free_bytes_delta {
-                            println!("  Volume Free Space Delta:     {} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0);
+                            ui::field("Volume Free Space Delta", format!("{} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0));
                         }
                         for d in &rep.details {
-                            println!("    - {}", d);
+                            ui::line(format!("    - {}", d));
                         }
                     }
                     Ok(0)
@@ -1232,18 +1239,18 @@ fn run(cli: Cli) -> Result<i32, String> {
                 CacheCommands::Gc { max_gb, dry_run } => {
                     let rep = orchestrator.cache_gc(max_gb, dry_run)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Package Cache Deep Garbage Collection ({})", if rep.is_dry_run { "DRY RUN" } else { "EXECUTED" });
-                        println!("  Target:                      {}", rep.vault_packages_dir);
+                        ui::heading(format!("ULVO Package Cache Deep Garbage Collection ({})", if rep.is_dry_run { "DRY RUN" } else { "EXECUTED" }));
+                        ui::field("Target", format!("{}", rep.vault_packages_dir));
                         if let Some(b) = rep.target_budget_bytes {
-                            println!("  Storage Budget:              {} bytes ({:.2} GB)", b, b as f64 / 1_073_741_824.0);
+                            ui::field("Storage Budget", format!("{} bytes ({:.2} GB)", b, b as f64 / 1_073_741_824.0));
                         }
-                        println!("  Cache Size Before:           {:.2} MB", rep.bytes_before as f64 / 1_048_576.0);
-                        println!("  Cache Size After:            {:.2} MB", rep.bytes_after as f64 / 1_048_576.0);
-                        println!("  Physical Storage Reclaimed:  {} bytes ({:.2} MB)", rep.physical_bytes_reclaimed, rep.physical_bytes_reclaimed as f64 / 1_048_576.0);
+                        ui::field("Cache Size Before", format!("{:.2} MB", rep.bytes_before as f64 / 1_048_576.0));
+                        ui::field("Cache Size After", format!("{:.2} MB", rep.bytes_after as f64 / 1_048_576.0));
+                        ui::field("Physical Storage Reclaimed", format!("{} bytes ({:.2} MB)", rep.physical_bytes_reclaimed, rep.physical_bytes_reclaimed as f64 / 1_048_576.0));
                         if let Some(delta) = rep.volume_free_bytes_delta {
-                            println!("  Volume Free Space Delta:     {} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0);
+                            ui::field("Volume Free Space Delta", format!("{} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0));
                         }
                     }
                     Ok(0)
@@ -1257,27 +1264,27 @@ fn run(cli: Cli) -> Result<i32, String> {
                 EnvCommands::Status { project_path } => {
                     let result = orchestrator.status(&project_path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Environment Status ({})", result.project_path);
-                        println!("  Environment ID:     {}", result.environment_id);
-                        println!("  Environment Path:   {}", result.environment_path);
-                        println!("  Lifecycle State:    {}", result.state);
-                        println!("  Materialized:       {}", result.is_materialized);
-                        println!("  Quiescent:          {}", result.is_quiescent);
-                        println!("  Can Reclaim:        {}", result.can_reclaim);
-                        println!("  Active Processes:   {}", result.active_pids.len());
+                        ui::heading(format!("ULVO Environment Status ({})", result.project_path));
+                        ui::field("Environment ID", format!("{}", result.environment_id));
+                        ui::field("Environment Path", format!("{}", result.environment_path));
+                        ui::field("Lifecycle State", format!("{}", result.state));
+                        ui::field("Materialized", format!("{}", result.is_materialized));
+                        ui::field("Quiescent", format!("{}", result.is_quiescent));
+                        ui::field("Can Reclaim", format!("{}", result.can_reclaim));
+                        ui::field("Active Processes", format!("{}", result.active_pids.len()));
                         if !result.active_pids.is_empty() {
-                            println!("    PIDs:             {:?}", result.active_pids);
+                            ui::field("PIDs", format!("{:?}", result.active_pids));
                         }
                         if let Some(ref spec) = result.specification_hash {
-                            println!("  Specification Hash: {}", spec);
+                            ui::field("Specification Hash", format!("{}", spec));
                         }
                         if let Some(ref exe) = result.python_executable {
-                            println!("  Python Executable:  {}", exe);
+                            ui::field("Python Executable", format!("{}", exe));
                         }
                         if let Some(ref ver) = result.python_version {
-                            println!("  Python Version:     {}", ver);
+                            ui::field("Python Version", format!("{}", ver));
                         }
                     }
                     Ok(0)
@@ -1285,83 +1292,71 @@ fn run(cli: Cli) -> Result<i32, String> {
                 EnvCommands::Reclaim { project_path } => {
                     let result = orchestrator.reclaim(&project_path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Environment Reclaim ({})", result.project_path);
-                        println!("  Environment ID:     {}", result.environment_id);
-                        println!("  Environment Path:   {}", result.environment_path);
-                        println!("  Reclaimed:          {}", result.reclaimed);
-                        println!("  Physical Freed:     {} bytes ({:.2} MB, {} files)",
+                        ui::heading(format!("ULVO Environment Reclaim ({})", result.project_path));
+                        ui::field("Environment ID", format!("{}", result.environment_id));
+                        ui::field("Environment Path", format!("{}", result.environment_path));
+                        ui::field("Reclaimed", format!("{}", result.reclaimed));
+                        ui::line(format!("  Physical Freed:     {} bytes ({:.2} MB, {} files)",
                             result.physical_bytes_reclaimed,
                             (result.physical_bytes_reclaimed as f64) / (1024.0 * 1024.0),
                             result.file_count_reclaimed
-                        );
+                        ));
                         if let Some(delta) = result.volume_free_bytes_delta {
-                            println!("  Volume Delta:       {} bytes", delta);
+                            ui::field("Volume Delta", format!("{} bytes", delta));
                         }
-                        println!("  Status:             {}", result.message);
+                        ui::field("Status", format!("{}", result.message));
                     }
                     Ok(0)
                 }
                 EnvCommands::Audit => {
                     let audit = orchestrator.audit_vault_environments()?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&audit).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&audit).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Vault Environments Audit");
-                        println!("  Vault Environments Dir: {}", audit.vault_environments_dir);
-                        println!("  Total Environments:     {}", audit.total_environments);
-                        println!("  Active Environments:    {}", audit.active_environments);
-                        println!("  Reclaimable (Inactive): {}", audit.reclaimable_environments);
-                        println!("  Aborted Materialization:{}", audit.aborted_environments);
-                        println!("  Unknown Directories:    {}", audit.unknown_environments);
-                        println!("  Total Logical Storage:  {} bytes ({:.2} MB)", audit.total_logical_bytes, audit.total_logical_bytes as f64 / 1_048_576.0);
-                        println!("  Total Physical Storage: {} bytes ({:.2} MB)", audit.total_physical_bytes, audit.total_physical_bytes as f64 / 1_048_576.0);
+                        ui::heading("ULVO Vault Environments Audit");
+                        ui::field("Vault Environments Dir", format!("{}", audit.vault_environments_dir));
+                        ui::field("Total Environments", format!("{}", audit.total_environments));
+                        ui::field("Active Environments", format!("{}", audit.active_environments));
+                        ui::field("Reclaimable (Inactive)", format!("{}", audit.reclaimable_environments));
+                        ui::line(format!("  Aborted Materialization:{}", audit.aborted_environments));
+                        ui::field("Unknown Directories", format!("{}", audit.unknown_environments));
+                        ui::field("Total Logical Storage", format!("{} bytes ({:.2} MB)", audit.total_logical_bytes, audit.total_logical_bytes as f64 / 1_048_576.0));
+                        ui::field("Total Physical Storage", format!("{} bytes ({:.2} MB)", audit.total_physical_bytes, audit.total_physical_bytes as f64 / 1_048_576.0));
                         let sharing_ratio = if audit.total_physical_bytes > 0 {
                             audit.total_logical_bytes as f64 / audit.total_physical_bytes as f64
                         } else {
                             1.0
                         };
-                        println!("  Hardlink Sharing Ratio: {:.2}x", sharing_ratio);
-                        println!();
-                        println!("  Environment ID                         | State        | Active | Physical MB | Owner Project");
-                        println!("  --------------------------------------------------------------------------------------------------");
-                        for item in &audit.items {
-                            let owner = item.project_path.as_deref().unwrap_or(if item.is_aborted_materialization { "[ABORTED]" } else { "-" });
-                            println!(
-                                "  {:<38} | {:<12} | {:<6} | {:>11.2} | {}",
-                                item.environment_id,
-                                item.state,
-                                item.active_pids.len(),
-                                item.physical_bytes as f64 / 1_048_576.0,
-                                owner
-                            );
-                        }
+                        ui::field("Hardlink Sharing Ratio", format!("{:.2}x", sharing_ratio));
+                        ui::line("");
+                        ui::table(&["Environment ID","State","Active","Physical MB","Owner project"],audit.items.iter().map(|item|vec![item.environment_id.clone(),item.state.to_string(),item.active_pids.len().to_string(),format!("{:.2}",item.physical_bytes as f64 / 1_048_576.0),item.project_path.clone().unwrap_or_else(||if item.is_aborted_materialization { "[ABORTED]".into() } else { "-".into() })]).collect());
                     }
                     Ok(0)
                 }
                 EnvCommands::Prune { dry_run } => {
                     let gc_report = orchestrator.reclaim_all_inactive_environments(dry_run)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&gc_report).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&gc_report).map_err(|e| e.to_string())?);
                     } else {
                         let mode = if dry_run { "[DRY RUN] " } else { "" };
-                        println!("ULVO Vault Environments Prune {}", mode);
-                        println!("  Vault Environments Dir:     {}", gc_report.vault_environments_dir);
-                        println!("  Total Scanned:              {}", gc_report.total_scanned);
-                        println!("  Reclaimed Environments:     {}", gc_report.reclaimed_count);
-                        println!("  Blocked Active (Protected): {}", gc_report.blocked_active_count);
-                        println!("  Preserved Unknown:          {}", gc_report.preserved_unknown_count);
-                        println!("  Physical Storage Reclaimed: {} bytes ({:.2} MB)",
+                        ui::heading(format!("ULVO Vault Environments Prune {}", mode));
+                        ui::field("Vault Environments Dir", format!("{}", gc_report.vault_environments_dir));
+                        ui::field("Total Scanned", format!("{}", gc_report.total_scanned));
+                        ui::field("Reclaimed Environments", format!("{}", gc_report.reclaimed_count));
+                        ui::field("Blocked Active (Protected)", format!("{}", gc_report.blocked_active_count));
+                        ui::field("Preserved Unknown", format!("{}", gc_report.preserved_unknown_count));
+                        ui::line(format!("  Physical Storage Reclaimed: {} bytes ({:.2} MB)",
                             gc_report.physical_bytes_reclaimed,
-                            gc_report.physical_bytes_reclaimed as f64 / 1_048_576.0);
+                            gc_report.physical_bytes_reclaimed as f64 / 1_048_576.0));
                         if let Some(delta) = gc_report.volume_free_bytes_delta {
-                            println!("  Volume Free Space Delta:    {} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0);
+                            ui::field("Volume Free Space Delta", format!("{} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0));
                         }
-                        println!();
+                        ui::line("");
                         for item in &gc_report.reclaimed_items {
                             let status = if item.reclaimed { "[RECLAIMED]" } else { "[BLOCKED]" };
-                            println!("  {} {} -> {}", status, item.environment_id, item.message);
+                            ui::line(format!("  {} {} -> {}", status, item.environment_id, item.message));
                         }
                     }
                     Ok(0)
@@ -1380,11 +1375,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                     selected.extend(projects.into_iter().filter(|p| p.classification == ulvo_core::ProjectClassification::Standard && p.ecosystem.contains("Python")).map(|p| PathBuf::from(p.canonical_path)));
                 }
                 let result = batch.review(selected)?;
-                println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); return Ok(0);
+                ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); return Ok(0);
             }
             if let MigrateCommands::BatchApply { approved_plan_id, project } = &subcommand {
                 let result = batch.apply_selected(approved_plan_id, project)?;
-                println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); return Ok(0);
+                ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); return Ok(0);
             }
             let orchestrator = ulvo_discovery::MigrationOrchestrator::new(vault_path)?;
             match subcommand {
@@ -1392,31 +1387,31 @@ fn run(cli: Cli) -> Result<i32, String> {
                 MigrateCommands::Scan { path } => {
                     let result = orchestrator.scan(&path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Workspace Migration Scan ({})", result.workspace_root);
-                        println!("  Discovered Candidates:     {}", result.total_candidates);
-                        println!("  Total Logical Storage:     {} bytes ({:.2} MB)",
+                        ui::heading(format!("ULVO Workspace Migration Scan ({})", result.workspace_root));
+                        ui::field("Discovered Candidates", format!("{}", result.total_candidates));
+                        ui::line(format!("  Total Logical Storage:     {} bytes ({:.2} MB)",
                             result.total_logical_bytes,
                             result.total_logical_bytes as f64 / 1_048_576.0
-                        );
-                        println!("  Total Physical Allocation: {} bytes ({:.2} MB)",
+                        ));
+                        ui::line(format!("  Total Physical Allocation: {} bytes ({:.2} MB)",
                             result.total_physical_allocated_bytes,
                             result.total_physical_allocated_bytes as f64 / 1_048_576.0
-                        );
-                        println!("\n  Candidates:");
+                        ));
+                        ui::line(format!("\n  Candidates:"));
                         for c in &result.candidates {
                             let size_mb = c.physical_allocated_bytes.unwrap_or(c.logical_bytes) as f64 / 1_048_576.0;
-                            println!("    - {:<28} [{:<6}] Size: {:>8.2} MB | Reproducibility: {:<20} | Status: {:<10} | Risk: {:<8}",
+                            ui::line(format!("    - {:<28} [{:<6}] Size: {:>8.2} MB | Reproducibility: {:<20} | Status: {:<10} | Risk: {:<8}",
                                 c.project_name,
                                 c.python_version.as_deref().unwrap_or("?"),
                                 size_mb,
                                 c.reproducibility.to_string(),
                                 c.status.to_string(),
                                 c.risk_level.to_string(),
-                            );
+                            ));
                             if let Some(ref reason) = c.blocker_reason {
-                                println!("        Note: {}", reason);
+                                ui::field("Note", format!("{}", reason));
                             }
                         }
                     }
@@ -1425,28 +1420,28 @@ fn run(cli: Cli) -> Result<i32, String> {
                 MigrateCommands::Plan { path, safety_reserve } => {
                     let result = orchestrator.plan(&path, safety_reserve)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Migration Capacity-Aware Plan ({})", result.workspace_root);
-                        println!("  Drive Free Storage:        {:.2} MB ({} bytes)",
+                        ui::heading(format!("ULVO Migration Capacity-Aware Plan ({})", result.workspace_root));
+                        ui::line(format!("  Drive Free Storage:        {:.2} MB ({} bytes)",
                             result.drive_free_bytes as f64 / 1_048_576.0,
                             result.drive_free_bytes
-                        );
-                        println!("  Safety Reserve:            {:.2} MB",
+                        ));
+                        ui::line(format!("  Safety Reserve:            {:.2} MB",
                             result.safety_reserve_bytes as f64 / 1_048_576.0
-                        );
-                        println!("  Available Budget:          {:.2} MB",
+                        ));
+                        ui::line(format!("  Available Budget:          {:.2} MB",
                             result.available_budget_bytes as f64 / 1_048_576.0
-                        );
-                        println!("  Total Recoverable Storage: {:.2} MB",
+                        ));
+                        ui::line(format!("  Total Recoverable Storage: {:.2} MB",
                             result.total_recoverable_bytes as f64 / 1_048_576.0
-                        );
-                        println!("  Capacity-Blocked Storage:  {:.2} MB",
+                        ));
+                        ui::line(format!("  Capacity-Blocked Storage:  {:.2} MB",
                             result.capacity_blocked_bytes as f64 / 1_048_576.0
-                        );
-                        println!("\n  Prioritized Migration Queue (Ordered):");
+                        ));
+                        ui::line(format!("\n  Prioritized Migration Queue (Ordered):"));
                         if result.prioritized_queue.is_empty() {
-                            println!("    (No candidates currently eligible within capacity budget)");
+                            ui::line(format!("    (No candidates currently eligible within capacity budget)"));
                         } else {
                             for (idx, p) in result.prioritized_queue.iter().enumerate() {
                                 let cand = result.candidates.iter().find(|c| &c.project_path == p);
@@ -1458,9 +1453,9 @@ fn run(cli: Cli) -> Result<i32, String> {
                                     ),
                                     None => ("unknown", 0.0, "unknown".to_string()),
                                 };
-                                println!("    {:>2}. {:<24} Size: {:>7.2} MB | Reproducibility: {:<20} | Path: {}",
+                                ui::line(format!("    {:>2}. {:<24} Size: {:>7.2} MB | Reproducibility: {:<20} | Path: {}",
                                     idx + 1, name, size_mb, repro, p
-                                );
+                                ));
                             }
                         }
                     }
@@ -1470,19 +1465,18 @@ fn run(cli: Cli) -> Result<i32, String> {
                     let result = orchestrator.verify(&project_path)?;
                     let can_retire = result.can_retire;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Migration Safety Gate Verification");
-                        println!("  Project Path:       {}", result.project_path);
-                        println!("  Legacy Environment: {}", result.legacy_env_path);
-                        println!("  Retirement Status:  {}", if can_retire { "ELIGIBLE FOR RETIREMENT" } else { "RETIREMENT BLOCKED" });
-                        println!("\n  Safety Gates (A - J):");
+                        ui::heading("ULVO Migration Safety Gate Verification");
+                        ui::field("Project Path", format!("{}", result.project_path));
+                        ui::field("Legacy Environment", format!("{}", result.legacy_env_path));
+                        ui::field("Retirement Status", format!("{}", if can_retire { "ELIGIBLE FOR RETIREMENT" } else { "RETIREMENT BLOCKED" }));
+                        ui::line(format!("\n  Safety Gates (A - J):"));
                         for gate in &result.gates {
-                            let flag = if gate.passed { "[PASS]" } else { "[FAIL]" };
-                            println!("    {:<7} {}: {}", flag, gate.name, gate.message);
+                            ui::gate(&gate.name,gate.passed,&gate.message);
                         }
                         if let Some(ref diag) = result.diagnostic {
-                            println!("\n  Diagnostic: {}", diag);
+                            ui::line(format!("\n  Diagnostic: {}", diag));
                         }
                     }
                     Ok(if can_retire { 0 } else { 1 })
@@ -1490,48 +1484,48 @@ fn run(cli: Cli) -> Result<i32, String> {
                 MigrateCommands::Apply { project_path } => {
                     let result = orchestrator.apply(&project_path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Migration Apply Integration");
-                        println!("  Project Path:         {}", result.project_path);
-                        println!("  Manifest Path:        {}", result.manifest_path);
-                        println!("  Manifest Created:     {}", result.manifest_created);
-                        println!("  Legacy Env Untouched: {}", result.legacy_env_untouched);
-                        println!("  Status:               {}", result.message);
+                        ui::heading("ULVO Migration Apply Integration");
+                        ui::field("Project Path", format!("{}", result.project_path));
+                        ui::field("Manifest Path", format!("{}", result.manifest_path));
+                        ui::field("Manifest Created", format!("{}", result.manifest_created));
+                        ui::field("Legacy Env Untouched", format!("{}", result.legacy_env_untouched));
+                        ui::field("Status", format!("{}", result.message));
                     }
                     Ok(0)
                 }
                 MigrateCommands::Retire { project_path, yes } => {
                     let result = orchestrator.retire(&project_path, yes)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Migration Legacy Environment Retirement");
-                        println!("  Project Path:        {}", result.project_path);
-                        println!("  Retired Target:      {}", result.legacy_env_path);
-                        println!("  Physical Freed:      {} bytes ({:.2} MB)",
+                        ui::heading("ULVO Migration Legacy Environment Retirement");
+                        ui::field("Project Path", format!("{}", result.project_path));
+                        ui::field("Retired Target", format!("{}", result.legacy_env_path));
+                        ui::line(format!("  Physical Freed:      {} bytes ({:.2} MB)",
                             result.physical_bytes_reclaimed,
                             result.physical_bytes_reclaimed as f64 / 1_048_576.0
-                        );
+                        ));
                         if let Some(delta) = result.volume_free_bytes_delta {
-                            println!("  Volume Delta:        {} bytes", delta);
+                            ui::field("Volume Delta", format!("{} bytes", delta));
                         }
-                        println!("  Post-Verification:   {}", if result.post_verification_passed { "PASSED" } else { "FAILED" });
-                        println!("  Status:              {}", result.message);
+                        ui::field("Post-Verification", format!("{}", if result.post_verification_passed { "PASSED" } else { "FAILED" }));
+                        ui::field("Status", format!("{}", result.message));
                     }
                     Ok(0)
                 }
                 MigrateCommands::Status { path } => {
                     let candidates = orchestrator.status(&path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&candidates).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&candidates).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Migration Status ({})", path.display());
+                        ui::heading(format!("ULVO Migration Status ({})", path.display()));
                         for c in &candidates {
                             let size_mb = c.physical_allocated_bytes.unwrap_or(c.logical_bytes) as f64 / 1_048_576.0;
-                            println!("  - {:<24} Size: {:>7.2} MB | Status: {:<12} | Risk: {:<8} | Integrated: {}",
+                            ui::line(format!("  - {:<24} Size: {:>7.2} MB | Status: {:<12} | Risk: {:<8} | Integrated: {}",
                                 c.project_name, size_mb, c.status.to_string(), c.risk_level.to_string(), c.ulvo_integrated
-                            );
+                            ));
                         }
                     }
                     Ok(0)
@@ -1539,45 +1533,21 @@ fn run(cli: Cli) -> Result<i32, String> {
                 MigrateCommands::Report { path } => {
                     let result = orchestrator.report(&path)?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Workspace Migration & Reclamation Report");
-                        println!("  Workspace Root:                   {}", result.workspace_root);
-                        println!("  Discovered Environments:          {}", result.total_environments_discovered);
-                        println!("  Successfully Integrated Projects: {}", result.successfully_integrated_projects);
-                        println!("  Verified Retirements:             {}", result.verified_retirements);
-                        println!("  Blocked Environments:             {}", result.blocked_environments);
-                        println!("  Remaining Legacy Environments:    {}", result.remaining_legacy_environments);
-                        println!("  Total Measured Physical Recovery: {} bytes ({:.2} MB)",
+                        ui::heading("ULVO Workspace Migration & Reclamation Report");
+                        ui::field("Workspace Root", format!("{}", result.workspace_root));
+                        ui::field("Discovered Environments", format!("{}", result.total_environments_discovered));
+                        ui::field("Successfully Integrated Projects", format!("{}", result.successfully_integrated_projects));
+                        ui::field("Verified Retirements", format!("{}", result.verified_retirements));
+                        ui::field("Blocked Environments", format!("{}", result.blocked_environments));
+                        ui::field("Remaining Legacy Environments", format!("{}", result.remaining_legacy_environments));
+                        ui::line(format!("  Total Measured Physical Recovery: {} bytes ({:.2} MB)",
                             result.total_measured_physical_recovered_bytes,
                             result.total_measured_physical_recovered_bytes as f64 / 1_048_576.0
-                        );
-                        println!("\n  Migration Summary Table:");
-                        println!("  {:<24} | {:<7} | {:>9} | {:<16} | {:<10} | {:<10} | {:<14} | {:>9} | {:<15}",
-                            "Project Name", "Python", "Phys MB", "Reproducibility", "ULVO Int", "Func Ver", "Eligibility", "Recov MB", "Blocker"
-                        );
-                        println!("  {}", "-".repeat(125));
-                        for row in &result.summary_table {
-                            let phys_mb = row.physical_bytes as f64 / 1_048_576.0;
-                            let recov_mb = row.actual_recovered_bytes as f64 / 1_048_576.0;
-                            let blocker_str = row.blocker.as_deref().unwrap_or("-");
-                            let truncated_blocker = if blocker_str.len() > 25 {
-                                &blocker_str[..25]
-                            } else {
-                                blocker_str
-                            };
-                            println!("  {:<24} | {:<7} | {:>9.2} | {:<16} | {:<10} | {:<10} | {:<14} | {:>9.2} | {}",
-                                if row.project_name.len() > 24 { &row.project_name[..24] } else { &row.project_name },
-                                if row.python_version.len() > 7 { &row.python_version[..7] } else { &row.python_version },
-                                phys_mb,
-                                if row.reproducibility.len() > 16 { &row.reproducibility[..16] } else { &row.reproducibility },
-                                row.ulvo_integration_status,
-                                row.functional_verification,
-                                row.retirement_eligibility,
-                                recov_mb,
-                                truncated_blocker
-                            );
-                        }
+                        ));
+                        ui::line(format!("\n  Migration Summary Table:"));
+                        ui::table(&["Project name","Python","Phys MB","Reproducibility","ULVO Int","Func Ver","Eligibility","Recov MB","Blocker"],result.summary_table.iter().map(|row|vec![row.project_name.clone(),row.python_version.clone(),format!("{:.2}",row.physical_bytes as f64 / 1_048_576.0),row.reproducibility.clone(),row.ulvo_integration_status.to_string(),row.functional_verification.to_string(),row.retirement_eligibility.to_string(),format!("{:.2}",row.actual_recovered_bytes as f64 / 1_048_576.0),row.blocker.clone().unwrap_or_else(||"-".into())]).collect());
                     }
                     Ok(0)
                 }
@@ -1600,15 +1570,15 @@ fn run(cli: Cli) -> Result<i32, String> {
                             "source": t.discovery_source,
                             "capabilities": t.capabilities,
                         })).collect();
-                        println!("{}", serde_json::to_string_pretty(&json_arr).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&json_arr).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Universal Toolchain Inventory ({} discovered)", toolchains.len());
-                        println!("  {:<16} | {:<8} | {:<10} | {:<12} | {}",
-                            "TOOL", "BACKEND", "ECOSYSTEM", "OWNERSHIP", "EXECUTABLE PATH");
-                        println!("  {}", "-".repeat(85));
+                        ui::heading(format!("ULVO Universal Toolchain Inventory ({} discovered)", toolchains.len()));
+                        ui::line(format!("  {:<16} | {:<8} | {:<10} | {:<12} | {}",
+                            "TOOL", "BACKEND", "ECOSYSTEM", "OWNERSHIP", "EXECUTABLE PATH"));
+                        ui::line(format!("  {}", "-".repeat(85)));
                         for t in &toolchains {
-                            println!("  {:<16} | {:<8?} | {:<10?} | {:<12?} | {}",
-                                t.name, t.backend, t.ecosystem, t.ownership, t.executable_path.display());
+                            ui::line(format!("  {:<16} | {:<8?} | {:<10?} | {:<12?} | {}",
+                                t.name, t.backend, t.ecosystem, t.ownership, t.executable_path.display()));
                         }
                     }
                     Ok(0)
@@ -1634,17 +1604,17 @@ fn run(cli: Cli) -> Result<i32, String> {
                                 ulvo_core::AdoptionStrategy::ReferenceExternal,
                             );
                             if cli.json {
-                                println!("{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
+                                ui::json(serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
                             } else {
-                                println!("ULVO Toolchain Adoption Plan ({})", plan.tool_id);
-                                println!("  Plan ID:             {}", plan.plan_id);
-                                println!("  Ecosystem:           {:?}", plan.ecosystem);
-                                println!("  Original Location:   {}", plan.original_location);
-                                println!("  Intended Vault Path: {}", plan.intended_ulvo_location);
-                                println!("  Lifecycle State:     {}", plan.state);
-                                println!("  Adoption Strategy:   {:?}", plan.strategy);
-                                println!("  Ownership:           {:?}", plan.ownership_classification);
-                                println!("  Rollback Available:  {}", plan.rollback_plan.can_rollback_automatically);
+                                ui::heading(format!("ULVO Toolchain Adoption Plan ({})", plan.tool_id));
+                                ui::field("Plan ID", format!("{}", plan.plan_id));
+                                ui::field("Ecosystem", format!("{:?}", plan.ecosystem));
+                                ui::field("Original Location", format!("{}", plan.original_location));
+                                ui::field("Intended Vault Path", format!("{}", plan.intended_ulvo_location));
+                                ui::field("Lifecycle State", format!("{}", plan.state));
+                                ui::field("Adoption Strategy", format!("{:?}", plan.strategy));
+                                ui::field("Ownership", format!("{:?}", plan.ownership_classification));
+                                ui::field("Rollback Available", format!("{}", plan.rollback_plan.can_rollback_automatically));
                             }
                             Ok(0)
                         }
@@ -1674,14 +1644,14 @@ fn run(cli: Cli) -> Result<i32, String> {
                             let reg = ulvo_discovery::load_vault_registry(&vault_path)?;
                             let _ = ulvo_discovery::save_durable_vault_registry(&vault_path, &reg, "ADOPT_MSYS2", "cli");
                             if cli.json {
-                                println!("{}", serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?);
+                                ui::json(serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?);
                             } else {
-                                println!("ULVO MSYS2 Toolchain Adoption Succeeded");
-                                println!("  Source:      {}", meta.source_path);
-                                println!("  Vault Root:  {}", vault_path.join("toolchains").join("msys2").display());
-                                println!("  Subsystems:  {}", meta.subsystems.join(", "));
-                                println!("  Ownership:   MANAGED (Single-root ULVO Vault)");
-                                println!("  Sentinel:    .ulvo_managed.json created and verified");
+                                ui::heading("ULVO MSYS2 Toolchain Adoption Succeeded");
+                                ui::field("Source", format!("{}", meta.source_path));
+                                ui::field("Vault Root", format!("{}", vault_path.join("toolchains").join("msys2").display()));
+                                ui::field("Subsystems", format!("{}", meta.subsystems.join(", ")));
+                                ui::field("Ownership", format!("MANAGED (Single-root ULVO Vault)"));
+                                ui::field("Sentinel", format!(".ulvo_managed.json created and verified"));
                             }
                             Ok(0)
                         }
@@ -1690,16 +1660,16 @@ fn run(cli: Cli) -> Result<i32, String> {
                             let c_res = ulvo_adapters::verify_native_c_compilation(&vault_path, &scratch_dir)?;
                             let cpp_res = ulvo_adapters::verify_native_cpp_compilation(&vault_path, &scratch_dir)?;
                             if cli.json {
-                                println!("{}", serde_json::json!({
+                                ui::json(serde_json::json!({
                                     "status": "PASS",
                                     "c_verification": c_res,
                                     "cpp_verification": cpp_res,
                                 }));
                             } else {
-                                println!("ULVO MSYS2 Managed Toolchain Verification");
-                                println!("  [PASS] {}", c_res);
-                                println!("  [PASS] {}", cpp_res);
-                                println!("  All verification gates passed: zero dependency on external C:\\msys64");
+                                ui::heading("ULVO MSYS2 Managed Toolchain Verification");
+                                ui::line(format!("  [PASS] {}", c_res));
+                                ui::line(format!("  [PASS] {}", cpp_res));
+                                ui::field("All verification gates passed", format!("zero dependency on external C:\\msys64"));
                             }
                             Ok(0)
                         }
@@ -1707,23 +1677,23 @@ fn run(cli: Cli) -> Result<i32, String> {
                             let provisioned = ulvo_adapters::is_msys2_provisioned(&vault_path);
                             let msys_path = vault_path.join("toolchains").join("msys2");
                             if cli.json {
-                                println!("{}", serde_json::json!({
+                                ui::json(serde_json::json!({
                                     "provisioned": provisioned,
                                     "path": msys_path.to_string_lossy(),
                                 }));
                             } else {
-                                println!("ULVO MSYS2 Managed Toolchain Status");
-                                println!("  Path:        {}", msys_path.display());
-                                println!("  Provisioned: {}", provisioned);
+                                ui::heading("ULVO MSYS2 Managed Toolchain Status");
+                                ui::field("Path", format!("{}", msys_path.display()));
+                                ui::field("Provisioned", format!("{}", provisioned));
                                 if provisioned {
                                     let gcc = msys_path.join("ucrt64").join("bin").join("gcc.exe");
                                     let gpp = msys_path.join("ucrt64").join("bin").join("g++.exe");
                                     let make = msys_path.join("usr").join("bin").join("make.exe");
                                     let pacman = msys_path.join("usr").join("bin").join("pacman.exe");
-                                    println!("  GCC:         {}", if gcc.is_file() { "present (14.2.0)" } else { "missing" });
-                                    println!("  G++:         {}", if gpp.is_file() { "present (14.2.0)" } else { "missing" });
-                                    println!("  Make:        {}", if make.is_file() { "present" } else { "missing" });
-                                    println!("  Pacman:      {}", if pacman.is_file() { "present" } else { "missing" });
+                                    ui::field("GCC", format!("{}", if gcc.is_file() { "present (14.2.0)" } else { "missing" }));
+                                    ui::line(format!("  G++:         {}", if gpp.is_file() { "present (14.2.0)" } else { "missing" }));
+                                    ui::field("Make", format!("{}", if make.is_file() { "present" } else { "missing" }));
+                                    ui::field("Pacman", format!("{}", if pacman.is_file() { "present" } else { "missing" }));
                                 }
                             }
                             Ok(0)
@@ -1737,19 +1707,19 @@ fn run(cli: Cli) -> Result<i32, String> {
                 GpuCommands::Detect => {
                     let gpu_opt = ulvo_discovery::ProjectOrchestrator::detect_host_gpu();
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&gpu_opt).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&gpu_opt).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO Host GPU Device Telemetry");
+                        ui::heading("ULVO Host GPU Device Telemetry");
                         match gpu_opt {
                             Some(gpu) => {
-                                println!("  Device Name:        {}", gpu.name);
-                                println!("  Driver Version:     {}", gpu.driver_version);
-                                println!("  Total VRAM:         {} MiB ({:.2} GB)", gpu.vram_mib, gpu.vram_mib as f64 / 1024.0);
-                                println!("  Compute Capability: {}", gpu.compute_capability);
-                                println!("  Classification:     SYSTEM_MANAGED (Kernel display driver relocation prohibited)");
+                                ui::field("Device Name", format!("{}", gpu.name));
+                                ui::field("Driver Version", format!("{}", gpu.driver_version));
+                                ui::field("Total VRAM", format!("{} MiB ({:.2} GB)", gpu.vram_mib, gpu.vram_mib as f64 / 1024.0));
+                                ui::field("Compute Capability", format!("{}", gpu.compute_capability));
+                                ui::field("Classification", format!("SYSTEM_MANAGED (Kernel display driver relocation prohibited)"));
                             }
                             None => {
-                                println!("  No NVIDIA GPU or display driver detected on host system.");
+                                ui::line(format!("  No NVIDIA GPU or display driver detected on host system."));
                             }
                         }
                     }
@@ -1770,37 +1740,37 @@ fn run(cli: Cli) -> Result<i32, String> {
                             "host_gpu": host_gpu,
                             "vault_free_bytes": free_bytes,
                         });
-                        println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+                        ui::json(serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
                     } else {
-                        println!("ULVO GPU Environment Inspector ({})", root.display());
+                        ui::heading(format!("ULVO GPU Environment Inspector ({})", root.display()));
                         if let Ok(ref m) = manifest_res {
                             if let Some(ref g) = m.gpu {
-                                println!("  GPU Required:       {}", g.required.unwrap_or(false));
-                                println!("  Target Framework:   {}", g.framework.as_deref().unwrap_or("none"));
-                                println!("  Framework Version:  {}", g.framework_version.as_deref().unwrap_or("none"));
-                                println!("  Target CUDA:        {}", g.cuda_version.as_deref().unwrap_or("none"));
-                                println!("  Min Compute Arch:   {}", g.min_compute_capability.as_deref().unwrap_or("none"));
+                                ui::field("GPU Required", format!("{}", g.required.unwrap_or(false)));
+                                ui::field("Target Framework", format!("{}", g.framework.as_deref().unwrap_or("none")));
+                                ui::field("Framework Version", format!("{}", g.framework_version.as_deref().unwrap_or("none")));
+                                ui::field("Target CUDA", format!("{}", g.cuda_version.as_deref().unwrap_or("none")));
+                                ui::field("Min Compute Arch", format!("{}", g.min_compute_capability.as_deref().unwrap_or("none")));
                             } else {
-                                println!("  GPU Configuration:  None declared in manifest (CPU execution mode)");
+                                ui::field("GPU Configuration", format!("None declared in manifest (CPU execution mode)"));
                             }
                         } else {
-                            println!("  Manifest:           Not found or invalid");
+                            ui::field("Manifest", format!("Not found or invalid"));
                         }
 
-                        println!("\n  Host GPU Telemetry:");
+                        ui::line(format!("\n  Host GPU Telemetry:"));
                         if let Some(gpu) = host_gpu {
-                            println!("    Device:           {}", gpu.name);
-                            println!("    Driver Version:   {}", gpu.driver_version);
-                            println!("    VRAM:             {} MiB", gpu.vram_mib);
-                            println!("    Compute Arch:     {}", gpu.compute_capability);
+                            ui::field("Device", format!("{}", gpu.name));
+                            ui::field("Driver Version", format!("{}", gpu.driver_version));
+                            ui::field("VRAM", format!("{} MiB", gpu.vram_mib));
+                            ui::field("Compute Arch", format!("{}", gpu.compute_capability));
                         } else {
-                            println!("    No NVIDIA GPU detected");
+                            ui::line(format!("    No NVIDIA GPU detected"));
                         }
 
-                        println!("\n  Storage Capacity:");
-                        println!("    Vault Free Bytes: {} ({:.2} GB)", free_bytes, free_bytes as f64 / 1_073_741_824.0);
+                        ui::line(format!("\n  Storage Capacity:"));
+                        ui::field("Vault Free Bytes", format!("{} ({:.2} GB)", free_bytes, free_bytes as f64 / 1_073_741_824.0));
                         let can_fit = free_bytes >= 629_145_600;
-                        println!("    Capacity Verdict: {}", if can_fit { "SUFFICIENT_SPACE" } else { "BLOCKED_CAPACITY" });
+                        ui::field("Capacity Verdict", format!("{}", if can_fit { "SUFFICIENT_SPACE" } else { "BLOCKED_CAPACITY" }));
                     }
                     Ok(0)
                 }
@@ -1880,7 +1850,7 @@ fn run(cli: Cli) -> Result<i32, String> {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let cli = help::parse();
     let json = cli.json;
     // Inspections must not create diagnostic directories or add events merely
     // because they were invoked. Execution and explicit management keep logging.
@@ -1904,9 +1874,9 @@ fn main() {
         }
         Err(error) => {
             if json {
-                println!("{}", serde_json::json!({"schema_version": 1, "error": error}));
+                ui::json(serde_json::json!({"schema_version": 1, "error": ulvo_services::redact(&error).trim_end()}));
             } else {
-                eprintln!("ulvo: {error}");
+                ui::error(&error);
             }
             std::process::exit(1);
         }
@@ -1956,15 +1926,15 @@ fn adopt_tool(tool_name: String, vault_path: &Path, json: bool) -> Result<i32, S
             let _ = plan.transition_to(ulvo_core::AdoptionState::Managed, None);
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Toolchain Adoption Succeeded ({})", t.name);
-                println!("  Resource ID:       {}", res_id);
-                println!("  Ecosystem:         {:?}", t.ecosystem);
-                println!("  Executable:        {}", t.executable_path.display());
-                println!("  Ownership:         MANAGED (Vault Registry Governed)");
-                println!("  Lifecycle State:   MANAGED");
-                println!("  Adoption Strategy: REFERENCE_EXTERNAL");
+                ui::heading(format!("ULVO Toolchain Adoption Succeeded ({})", t.name));
+                ui::field("Resource ID", format!("{}", res_id));
+                ui::field("Ecosystem", format!("{:?}", t.ecosystem));
+                ui::field("Executable", format!("{}", t.executable_path.display()));
+                ui::field("Ownership", format!("MANAGED (Vault Registry Governed)"));
+                ui::field("Lifecycle State", format!("MANAGED"));
+                ui::field("Adoption Strategy", format!("REFERENCE_EXTERNAL"));
             }
             Ok(0)
         }
@@ -2066,34 +2036,21 @@ fn run_doctor(cli_json: bool, deep: bool) -> Result<i32, String> {
                 "verified": cas_all_ok,
             }
         });
-        println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+        ui::json(serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
     } else {
-        println!("ULVO System & Control Plane Doctor");
-        println!("  Platform:                {} ({})", std::env::consts::OS, std::env::consts::ARCH);
-        println!("  Vault Root:              {}", clean_vault.display());
-        println!("  Vault Durability:        HEALTHY ({} resources, journal & lock active)", total_resources);
-        println!("  Execution Gateway:       {}", if gateway_ok { "OPERATIONAL (bin/ulvo.exe verified)" } else { "NOT CONFIGURED" });
-        if let Some(ref gpu) = gpu_opt {
-            println!("  GPU Hardware & Driver:   {} (Driver: {}, VRAM: {} MiB, Compute: {})", gpu.name, gpu.driver_version, gpu.vram_mib, gpu.compute_capability);
-            println!("  Kernel Boundary:         ENFORCED (System driver modification prohibited)");
-        } else {
-            println!("  GPU Hardware:            No NVIDIA GPU detected (CPU mode only)");
-        }
-
-        println!("\n  Managed Toolchains & Language Ecosystems:");
-        println!("    [{}]  Python & uv:        {}", if py_ok { "PASS" } else { "WARN" }, if py_ok { "uv package manager and python runtime resolved" } else { "not resolved" });
-        println!("    [{}]  Rust & Cargo:       {}", if rust_ok { "PASS" } else { "WARN" }, if rust_ok { "cargo and rustc active in vault runtimes" } else { "not resolved" });
-        println!("    [{}]  MSYS2 / C / C++:    {}", if msys_ok { "PASS" } else { "WARN" }, if msys_ok { "GCC 14.2.0, G++ 14.2.0 active in vault toolchains" } else { "not resolved" });
-        println!("    [{}]  Ruby & Gems:        {}", if ruby_ok { "PASS" } else { "WARN" }, if ruby_ok { "ruby and gem active via gateway" } else { "not resolved" });
-        println!("    [{}]  Go:                 {}", if go_ok { "PASS" } else { "WARN" }, if go_ok { "go runtime active via gateway" } else { "not resolved" });
-        println!("    [{}]  Node.js & npm/pnpm: {}", if node_ok { "PASS" } else { "WARN" }, if node_ok { "node, npm, and pnpm active via gateway" } else { "not resolved" });
-        println!("    [{}]  Java & JDK:         {}", if java_ok { "PASS" } else { "WARN" }, if java_ok { "OpenJDK and javac active via gateway" } else { "not resolved" });
-
-        println!("\n  Storage Reserves & CAS Integrity:");
-        println!("    [{}]  Drive Capacity:     {:.2} GB free (Safety Reserve: {:.2} MB)", if capacity_ok { "PASS" } else { "FAIL" }, free_gb, safety_reserve_bytes as f64 / 1_048_576.0);
-        println!("    [{}]  CAS Store:          {} artifacts, {:.2} MB unique payload, {:.2} MB logical", if cas_all_ok { "PASS" } else { "FAIL" }, cas_manifest.total_artifacts, cas_manifest.unique_cas_bytes as f64 / 1_048_576.0, cas_manifest.total_logical_bytes as f64 / 1_048_576.0);
-
-        println!("\n  Overall Verdict: {}", if all_pass { "READY (All release-critical system gates passed)" } else { "DEGRADED (Review warnings above)" });
+        ui::heading("ULVO System & Control Plane Doctor");
+        ui::field("Platform",format!("{} ({})",std::env::consts::OS,std::env::consts::ARCH));
+        ui::field("Vault root",clean_vault.display());
+        ui::field("Vault metadata",format!("Registry: {reg_exists}; lock: {lock_exists}; journal: {journal_exists}; resources: {total_resources}"));
+        ui::check("Execution gateway",gateway_ok,if gateway_ok { "CLI executable present" } else { "Not configured" });
+        if let Some(ref gpu)=gpu_opt { ui::field("GPU",format!("{} (Driver: {}, VRAM: {} MiB, Compute: {})",gpu.name,gpu.driver_version,gpu.vram_mib,gpu.compute_capability)); }
+        else { ui::note("No NVIDIA GPU detected by this check."); }
+        ui::heading("Toolchains and language ecosystems");
+        for (name,ok) in [("Python / uv",py_ok),("Rust / Cargo",rust_ok),("MSYS2 / C / C++",msys_ok),("Ruby",ruby_ok),("Go",go_ok),("Node.js",node_ok),("Java",java_ok)] { ui::check(name,ok,if ok { "Resolved" } else { "Not resolved" }); }
+        ui::heading("Storage reserves and CAS integrity");
+        ui::check("Drive capacity",capacity_ok,format!("{:.2} GB free (Safety reserve: {:.2} MB)",free_gb,safety_reserve_bytes as f64 / 1_048_576.0));
+        ui::gate("CAS integrity",cas_all_ok,format!("{} artifacts, {:.2} MB unique payload, {:.2} MB logical",cas_manifest.total_artifacts,cas_manifest.unique_cas_bytes as f64 / 1_048_576.0,cas_manifest.total_logical_bytes as f64 / 1_048_576.0));
+        ui::gate("Overall checks",all_pass,if all_pass { "Current checks passed" } else { "Review the reported conditions with 'ulvo doctor --help'." });
     }
     Ok(if all_pass { 0 } else { 1 })
 }
@@ -2106,18 +2063,18 @@ fn run_catalog(subcommand: Option<CatalogCommands>, cli_json: bool) -> Result<i3
         CatalogCommands::List => {
             let entries = svc.catalog().list_catalog();
             if cli_json {
-                println!("{}", serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Universal Development Resource Catalog ({} verified entries)", entries.len());
-                println!("  {:<14} | {:<24} | {:<12} | {:<14?} | {}", "ID", "DISPLAY NAME", "RECOMMENDED", "CATEGORY", "STATUS");
-                println!("  {}", "-".repeat(85));
+                ui::heading(format!("ULVO Universal Development Resource Catalog ({} verified entries)", entries.len()));
+                ui::line(format!("  {:<14} | {:<24} | {:<12} | {:<14?} | {}", "ID", "DISPLAY NAME", "RECOMMENDED", "CATEGORY", "STATUS"));
+                ui::line(format!("  {}", "-".repeat(85)));
                 for e in &entries {
                     let st = match &e.installed_status {
                         ulvo_services::InstalledStatus::NotInstalled => "AVAILABLE".to_string(),
                         ulvo_services::InstalledStatus::Installed { version, .. } => format!("INSTALLED ({version})"),
                         ulvo_services::InstalledStatus::UpdateAvailable { current, latest } => format!("UPDATE ({current}->{latest})"),
                     };
-                    println!("  {:<14} | {:<24} | {:<12} | {:<14?} | {}", e.id, e.display_name, e.recommended_version, e.category, st);
+                    ui::line(format!("  {:<14} | {:<24} | {:<12} | {:<14?} | {}", e.id, e.display_name, e.recommended_version, e.category, st));
                 }
             }
             Ok(0)
@@ -2125,38 +2082,38 @@ fn run_catalog(subcommand: Option<CatalogCommands>, cli_json: bool) -> Result<i3
         CatalogCommands::Search { query } => {
             let res = svc.catalog().resolve_query(&query);
             if cli_json {
-                println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Universal Search Resolution");
-                println!("  Query:            {}", res.raw_query);
-                println!("  Intent:           {:?}", res.intent);
+                ui::heading("ULVO Universal Search Resolution");
+                ui::field("Query", format!("{}", res.raw_query));
+                ui::field("Intent", format!("{:?}", res.intent));
                 if let Some(ref eco) = res.ecosystem_hint {
-                    println!("  Ecosystem Hint:   {:?}", eco);
+                    ui::field("Ecosystem Hint", format!("{:?}", eco));
                 }
-                println!("  Suggested Action: {}", res.suggested_action);
-                println!("  Matches Found:    {}", res.matched_entries.len());
+                ui::field("Suggested Action", format!("{}", res.suggested_action));
+                ui::field("Matches Found", format!("{}", res.matched_entries.len()));
                 for m in &res.matched_entries {
-                    println!("    - {:<12} {:<24} (rec: {})", m.id, m.display_name, m.recommended_version);
+                    ui::line(format!("    - {:<12} {:<24} (rec: {})", m.id, m.display_name, m.recommended_version));
                 }
             }
             Ok(0)
         }
         CatalogCommands::Install { entry_id, version } => {
             let plan = svc.provisioning().plan_provisioning(&entry_id, version.as_deref())?;
-            println!("ULVO Provisioning Engine (10-Step Transaction Model)");
-            println!("  Transaction ID:   {}", plan.transaction_id);
-            println!("  Entry:            {} v{}", plan.display_name, plan.version);
-            println!("  Target Vault:     {}", plan.target_vault_path.display());
-            println!("  Required Space:   {:.2} MB", plan.required_bytes as f64 / 1_048_576.0);
-            println!("  Safety Reserve:   {:.2} MB", plan.safety_reserve_bytes as f64 / 1_048_576.0);
-            println!("\nExecuting transaction...");
+            ui::heading("ULVO Provisioning Engine (10-Step Transaction Model)");
+            ui::field("Transaction ID", format!("{}", plan.transaction_id));
+            ui::field("Entry", format!("{} v{}", plan.display_name, plan.version));
+            ui::field("Target Vault", format!("{}", plan.target_vault_path.display()));
+            ui::field("Required Space", format!("{:.2} MB", plan.required_bytes as f64 / 1_048_576.0));
+            ui::field("Safety Reserve", format!("{:.2} MB", plan.safety_reserve_bytes as f64 / 1_048_576.0));
+            ui::line(format!("\nExecuting transaction..."));
             let res = svc.provisioning().execute_transaction(&plan, |stage, pct| {
-                println!("  [{:>3.0}%] {:?}", (pct * 100.0) as u32, stage);
+                ui::line(format!("  [{:>3.0}%] {:?}", (pct * 100.0) as u32, stage));
             })?;
-            println!("\nProvisioning Successful!");
-            println!("  Installed Path:   {}", res.installed_path.display());
-            println!("  SHA-256 Verified: {}", res.sha256_verified);
-            println!("  Resource ID:      {}", res.registered_resource_id);
+            ui::line(format!("\nProvisioning Successful!"));
+            ui::field("Installed Path", format!("{}", res.installed_path.display()));
+            ui::field("SHA-256 Verified", format!("{}", res.sha256_verified));
+            ui::field("Resource ID", format!("{}", res.registered_resource_id));
             Ok(0)
         }
     }
@@ -2170,17 +2127,17 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
         AgentCommands::Status => {
             let diag = svc.agent().get_diagnostics();
             if cli_json {
-                println!("{}", serde_json::to_string_pretty(&diag).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&diag).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Background Agent Diagnostics:");
-                println!("  Status:          {}", if diag.is_running { "ONLINE" } else { "OFFLINE" });
-                println!("  PID:             {}", diag.pid.map(|p| p.to_string()).unwrap_or_else(|| "None".to_string()));
-                println!("  Port:            {} (file: {})", diag.port, if diag.port_exists { "present" } else { "missing" });
-                println!("  PID File:        {} (present: {})", diag.pid_path, diag.pid_exists);
-                println!("  Port File:       {}", diag.port_path);
-                println!("  Token File:      {} (present: {})", diag.token_path, diag.token_exists);
-                println!("  Active Leases:   {}", diag.active_leases);
-                println!("  Diagnostic Info: {}", diag.message);
+                ui::heading("ULVO Background Agent Diagnostics:");
+                ui::activity("Status",diag.is_running);
+                ui::field("PID", format!("{}", diag.pid.map(|p| p.to_string()).unwrap_or_else(|| "None".to_string())));
+                ui::field("Port", format!("{} (file: {})", diag.port, if diag.port_exists { "present" } else { "missing" }));
+                ui::field("PID File", format!("{} (present: {})", diag.pid_path, diag.pid_exists));
+                ui::field("Port File", format!("{}", diag.port_path));
+                ui::field("Token File", format!("{} (present: {})", diag.token_path, diag.token_exists));
+                ui::field("Active Leases", format!("{}", diag.active_leases));
+                ui::field("Diagnostic Info", format!("{}", diag.message));
             }
             Ok(0)
         }
@@ -2188,15 +2145,15 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
             match svc.agent().ensure_running() {
                 Ok(pid) => {
                     if cli_json {
-                        println!("{}", serde_json::json!({ "success": true, "pid": pid, "message": format!("Agent running with PID {}", pid) }));
+                        ui::json(serde_json::json!({ "success": true, "pid": pid, "message": format!("Agent running with PID {}", pid) }));
                     } else {
-                        println!("ULVO Agent is running (PID: {})", pid);
+                        ui::heading(format!("ULVO Agent is running (PID: {})", pid));
                     }
                     Ok(0)
                 }
                 Err(e) => {
                     if cli_json {
-                        println!("{}", serde_json::json!({ "success": false, "error": e }));
+                        ui::json(serde_json::json!({ "success": false, "error": e }));
                     } else {
                         eprintln!("Failed to start ULVO Agent: {}", e);
                     }
@@ -2210,15 +2167,15 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
             match svc.agent().ensure_running() {
                 Ok(pid) => {
                     if cli_json {
-                        println!("{}", serde_json::json!({ "success": true, "pid": pid, "message": format!("Agent restarted with PID {}", pid) }));
+                        ui::json(serde_json::json!({ "success": true, "pid": pid, "message": format!("Agent restarted with PID {}", pid) }));
                     } else {
-                        println!("ULVO Agent restarted (PID: {})", pid);
+                        ui::heading(format!("ULVO Agent restarted (PID: {})", pid));
                     }
                     Ok(0)
                 }
                 Err(e) => {
                     if cli_json {
-                        println!("{}", serde_json::json!({ "success": false, "error": e }));
+                        ui::json(serde_json::json!({ "success": false, "error": e }));
                     } else {
                         eprintln!("Failed to restart ULVO Agent: {}", e);
                     }
@@ -2229,7 +2186,7 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
         AgentCommands::Reconcile => {
             let res = svc.agent().send_request(ulvo_services::AgentAction::ReconcileLeases)
                 .or_else(|_| {
-                    println!("Agent daemon not running; running reconciliation in-process...");
+                    ui::line(format!("Agent daemon not running; running reconciliation in-process..."));
                     svc.agent().run_reconciliation_cycle().map(|data| ulvo_services::AgentResponse {
                         success: true,
                         message: "In-process reconciliation complete".into(),
@@ -2237,11 +2194,11 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
                     })
                 })?;
             if cli_json {
-                println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Agent Reconciliation: {}", res.message);
+                ui::heading(format!("ULVO Agent Reconciliation: {}", res.message));
                 if let Some(d) = res.data {
-                    println!("  Summary: {}", d);
+                    ui::field("Summary", format!("{}", d));
                 }
             }
             Ok(0)
@@ -2250,17 +2207,17 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
             match svc.agent().stop_daemon() {
                 Ok(msg) => {
                     if cli_json {
-                        println!("{}", serde_json::json!({ "success": true, "message": msg }));
+                        ui::json(serde_json::json!({ "success": true, "message": msg }));
                     } else {
-                        println!("ULVO Agent: {}", msg);
+                        ui::heading(format!("ULVO Agent: {}", msg));
                     }
                     Ok(0)
                 }
                 Err(e) => {
                     if cli_json {
-                        println!("{}", serde_json::json!({ "success": false, "error": e }));
+                        ui::json(serde_json::json!({ "success": false, "error": e }));
                     } else {
-                        println!("ULVO Agent stop: {}", e);
+                        ui::heading(format!("ULVO Agent stop: {}", e));
                     }
                     Ok(0)
                 }
@@ -2279,20 +2236,20 @@ fn run_toolchain_list(cli_json: bool) -> Result<i32, String> {
     let tools = scanner.scan_all();
 
     if cli_json {
-        println!("{}", serde_json::to_string_pretty(&tools).map_err(|e| e.to_string())?);
+        ui::json(serde_json::to_string_pretty(&tools).map_err(|e| e.to_string())?);
     } else {
-        println!("ULVO Toolchain Catalog ({} discovered & managed)", tools.len());
-        println!("  {:<16} | {:<8} | {:<10} | {:<12} | {}", "TOOL", "BACKEND", "ECOSYSTEM", "OWNERSHIP", "EXECUTABLE PATH");
-        println!("  {}", "-".repeat(85));
+        ui::heading(format!("ULVO Toolchain Catalog ({} discovered & managed)", tools.len()));
+        ui::line(format!("  {:<16} | {:<8} | {:<10} | {:<12} | {}", "TOOL", "BACKEND", "ECOSYSTEM", "OWNERSHIP", "EXECUTABLE PATH"));
+        ui::line(format!("  {}", "-".repeat(85)));
         for t in &tools {
-            println!(
+            ui::line(format!(
                 "  {:<16} | {:<8?} | {:<10?} | {:<12?} | {}",
                 t.name,
                 t.backend,
                 t.ecosystem,
                 t.ownership,
                 t.executable_path.display()
-            );
+            ));
         }
     }
     Ok(0)
@@ -2360,16 +2317,16 @@ fn run_toolchain_verify(tool_name: Option<String>, cli_json: bool) -> Result<i32
         let results: Vec<_> = checks.into_iter().map(|(name, pass, msg)| {
             serde_json::json!({ "toolchain": name, "passed": pass, "diagnostic": msg })
         }).collect();
-        println!("{}", serde_json::json!({
+        ui::json(serde_json::json!({
             "status": if all_pass { "PASS" } else { "FAIL" },
             "verifications": results
         }));
     } else {
-        println!("ULVO Universal Toolchain Verification ({})", target);
+        ui::heading(format!("ULVO Universal Toolchain Verification ({})", target));
         for (name, pass, msg) in &checks {
-            println!("  [{}]  {:<28} {}", if *pass { "PASS" } else { "FAIL" }, name, msg);
+            ui::line(format!("  [{}]  {:<28} {}", if *pass { "PASS" } else { "FAIL" }, name, msg));
         }
-        println!("\nOverall Toolchain Status: {}", if all_pass { "ALL_VERIFIED" } else { "VERIFICATION_FAILED" });
+        ui::line(format!("\nOverall Toolchain Status: {}", if all_pass { "ALL_VERIFIED" } else { "VERIFICATION_FAILED" }));
     }
 
     Ok(if all_pass { 0 } else { 1 })
@@ -2481,12 +2438,12 @@ requirements = ["requirements.txt"]
             "manifest_path": manifest_path.to_string_lossy(),
             "thin_connector_compliant": audit_res.is_ok(),
         });
-        println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+        ui::json(serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
     } else {
-        println!("ULVO Project Initialized ({})", proj_name);
-        println!("  Connector Path:        {}", manifest_path.display());
-        println!("  Thin Connector Budget: COMPLIANT (< 100 KiB target met)");
-        println!("  Next Steps: Run 'ulvo run {} -- <cmd>' or 'ulvo project status {}'", clean_path.display(), clean_path.display());
+        ui::heading(format!("ULVO Project Initialized ({})", proj_name));
+        ui::field("Connector Path", format!("{}", manifest_path.display()));
+        ui::field("Thin Connector Budget", format!("COMPLIANT (< 100 KiB target met)"));
+        ui::field("Next Steps", format!("Run 'ulvo run {} -- <cmd>' or 'ulvo project status {}'", clean_path.display(), clean_path.display()));
     }
 
     Ok(0)
@@ -2510,7 +2467,7 @@ fn run_project_onboard(
                 "report": report,
                 "message": "Project is already onboarded. Use --force to regenerate .ulvo/manifest.toml",
             });
-            println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+            ui::json(serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
             return Ok(0);
         }
 
@@ -2520,7 +2477,7 @@ fn run_project_onboard(
                 "report": report,
                 "message": "No recognized development ecosystem found in project directory.",
             });
-            println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+            ui::json(serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
             return Ok(1);
         }
 
@@ -2530,7 +2487,7 @@ fn run_project_onboard(
                 "report": report,
                 "message": "Onboarding policy is MANUAL. Pass --yes or --force to onboard.",
             });
-            println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+            ui::json(serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
             return Ok(0);
         }
 
@@ -2539,39 +2496,39 @@ fn run_project_onboard(
             let svc = ulvo_services::UlvoServices::new(&vp);
             let _ = svc.projects().onboard_project(&clean_path);
         }
-        println!("{}", serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
+        ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?);
         return Ok(0);
     }
 
-    println!("============================================================");
-    println!(" ULVO Universal Project Onboarding Engine                   ");
-    println!("============================================================");
-    println!("  Project Name:      {}", report.project_name);
-    println!("  Path:              {}", report.project_path);
-    println!("  Monorepo:          {}", if report.is_monorepo { "Yes" } else { "No" });
+    ui::line(format!("============================================================"));
+    ui::line(format!(" ULVO Universal Project Onboarding Engine                   "));
+    ui::line(format!("============================================================"));
+    ui::field("Project Name", format!("{}", report.project_name));
+    ui::field("Path", format!("{}", report.project_path));
+    ui::field("Monorepo", format!("{}", if report.is_monorepo { "Yes" } else { "No" }));
     if report.is_monorepo {
-        println!("  Subprojects:       {}", report.subprojects.join(", "));
+        ui::field("Subprojects", format!("{}", report.subprojects.join(", ")));
     }
-    println!("  Trusted Workspace: {}", if report.is_trusted_workspace { "Yes" } else { "No" });
-    println!("  Policy:            {:?}", report.policy);
-    println!("  Status:            {}", report.action_verdict);
-    println!();
+    ui::field("Trusted Workspace", format!("{}", if report.is_trusted_workspace { "Yes" } else { "No" }));
+    ui::field("Policy", format!("{:?}", report.policy));
+    ui::field("Status", format!("{}", report.action_verdict));
+    ui::line("");
 
     if report.detected_ecosystems.is_empty() {
-        println!("  [WARN] No recognized development ecosystem detected.");
+        ui::line(format!("  [WARN] No recognized development ecosystem detected."));
         return Ok(1);
     }
 
-    println!("Discovered Ecosystems:");
+    ui::line(format!("Discovered Ecosystems:"));
     for eco in &report.detected_ecosystems {
         let sub = if eco.relative_path.is_empty() { "root" } else { &eco.relative_path };
-        println!("  • {} ({}) -> default runtime {}", eco.kind, sub, eco.recommended_runtime_version);
-        println!("    manifests: {}", eco.manifest_files.join(", "));
+        ui::line(format!("  • {} ({}) -> default runtime {}", eco.kind, sub, eco.recommended_runtime_version));
+        ui::field("manifests", format!("{}", eco.manifest_files.join(", ")));
     }
-    println!();
+    ui::line("");
 
     if report.has_existing_connector && !force {
-        println!("  Project already has .ulvo/manifest.toml. Use --force to overwrite.");
+        ui::line(format!("  Project already has .ulvo/manifest.toml. Use --force to overwrite."));
         return Ok(0);
     }
 
@@ -2602,12 +2559,12 @@ fn run_project_onboard(
             let svc = ulvo_services::UlvoServices::new(&vp);
             let _ = svc.projects().onboard_project(&clean_path);
         }
-        println!("  [OK] Successfully onboarded project!");
-        println!("  Connector: {}", result.manifest_path);
-        println!("  Ecosystems configured: {}", result.ecosystems.join(", "));
-        println!("  Thin connector (< 100 KiB): {}", if result.thin_connector_compliant { "VERIFIED" } else { "NON-COMPLIANT" });
+        ui::line(format!("  [OK] Successfully onboarded project!"));
+        ui::field("Connector", format!("{}", result.manifest_path));
+        ui::field("Ecosystems configured", format!("{}", result.ecosystems.join(", ")));
+        ui::line(format!("  Thin connector (< 100 KiB): {}", if result.thin_connector_compliant { "VERIFIED" } else { "NON-COMPLIANT" }));
     } else {
-        println!("  Onboarding deferred per policy or user input.");
+        ui::line(format!("  Onboarding deferred per policy or user input."));
     }
 
     Ok(0)
@@ -2662,22 +2619,14 @@ fn run_storage(
                     "shared_packages_mb": shared_bytes as f64 / 1_048_576.0,
                     "cache_components": cache_entries
                 });
-                println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Package Cache Governance & Audit");
-                println!("  UV Cache Directory:       {}", uv_cache.display());
-                println!("  UV Cache Total Physical:  {} bytes ({:.2} MB)", total_cache_bytes, total_cache_bytes as f64 / 1_048_576.0);
-                println!("  Shared Packages Store:    {} bytes ({:.2} MB, {} files)", shared_bytes, shared_bytes as f64 / 1_048_576.0, shared_files);
-                println!();
-                println!("  Component Cache Directory | Files       | Physical MB");
-                println!("  ------------------------------------------------------");
-                for entry in &cache_entries {
-                    println!("  {:<25} | {:<11} | {:>11.2}",
-                        entry["name"].as_str().unwrap_or(""),
-                        entry["file_count"].as_u64().unwrap_or(0),
-                        entry["mb"].as_f64().unwrap_or(0.0)
-                    );
-                }
+                ui::heading("ULVO Package Cache Governance & Audit");
+                ui::field("UV Cache Directory", format!("{}", uv_cache.display()));
+                ui::field("UV Cache Total Physical", format!("{} bytes ({:.2} MB)", total_cache_bytes, total_cache_bytes as f64 / 1_048_576.0));
+                ui::field("Shared Packages Store", format!("{} bytes ({:.2} MB, {} files)", shared_bytes, shared_bytes as f64 / 1_048_576.0, shared_files));
+                ui::line("");
+                ui::table(&["Component cache directory","Files","Physical MB"],cache_entries.iter().map(|entry|vec![entry["name"].as_str().unwrap_or("").into(),entry["file_count"].as_u64().unwrap_or(0).to_string(),format!("{:.2}",entry["mb"].as_f64().unwrap_or(0.0))]).collect());
             }
             Ok(0)
         }
@@ -2705,17 +2654,17 @@ fn run_storage(
                     "volume_delta_bytes": delta,
                     "output": String::from_utf8_lossy(&out.stdout).trim()
                 });
-                println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Package Cache Prune");
-                println!("  Target:                 {}", uv_cache.display());
-                println!("  Status:                 {}", if out.status.success() { "COMPLETED" } else { "FAILED" });
+                ui::heading("ULVO Package Cache Prune");
+                ui::field("Target", format!("{}", uv_cache.display()));
+                ui::field("Status", format!("{}", if out.status.success() { "COMPLETED" } else { "FAILED" }));
                 if let Some(d) = delta {
-                    println!("  Volume Free Space Delta: {} bytes ({:.2} MB)", d, d as f64 / 1_048_576.0);
+                    ui::field("Volume Free Space Delta", format!("{} bytes ({:.2} MB)", d, d as f64 / 1_048_576.0));
                 }
                 let msg = String::from_utf8_lossy(&out.stdout);
                 if !msg.trim().is_empty() {
-                    println!("  uv: {}", msg.trim());
+                    ui::field("uv", format!("{}", msg.trim()));
                 }
             }
             Ok(if out.status.success() { 0 } else { 1 })
@@ -2724,25 +2673,16 @@ fn run_storage(
             let gov = ulvo_services::BuildGovernanceService::new(&path);
             let plan = gov.audit_build_storage()?;
             if cli_json {
-                println!("{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Build Storage Governance Audit ({})", plan.workspace_root);
-                println!("  Target Directory:         {}", plan.target_dir);
-                println!("  Total Target Storage:     {} bytes ({:.2} MB)", plan.total_target_bytes, plan.total_target_bytes as f64 / 1_048_576.0);
-                println!("  Essential Binaries:       {} bytes ({:.2} MB)", plan.essential_bytes, plan.essential_bytes as f64 / 1_048_576.0);
-                println!("  Disposable Intermediates: {} bytes ({:.2} MB)", plan.disposable_bytes, plan.disposable_bytes as f64 / 1_048_576.0);
-                println!("  Compiler Active:          {}", if plan.compiler_active { format!("YES (PIDs: {:?})", plan.active_compiler_pids) } else { "NO".into() });
-                println!();
-                println!("  Classification | Relative Path                   | Files | Physical MB");
-                println!("  ----------------------------------------------------------------------");
-                for item in &plan.items {
-                    println!("  {:<14} | {:<31} | {:>5} | {:>11.2}",
-                        format!("{:?}", item.classification),
-                        item.relative_path,
-                        item.file_count,
-                        item.physical_bytes as f64 / 1_048_576.0
-                    );
-                }
+                ui::heading(format!("ULVO Build Storage Governance Audit ({})", plan.workspace_root));
+                ui::field("Target Directory", format!("{}", plan.target_dir));
+                ui::field("Total Target Storage", format!("{} bytes ({:.2} MB)", plan.total_target_bytes, plan.total_target_bytes as f64 / 1_048_576.0));
+                ui::field("Essential Binaries", format!("{} bytes ({:.2} MB)", plan.essential_bytes, plan.essential_bytes as f64 / 1_048_576.0));
+                ui::field("Disposable Intermediates", format!("{} bytes ({:.2} MB)", plan.disposable_bytes, plan.disposable_bytes as f64 / 1_048_576.0));
+                ui::field("Compiler Active", format!("{}", if plan.compiler_active { format!("YES (PIDs: {:?})", plan.active_compiler_pids) } else { "NO".into() }));
+                ui::line("");
+                ui::table(&["Classification","Relative path","Files","Physical MB"],plan.items.iter().map(|item|vec![format!("{:?}",item.classification),item.relative_path.clone(),item.file_count.to_string(),format!("{:.2}",item.physical_bytes as f64 / 1_048_576.0)]).collect());
             }
             Ok(0)
         }
@@ -2750,20 +2690,20 @@ fn run_storage(
             let gov = ulvo_services::BuildGovernanceService::new(&path);
             let report = gov.prune_disposable_artifacts(dry_run, all)?;
             if cli_json {
-                println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                ui::json(serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
             } else {
-                println!("ULVO Build Storage Prune ({})", report.workspace_root);
-                println!("  Mode:                     {}", if report.is_dry_run { "DRY RUN (read-only)" } else { "EXECUTION" });
-                println!("  Disposable Found:         {} bytes ({:.2} MB)", report.disposable_bytes_found, report.disposable_bytes_found as f64 / 1_048_576.0);
-                println!("  Physical Reclaimed:       {} bytes ({:.2} MB)", report.physical_bytes_reclaimed, report.physical_bytes_reclaimed as f64 / 1_048_576.0);
-                println!("  Remaining Target Size:    {} bytes ({:.2} MB)", report.remaining_target_bytes, report.remaining_target_bytes as f64 / 1_048_576.0);
+                ui::heading(format!("ULVO Build Storage Prune ({})", report.workspace_root));
+                ui::field("Mode", format!("{}", if report.is_dry_run { "DRY RUN (read-only)" } else { "EXECUTION" }));
+                ui::field("Disposable Found", format!("{} bytes ({:.2} MB)", report.disposable_bytes_found, report.disposable_bytes_found as f64 / 1_048_576.0));
+                ui::field("Physical Reclaimed", format!("{} bytes ({:.2} MB)", report.physical_bytes_reclaimed, report.physical_bytes_reclaimed as f64 / 1_048_576.0));
+                ui::field("Remaining Target Size", format!("{} bytes ({:.2} MB)", report.remaining_target_bytes, report.remaining_target_bytes as f64 / 1_048_576.0));
                 if let Some(delta) = report.volume_free_bytes_delta {
-                    println!("  Volume Free Space Delta:   {} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0);
+                    ui::field("Volume Free Space Delta", format!("{} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0));
                 }
-                println!();
-                println!("  Actions:");
+                ui::line("");
+                ui::line(format!("  Actions:"));
                 for d in &report.details {
-                    println!("    - {}", d);
+                    ui::line(format!("    - {}", d));
                 }
             }
             Ok(0)
@@ -2782,26 +2722,27 @@ fn run_storage(
             "workspace": report,
             "cas": cas_manifest,
         });
-        println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+        ui::json(serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
     } else {
-        println!("ULVO Storage & Deduplication Intelligence Report ({})", report.workspace_root);
-        println!("  Logical Storage:       {:.2} GB ({} files)", report.total_logical_gb, report.total_files);
+        ui::heading(format!("ULVO Storage & Deduplication Intelligence Report ({})", report.workspace_root));
+        ui::field("Logical Storage", format!("{:.2} GB ({} files)", report.total_logical_gb, report.total_files));
         if let Some(phys) = report.total_physical_allocated_gb {
-            println!("  Physical Allocation:   {:.2} GB", phys);
+            ui::field("Physical Allocation", format!("{:.2} GB", phys));
         }
-        println!("  Hardlink Deduplication: {} files", report.hardlink_count);
+        ui::field("Hardlink Deduplication", format!("{} files", report.hardlink_count));
 
         if let Some(ref cas) = cas_manifest {
-            println!("\nUniversal Content-Addressable Store (CAS):");
-            println!("  Stored Artifacts:      {}", cas.total_artifacts);
-            println!("  Unique Payload Bytes:  {} ({:.2} MB)", cas.unique_cas_bytes, cas.unique_cas_bytes as f64 / 1_048_576.0);
-            println!("  Total Logical Bytes:   {} ({:.2} MB)", cas.total_logical_bytes, cas.total_logical_bytes as f64 / 1_048_576.0);
+            ui::line(format!("\nUniversal Content-Addressable Store (CAS):"));
+            ui::field("Stored Artifacts", format!("{}", cas.total_artifacts));
+            ui::field("Unique Payload Bytes", format!("{} ({:.2} MB)", cas.unique_cas_bytes, cas.unique_cas_bytes as f64 / 1_048_576.0));
+            ui::field("Total Logical Bytes", format!("{} ({:.2} MB)", cas.total_logical_bytes, cas.total_logical_bytes as f64 / 1_048_576.0));
         }
 
-        println!("\nDiscovered Python Virtual Environments ({}):", report.python_environments.len());
+        ui::line(format!("\nDiscovered Python Virtual Environments ({}):", report.python_environments.len()));
         for env in report.python_environments.iter().take(8) {
             let mb = (env.logical_bytes as f64) / (1024.0 * 1024.0);
-            println!("  {:<45} {:>7.1} MB  Python {}", env.relative_path, mb, env.python_version.as_deref().unwrap_or("unknown"));
+            ui::field("Environment", &env.relative_path);
+            ui::field("Details", format!("{:.1} MB  Python {}",mb,env.python_version.as_deref().unwrap_or("unknown")));
         }
     }
     Ok(0)

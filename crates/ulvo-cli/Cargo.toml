@@ -14,3 +14,5 @@ ulvo-discovery.workspace = true
 ulvo-services.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+# Already pinned in the workspace graph; keep filenames intact when wrapping.
+unicode-segmentation = "=1.13.3"
