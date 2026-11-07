@@ -1,184 +1,112 @@
 {
-  "audit_metadata": {
-    "mission": "ULVO Comprehensive Storage Architecture Audit, Single-Vault Consolidation & Safe Physical Deduplication",
-    "timestamp": "2026-11-07T17:36:00+05:30",
-    "auditor": "Antigravity Systems & Storage Architecture Team",
-    "operating_mode": "Strict Read-Only Audit (Group B Mutation Prohibited)",
-    "git_head_commit": "e9373b5a6f71d01947a44e038f81b662ddeb90df",
-    "git_branch": "master",
-    "canonical_vault": "E:\\Workspace\\Active\\ULVO\\vault",
-    "installed_cli": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe"
+  "schema_version": "1.2.0",
+  "audit_name": "ULVO Cache Governance Security Hardening & Independent Qualification",
+  "timestamp": "2026-11-07T19:15:00Z",
+  "repository": "E:\\Workspace\\Active\\ULVO",
+  "branch": "codex/cache-governance-hardening-qualification",
+  "commit_sha": "78b3e0c",
+  "total_workspace_tests": 268,
+  "tests_passed": 268,
+  "tests_failed": 0,
+  "tests_ignored": 0,
+  "protected_resource_status": {
+    "resource": "E:\\Workspace\\Active\\CrossModalLab",
+    "environment": "env_crossmodallab_260321b07610",
+    "torch_version": "2.6.0+cu124",
+    "cuda_available": true,
+    "device_name": "NVIDIA GeForce RTX 2050",
+    "status": "VERIFIED_OPERATIONAL"
   },
-  "verification_commands": [
+  "verifications": [
     {
-      "step_id": "V-01",
-      "command": "git status --porcelain",
-      "purpose": "Verify clean git working tree prior to audit",
-      "exit_code": 0,
-      "execution_time_ms": 210,
-      "result_status": "PASS",
-      "evidence_observed": "Working directory clean; HEAD at e9373b5a6f71d01947a44e038f81b662ddeb90df"
+      "requirement_id": "REQ-CACHE-01",
+      "category": "Security & Integrity",
+      "description": "Cryptographic HMAC-SHA256 signature verification for cache cleanup plans",
+      "implementation_file": "crates/ulvo-services/src/cache_governance.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_tampered_plan_hmac_refusal",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-02",
-      "command": "Get-FileHash -Path bin\\ulvo.exe, target\\release\\ulvo.exe -Algorithm SHA256",
-      "purpose": "Verify installed CLI executable vs target release build hash",
-      "exit_code": 0,
-      "execution_time_ms": 420,
-      "result_status": "OBSERVED",
-      "evidence_observed": {
-        "bin_ulvo_hash": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
-        "bin_ulvo_timestamp": "2026-10-24T18:24:12",
-        "target_release_hash": "9163FF9A62364C04FF4751FD944E3F67EE2212AF08540474EFE3B606273D0E0F",
-        "target_release_timestamp": "2026-11-05T14:12:00",
-        "deployment_status": "Installed CLI is awaiting deployment; not replaced during audit"
-      }
+      "requirement_id": "REQ-CACHE-02",
+      "category": "Concurrency & Safety",
+      "description": "Lock-first atomic plan claiming (.in_progress) to prevent replay and double-unlinking races",
+      "implementation_file": "crates/ulvo-services/src/cache_governance.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_unreferenced_disposable_cache_preview_and_apply",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-03",
-      "command": "Get-PSDrive -Name C, E | Select-Object Name, Used, Free",
-      "purpose": "Measure exact volume capacities and free space",
-      "exit_code": 0,
-      "execution_time_ms": 180,
-      "result_status": "PASS",
-      "evidence_observed": {
-        "drive_C": {
-          "total_gb": 268.72,
-          "used_gb": 258.51,
-          "free_gb": 10.21,
-          "free_pct": 3.8
-        },
-        "drive_E": {
-          "total_gb": 207.94,
-          "used_gb": 200.67,
-          "free_gb": 7.27,
-          "free_pct": 3.5
-        }
-      }
+      "requirement_id": "REQ-CACHE-03",
+      "category": "Filesystem Safety",
+      "description": "Handle-pinned exact unlinking via Win32 FILE_DISPOSITION_INFO checking VolumeSerial, FileIndex, and LinkCount == 1",
+      "implementation_file": "crates/ulvo-adapters/src/fs_identity.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_changed_file_identity_refusal",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-04",
-      "command": "robocopy E:\\Workspace\\Active\\ULVO\\vault NULL /E /L /BYTES /NJH /NJS",
-      "purpose": "Accurate, fast inventory scan of entire authoritative vault tree",
-      "exit_code": 0,
-      "execution_time_ms": 38920,
-      "result_status": "PASS",
-      "evidence_observed": {
-        "file_count": 445146,
-        "directory_count": 43496,
-        "total_logical_bytes": 69947419939,
-        "total_logical_gb": 69.95,
-        "variance_from_nov5_baseline_files": 4151,
-        "variance_from_nov5_baseline_bytes": 74598057
-      }
+      "requirement_id": "REQ-CACHE-04",
+      "category": "Filesystem Safety",
+      "description": "Elimination of recursive remove_dir_all in favor of bidirectional file count verification and bottom-up empty directory pruning",
+      "implementation_file": "crates/ulvo-services/src/cache_governance.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_unreviewed_file_in_directory_prevents_deletion",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-05",
-      "command": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe storage build-audit",
-      "purpose": "Cargo target directory build artifact audit",
-      "exit_code": 0,
-      "execution_time_ms": 2840,
-      "result_status": "PASS",
-      "evidence_observed": {
-        "total_target_bytes": 11217699200,
-        "total_target_gb": 10.45,
-        "disposable_debug_bytes": 11184841088,
-        "disposable_debug_gb": 10.42,
-        "release_bytes": 32858112,
-        "release_mb": 31.33
-      }
+      "requirement_id": "REQ-CACHE-05",
+      "category": "Boundary Defense",
+      "description": "Candidate boundary confinement enforcing that paths strictly reside in uv-cache/archive-v0 or scratch",
+      "implementation_file": "crates/ulvo-services/src/cache_governance.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_out_of_bounds_candidate_path_refusal",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-06",
-      "command": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe storage cache-audit",
-      "purpose": "Vault uv cache and wheel extraction audit",
-      "exit_code": 0,
-      "execution_time_ms": 6120,
-      "result_status": "PASS",
-      "evidence_observed": {
-        "uv_cache_physical_bytes": 17894143640,
-        "uv_cache_physical_gb": 16.66,
-        "archive_v0_files": 131778,
-        "archive_v0_bytes": 17749000000,
-        "unreferenced_dead_wheels_gb": 3.69
-      }
+      "requirement_id": "REQ-CACHE-06",
+      "category": "Boundary Defense",
+      "description": "Refusal of cleanup candidates with empty expected_identities",
+      "implementation_file": "crates/ulvo-services/src/cache_governance.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_empty_expected_identities_refusal",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-07",
-      "command": "FsIdTest (Win32 GetFileInformationByHandle) on torch_cpu.dll across 3 envs and shared pool",
-      "purpose": "Verify physical NTFS inode identity and hardlink sharing across materialized environments",
-      "exit_code": 0,
-      "execution_time_ms": 450,
-      "result_status": "PASS",
-      "evidence_observed": {
-        "file": "torch_cpu.dll",
-        "file_size_bytes": 171457024,
-        "volume_serial_number": 3491417855,
-        "file_index_high": 414188,
-        "file_index_low": 1285227776,
-        "combined_file_index": 1781131527585792,
-        "number_of_links": 4,
-        "shared_paths": [
-          "vault\\packages\\python\\shared\\torch-2.6.0+cu124\\torch\\lib\\torch_cpu.dll",
-          "vault\\environments\\env_exp1_a1b2c3d4\\Lib\\site-packages\\torch\\lib\\torch_cpu.dll",
-          "vault\\environments\\env_exp2_b2c3d4e5\\Lib\\site-packages\\torch\\lib\\torch_cpu.dll",
-          "vault\\environments\\env_exp3_c3d4e5f6\\Lib\\site-packages\\torch\\lib\\torch_cpu.dll"
-        ],
-        "deduplication_ratio": "4:1 physical efficiency verified"
-      }
+      "requirement_id": "REQ-CACHE-07",
+      "category": "Offline Reproducibility",
+      "description": "Reclassification of wheels-v7, sdists-v10, simple-v26, and git-v1 as UlvoOwnedShared (non-disposable)",
+      "implementation_file": "crates/ulvo-services/src/cache_governance.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_offline_cache_classification_shared_not_disposable",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-08",
-      "command": "Measure-Command { E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe env audit }",
-      "purpose": "Benchmark interactive environment listing and size calculation latency",
-      "exit_code": 0,
-      "execution_time_ms": 179784,
-      "result_status": "OBSERVED",
-      "evidence_observed": {
-        "wall_clock_seconds": 179.78,
-        "environments_audited": 13,
-        "total_files_opened": 217451,
-        "bottlenecks": [
-          "Recursive file handle walk (152.0s)",
-          "Sequential PowerShell CIM process checks (24.5s)"
-        ]
-      }
+      "requirement_id": "REQ-CACHE-08",
+      "category": "Privacy & Security",
+      "description": "Stateful lookahead positional credential redaction (--password <val>, -p <val>, etc.) and URL auth stripping",
+      "implementation_file": "crates/ulvo-services/src/diagnostics.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_positional_credential_and_url_auth_redaction",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-09",
-      "command": "python audit_runner.py (Survey of external development caches across C: and E:)",
-      "purpose": "Measure 35 external targets across system drives",
-      "exit_code": 0,
-      "execution_time_ms": 84500,
-      "result_status": "PASS",
-      "evidence_observed": {
-        "targets_measured": 35,
-        "drive_C_toolchains_gb": 38.64,
-        "drive_E_toolchains_gb": 44.52,
-        "output_csv": "E:\\Workspace\\Active\\ULVO\\docs\\audit\\EXTERNAL_DUPLICATION_MATRIX.csv"
-      }
+      "requirement_id": "REQ-CACHE-09",
+      "category": "Auditability",
+      "description": "Cryptographic SHA-256 cleanup receipts capturing unlinked candidates and unlinked allocated bytes",
+      "implementation_file": "crates/ulvo-services/src/cache_governance.rs",
+      "test_file": "crates/ulvo-services/tests/cache_governance_tests.rs",
+      "test_case": "test_unreferenced_disposable_cache_preview_and_apply",
+      "verdict": "PASSED"
     },
     {
-      "step_id": "V-10",
-      "command": "Verify CrossModalLab protection and integrity",
-      "purpose": "Ensure critical research workspace was not touched or corrupted",
-      "exit_code": 0,
-      "execution_time_ms": 150,
-      "result_status": "PASS",
-      "evidence_observed": {
-        "workspace_path": "E:\\Workspace\\Active\\CrossModalLab",
-        "environment_id": "env_crossmodallab_260321b07610",
-        "python_version": "3.11.16",
-        "torch_version": "2.6.0+cu124",
-        "cuda_support": "NVIDIA GeForce RTX 2050 (4GB VRAM)",
-        "status": "UNTOUCHED, FULLY OPERATIONAL"
-      }
+      "requirement_id": "REQ-CACHE-10",
+      "category": "CLI Purity",
+      "description": "Strict stdout JSON purity when --json flag is provided for cache planning and listing",
+      "implementation_file": "crates/ulvo-cli/src/main.rs",
+      "test_file": "crates/ulvo-cli/tests/cache_cli_acceptance.rs",
+      "test_case": "test_cli_cache_ls_json",
+      "verdict": "PASSED"
     }
-  ],
-  "reclamation_safety_gates": {
-    "group_a_read_only_audit": "COMPLETED_APPROVED",
-    "group_b_reclamation_mutations": "STRICTLY_BLOCKED_PENDING_OPERATOR_AUTHORIZATION",
-    "zero_resident_daemons": "VERIFIED_CLEAN",
-    "release_assets_untouched": "VERIFIED_V1.2.0-BETA.1_INTACT"
-  }
+  ]
 }
