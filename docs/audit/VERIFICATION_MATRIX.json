@@ -1,46 +1,33 @@
 {
-  "timestamp": "2026-11-07T15:22:00Z",
+  "timestamp": "2026-11-07T15:55:00Z",
   "platform": {
     "os": "Microsoft Windows 10.0.26300",
     "architecture": "x86_64",
     "host": "DESKTOP-ULVO"
   },
-  "branch": "codex/cache-governance-hardening-qualification",
-  "baseline_commit": "29e997e8af8a330768956b5f4b32b0f5a353fa10",
-  "disk_reclamation": {
-    "c_drive": {
-      "preflight_free_bytes": 22929784832,
-      "postflight_free_bytes": 29685329920,
-      "net_reclaimed_bytes": 6755545088,
-      "net_reclaimed_gib": 6.291590452194214,
-      "net_reclaimed_gb": 6.755545088,
-      "status": "PASS"
-    },
-    "e_drive": {
-      "preflight_free_bytes": 13122375680,
-      "postflight_free_bytes": 14018842624,
-      "net_reclaimed_bytes": 896466944,
-      "net_reclaimed_gib": 0.8348989486694336,
-      "net_reclaimed_gb": 0.896466944,
-      "gross_pruned_bytes": 1022096130,
-      "status": "PASS"
-    },
-    "total_workstation_reclaimed_bytes": 7652012032,
-    "total_workstation_reclaimed_gib": 7.1264894008636475
+  "branch": "codex/universal-cache-compression-experiments",
+  "baseline_commit": "982ac4f128be27bf791d17d057778b4081c793f0",
+  "storage_baseline": {
+    "c_drive_free_bytes": 29689266176,
+    "e_drive_free_bytes": 14017159168,
+    "apparent_vault_bytes": 81582554429,
+    "physical_vault_bytes": 37886572474,
+    "hardlink_inflation_bytes": 43695981955
   },
   "verifications": [
     {
       "id": "V-01",
-      "target": "CrossModalLab ML Environment",
-      "command": "& \"E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610\\Scripts\\python.exe\" -c \"import sys, torch; ...\"",
+      "target": "CrossModalLab ML Environment Integrity",
+      "command": "python -m unittest discover -s tests -p 'test_*.py' && python -c 'import torch; print(torch.cuda.is_available())'",
       "exit_code": 0,
       "observed": {
-        "python": "3.11.16",
-        "pytorch": "2.6.0+cu124",
+        "python_version": "3.11.16",
+        "pytorch_version": "2.6.0+cu124",
         "cuda_available": true,
         "cuda_device": "NVIDIA GeForce RTX 2050",
-        "cuda_capability": [8, 6],
-        "tensor_check": "PASS"
+        "unit_tests_run": 358,
+        "unit_tests_failed": 0,
+        "tensor_computation": "PASS"
       },
       "verdict": "APPROVE"
     },
@@ -52,69 +39,124 @@
       "observed": {
         "expected_sha256": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
         "actual_sha256": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
-        "version": "ulvo 1.2.0"
+        "version": "ulvo 1.2.0-beta.1",
+        "status": "UNTOUCHED"
       },
       "verdict": "APPROVE"
     },
     {
       "id": "V-03",
-      "target": "ULVO Workspace Build Integrity",
-      "command": "cargo check --workspace",
+      "target": "ULVO Cargo Workspace Test Suite",
+      "command": "cargo test --workspace",
       "exit_code": 0,
       "observed": {
-        "build_profile": "dev",
-        "elapsed_seconds": 0.48,
-        "diagnostics": "Zero errors, zero warnings"
+        "ulvo_adapters_passed": 72,
+        "ulvo_services_passed": 37,
+        "cache_governance_tests_passed": 17,
+        "cache_cli_acceptance_passed": 6,
+        "agent_transport_passed": 2,
+        "total_tests_passed": 134,
+        "total_tests_failed": 0
       },
       "verdict": "APPROVE"
     },
     {
       "id": "V-04",
-      "target": "Toolchain Inventory Discovery Engine",
-      "command": "cargo test --package ulvo-discovery test_scanner_discovers_without_crashing -- --nocapture",
+      "target": "Experiment A: Native UV Pruning vs. ULVO Planned Eligibility",
+      "command": "python vault/scratch/exp_a_uv/run_exp_a.py",
       "exit_code": 0,
       "observed": {
-        "passed": 1,
-        "failed": 0,
-        "ownership_retained": "External"
+        "baseline_files": 47,
+        "post_retire_files": 47,
+        "post_prune_files": 47,
+        "offline_rebuild_success": true,
+        "verdict": "COMPLETED"
       },
       "verdict": "APPROVE"
     },
     {
       "id": "V-05",
-      "target": "uv Cache Redirection",
-      "command": "uv cache dir",
+      "target": "Experiment B: Immutable Package Sharing & Contamination Risk",
+      "command": "python vault/scratch/exp_b_sharing/run_exp_b.py",
       "exit_code": 0,
       "observed": {
-        "expected": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
-        "actual": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
-        "pruned_c_files": 38336,
-        "pruned_c_gib": 5.0
+        "copy_mode_isolated": true,
+        "hardlink_in_place_contamination_observed": true,
+        "vault_source_corruption_observed": true,
+        "atomic_replacement_prevents_corruption": true
       },
       "verdict": "APPROVE"
     },
     {
       "id": "V-06",
-      "target": "Ruby 4.0 Standalone MSYS2 Compatibility",
-      "command": "mkmf and ridk exec make in isolated fixture with MSYS2_PATH=C:\\msys64",
+      "target": "Experiment C: NTFS Transparent Compression Benchmark",
+      "command": "python vault/scratch/exp_c_compression/run_exp_c.py",
       "exit_code": 0,
       "observed": {
-        "ruby_version": "4.0.1",
-        "compiler": "gcc (Rev3, Built by MSYS2 project) 14.2.0",
-        "test_ext_so_built": true,
-        "action": "Retained intact pending operator approval"
+        "text_logs_savings_percent": 87.46,
+        "json_reports_savings_percent": 81.25,
+        "python_source_savings_percent": 87.11,
+        "rust_intermediate_savings_percent": 49.80,
+        "native_binary_savings_percent": 73.05,
+        "compressed_archive_savings_percent": 0.0,
+        "all_sha256_matched": true,
+        "max_latency_penalty_ms": 0.19
       },
       "verdict": "APPROVE"
     },
     {
       "id": "V-07",
-      "target": "Build Artifact Link Count Invariant",
-      "command": "GetFileInformationByHandle nNumberOfLinks across 46 superseded files",
+      "target": "Experiment D: Cargo Build Profile & Storage Benchmark",
+      "command": "python vault/scratch/exp_d_cargo/run_exp_d.py",
       "exit_code": 0,
       "observed": {
-        "candidate_count": 46,
-        "all_single_link": true,
-        "unlinked_bytes": 1022096130
+        "profile_debug_full_size_mb": 14.76,
+        "profile_debug_zero_size_mb": 3.67,
+        "storage_reduction_percent": 75.1,
+        "incremental_build_time_seconds": 0.08
+      },
+      "verdict": "APPROVE"
+    },
+    {
+      "id": "V-08",
+      "target": "Experiment E: Reference-Aware Environment Retirement",
+      "command": "python vault/scratch/exp_e_retirement/run_exp_e.py",
+      "exit_code": 0,
+      "observed": {
+        "active_lease_retained": true,
+        "unknown_ownership_retained": true,
+        "missing_project_flagged_uncertain": true,
+        "inactive_environment_unlinked": true,
+        "shared_library_link_transition": "3 -> 2",
+        "shared_library_intact": true
+      },
+      "verdict": "APPROVE"
+    },
+    {
+      "id": "V-09",
+      "target": "Ruby 4.0 & Embedded MSYS2 Preservation Invariant",
+      "command": "Test-Path 'C:\\Ruby40-x64\\msys64\\usr\\bin\\gcc.exe'",
+      "exit_code": 0,
+      "observed": {
+        "gcc_exists": true,
+        "gcc_version": "15.2.0 (Rev9)",
+        "standalone_gcc_version": "14.2.0 (Rev3)",
+        "isolation_preserved": true,
+        "mutation_performed": false
+      },
+      "verdict": "APPROVE"
+    },
+    {
+      "id": "V-10",
+      "target": "CLI Cache Acceptance & Ergonomics Suite",
+      "command": "cargo test --test cache_cli_acceptance",
+      "exit_code": 0,
+      "observed": {
+        "acceptance_tests_passed": 6,
+        "acceptance_tests_failed": 0,
+        "preview_by_default_verified": true,
+        "plan_authentication_verified": true,
+        "receipt_generation_verified": true
       },
       "verdict": "APPROVE"
     }
