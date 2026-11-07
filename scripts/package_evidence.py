@@ -55,6 +55,7 @@ def main():
         r'scripts\test_storage_accounting_synthetic.py',
         r'scripts\execute_physical_reclamation.py',
         r'scripts\test_vscode_extension_compression.py',
+        r'scripts\verify_vscode_mode_transitions.py',
         r'tests\test_hardening.py'
     ]
 
