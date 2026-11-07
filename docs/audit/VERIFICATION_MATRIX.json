@@ -1,82 +1,90 @@
 {
-  "schema_version": "1.3.0",
-  "audit_name": "ULVO Physical Storage Reclamation, NTFS Compression & Safe Vault Optimization",
-  "timestamp": "2026-11-07T20:10:00Z",
+  "schema_version": "1.4.0",
+  "audit_name": "ULVO Universal Development Ecosystem Consolidation & C: Drive Recovery",
+  "timestamp": "2026-11-07T20:34:00Z",
   "repository": "E:\\Workspace\\Active\\ULVO",
   "branch": "codex/cache-governance-hardening-qualification",
-  "commit_sha": "dfa5357",
-  "preflight_volume_e_free_bytes": 6994612224,
-  "post_reclamation_volume_e_free_bytes": 13124624384,
-  "net_physical_reclaimed_bytes": 6130012160,
-  "net_physical_reclaimed_gb": 6.13,
-  "cargo_check_status": "PASSED",
-  "cargo_check_duration_seconds": 44.31,
-  "crossmodallab_status": {
-    "resource": "E:\\Workspace\\Active\\CrossModalLab",
+  "commit_sha": "6402b72",
+  "preflight_volume_c_free_bytes": 22926155776,
+  "preflight_volume_e_free_bytes": 13117046784,
+  "canonical_global_cli": {
+    "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
+    "size_bytes": 7885650,
+    "sha256": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
+    "status": "UNTOUCHED_CANONICAL_V1_2_0_BETA_1"
+  },
+  "protected_resource": {
+    "name": "CrossModalLab",
     "environment": "env_crossmodallab_260321b07610",
     "python_version": "3.11.16",
     "torch_version": "2.6.0+cu124",
     "cuda_available": true,
     "device_name": "NVIDIA GeForce RTX 2050",
     "tensor_smoke_test": "PASSED",
-    "connector_present": true,
-    "unauthorized_venv_created": false,
     "status": "VERIFIED_OPERATIONAL"
   },
-  "operations": [
+  "ecosystem_inspections": [
     {
-      "operation_id": "op_20261107_reclaim_cargo_target",
-      "category": "Build Artifact Reclamation",
-      "target_paths": [
-        "E:\\Workspace\\Active\\ULVO\\target\\x86_64-pc-windows-gnu",
-        "E:\\Workspace\\Active\\ULVO\\target\\debug\\incremental"
-      ],
-      "resource_class": "ULVO_OWNED_BUILD_ARTIFACTS",
-      "reclaimed_physical_bytes": 6182400000,
-      "files_removed": 11640,
-      "status": "SUCCESS"
+      "ecosystem": "Java",
+      "target": "C:\\Program Files\\Java\\jre1.8.0_451",
+      "type": "JRE_ONLY",
+      "version": "1.8.0_451-b10",
+      "license": "Oracle OTN (Proprietary, commercial restrictions)",
+      "portable_bundle_eligible": false,
+      "recommended_action": "RETAIN_IN_PLACE",
+      "verification_exit_code": 0
     },
     {
-      "operation_id": "op_20261107_ntfs_compression_pilot",
-      "category": "NTFS Transparent Compression",
-      "target_paths": [
-        "E:\\Workspace\\Active\\ULVO\\docs\\audit\\raw_evidence"
-      ],
-      "resource_class": "COLD_TEXT_EVIDENCE",
-      "pre_op_alloc_bytes": 37381,
-      "post_op_alloc_bytes": 18283,
-      "compression_ratio": "2.0:1",
-      "sha256_verified": true,
-      "status": "SUCCESS"
+      "ecosystem": "Java",
+      "target": "C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.4.7-hotspot",
+      "type": "FULL_JDK",
+      "version": "21.0.4+7",
+      "license": "GPLv2 + Classpath Exception",
+      "portable_execution_test": "PASSED",
+      "compiler_test": "javac 21.0.4 PASSED",
+      "recommended_action": "ADOPT_AS_AUTHORITATIVE_HOST_JDK",
+      "verification_exit_code": 0
     },
     {
-      "operation_id": "op_20261107_ntfs_compression_cold_docs",
-      "category": "NTFS Transparent Compression",
-      "target_paths": [
-        "E:\\Workspace\\Active\\ULVO\\docs\\evidence",
-        "E:\\Workspace\\Active\\ULVO\\docs\\decisions",
-        "E:\\Workspace\\Active\\ULVO\\docs\\audit\\*.md",
-        "E:\\Workspace\\Active\\ULVO\\docs\\*.md"
-      ],
-      "resource_class": "COLD_DOCUMENTATION_ARCHIVE",
-      "uncompressed_bytes": 3587730,
-      "compressed_bytes": 1683185,
-      "compression_ratio": "2.13:1",
-      "sha256_verified": true,
-      "status": "SUCCESS"
+      "ecosystem": "Ruby",
+      "target": "C:\\Ruby40-x64",
+      "version": "4.0.1",
+      "embedded_msys2_path": "C:\\Ruby40-x64\\msys64",
+      "embedded_msys2_bytes": 999641088,
+      "isolated_portability_test": "FAILED_MISSING_UCRT_DLLS",
+      "recommended_action": "RETAIN_RUBY_DEDUPLICATE_MSYS2",
+      "verification_exit_code": 0
     },
     {
-      "operation_id": "op_20261107_cache_inventory_preview",
-      "category": "Cache Governance Preview",
-      "target_paths": [
-        "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache"
-      ],
-      "resource_class": "VAULT_CACHE_INVENTORY",
-      "disposable_physical_bytes": 4973524112,
-      "active_environment_bytes_protected": 18129552640,
-      "offline_cache_bytes_protected": 140894608,
-      "mode": "PREVIEW_ONLY_ZERO_DELETIONS",
-      "status": "SUCCESS"
+      "ecosystem": "Python",
+      "target": "C:\\Users\\hp\\scoop\\persist\\uv\\cache\\archive-v0",
+      "physical_alloc_bytes": 5356781568,
+      "recommended_action": "REDIRECT_TO_VAULT_AND_PRUNE",
+      "expected_c_recovery_bytes": 5356781568
+    },
+    {
+      "ecosystem": "NodeJs",
+      "target": "C:\\Program Files\\nodejs",
+      "type": "NTFS_SYMLINK",
+      "physical_alloc_bytes": 0,
+      "real_target": "C:\\Users\\hp\\AppData\\Roaming\\nvm\\v24.15.0",
+      "recommended_action": "ADOPT_EXTERNAL_NVM_REFERENCE",
+      "verification_exit_code": 0
+    },
+    {
+      "ecosystem": "Cpp",
+      "target": "C:\\msys64",
+      "physical_alloc_bytes": 5472382976,
+      "pacman_cache_bytes": 730497024,
+      "recommended_action": "PRUNE_PACMAN_CACHE_UNIFY_UCRT64",
+      "verification_exit_code": 0
     }
-  ]
+  ],
+  "potential_recovery_summary": {
+    "volume_c_recoverable_bytes": 7937392640,
+    "volume_c_recoverable_gb": 7.57,
+    "volume_e_recoverable_bytes": 11181514752,
+    "volume_e_recoverable_gb": 10.66,
+    "total_workstation_recoverable_gb": 18.23
+  }
 }
