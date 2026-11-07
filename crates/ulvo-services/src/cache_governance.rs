@@ -106,15 +106,14 @@ impl CacheGovernanceService {
                     entries.push(CacheEntryInfo {
                         name: format!("uv-cache/{sub}"),
                         path: sp.to_string_lossy().into_owned(),
-                        resource_class: CacheResourceClass::UlvoOwnedDisposable,
+                        resource_class: CacheResourceClass::UlvoOwnedShared,
                         logical_bytes: log,
                         physical_bytes: phys,
                         file_count: count,
-                        active_references: 0,
-                        is_disposable: true,
-                        description: format!("Downloaded package wheels and index cache in {sub}"),
+                        active_references: 1,
+                        is_disposable: false,
+                        description: format!("Downloaded package archives and index cache in {sub} (essential for offline reproducibility)"),
                     });
-                    total_disposable += phys;
                     total_physical += phys;
                     total_logical += log;
                 }
@@ -157,21 +156,20 @@ impl CacheGovernanceService {
             total_logical += log;
         }
 
-        // 4. Cargo / Rust Registry (Disposable caches)
+        // 4. Cargo / Rust Registry (External package manager cache)
         if cargo_registry.is_dir() {
             let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&cargo_registry);
             entries.push(CacheEntryInfo {
                 name: "cargo/registry".to_string(),
                 path: cargo_registry.to_string_lossy().into_owned(),
-                resource_class: CacheResourceClass::UlvoOwnedDisposable,
+                resource_class: CacheResourceClass::ExternalPackageManager,
                 logical_bytes: log,
                 physical_bytes: phys,
                 file_count: count,
-                active_references: 0,
-                is_disposable: true,
-                description: "Cargo crates.io index and downloaded .crate archives".to_string(),
+                active_references: 1,
+                is_disposable: false,
+                description: "Cargo crates.io index and downloaded .crate archives (managed by Cargo)".to_string(),
             });
-            total_disposable += phys;
             total_physical += phys;
             total_logical += log;
         }
@@ -343,6 +341,7 @@ impl CacheGovernanceService {
                                         file_identities.push(ExpectedFileIdentity {
                                             relative_path: rel,
                                             file_index: Some(id.file_index),
+                                            volume_serial_number: Some(id.volume_serial_number),
                                             size_bytes: info.logical_bytes,
                                             link_count: info.link_count,
                                         });
@@ -410,6 +409,7 @@ impl CacheGovernanceService {
                                     expected_identities: vec![ExpectedFileIdentity {
                                         relative_path: rel,
                                         file_index: Some(id.file_index),
+                                        volume_serial_number: Some(id.volume_serial_number),
                                         size_bytes: info.logical_bytes,
                                         link_count: 1,
                                     }],
@@ -429,7 +429,7 @@ impl CacheGovernanceService {
         let expires_at = now + DEFAULT_PLAN_EXPIRATION_SECS;
 
         let total_cands = candidates.len();
-        let plan = CacheCleanupPlan {
+        let mut plan = CacheCleanupPlan {
             schema_version: 1,
             plan_id: plan_id.clone(),
             created_at_unix: now,
@@ -443,7 +443,11 @@ impl CacheGovernanceService {
             offline_impact_summary: "Packages in these archives will need to be re-downloaded from PyPI if installed offline in future environments.".to_string(),
             required_permissions: "Write/Delete access to ULVO vault package cache directory".to_string(),
             rollback_limitations: "Deleted cache files cannot be rolled back without re-downloading from PyPI or rebuild.".to_string(),
+            hmac_sha256: None,
         };
+
+        let hmac = self.compute_plan_hmac(&plan)?;
+        plan.hmac_sha256 = Some(hmac);
 
         // Persist plan atomically to config_root/plans/<plan_id>.json
         if !self.plans_dir.exists() {
@@ -457,7 +461,38 @@ impl CacheGovernanceService {
         Ok(plan)
     }
 
-    /// Retrieves an existing plan by ID.
+    pub fn get_or_create_vault_secret(&self) -> Result<Vec<u8>, String> {
+        let key_file = self.config_root.join("vault.key");
+        if key_file.is_file() {
+            if let Ok(data) = bounded_read(&key_file) {
+                if data.trim().len() >= 32 {
+                    return Ok(data.trim().as_bytes().to_vec());
+                }
+            }
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let seed = format!("{}:{}:{:x}:{}", self.vault_root.display(), now, std::process::id(), "ULVO_PLAN_SECRET_HMAC_SALT");
+        let secret = ulvo_adapters::sha256_hex(seed.as_bytes());
+        let _ = write_atomic(&key_file, secret.as_bytes());
+        Ok(secret.into_bytes())
+    }
+
+    pub fn compute_plan_hmac(&self, plan: &CacheCleanupPlan) -> Result<String, String> {
+        let key = self.get_or_create_vault_secret()?;
+        let mut msg = format!("{}:{}:{}:{}:{}:{}", plan.plan_id, plan.created_at_unix, plan.expires_at_unix, plan.vault_root, plan.target_scope, plan.total_candidates);
+        for c in &plan.candidates {
+            msg.push_str(&format!("|{}:{}:{}:{}", c.relative_path, c.category, c.logical_bytes, c.expected_identities.len()));
+            for e in &c.expected_identities {
+                msg.push_str(&format!(";{}:{}:{}", e.relative_path, e.size_bytes, e.link_count));
+            }
+        }
+        Ok(ulvo_adapters::hmac_sha256_hex(&key, msg.as_bytes()))
+    }
+
+    /// Retrieves an existing plan by ID and verifies its HMAC.
     pub fn get_plan(&self, plan_id: &str) -> Result<CacheCleanupPlan, String> {
         if !Self::valid_id(plan_id, "plan_cache_") {
             return Err(format!("invalid plan ID '{plan_id}'"));
@@ -470,33 +505,105 @@ impl CacheGovernanceService {
         let data = bounded_read(&plan_file)?;
         let plan = serde_json::from_str::<CacheCleanupPlan>(&data)
             .map_err(|e| format!("failed to deserialize plan: {e}"))?;
-        Ok(plan)
+        let expected_hmac = self.compute_plan_hmac(&plan)?;
+        match &plan.hmac_sha256 {
+            Some(h) if h == &expected_hmac => Ok(plan),
+            _ => Err(format!("plan authentication failed: plan '{plan_id}' signature invalid or tampered")),
+        }
     }
 
     /// Revalidates and applies an approved plan. Produces an auditable CleanupReceipt.
     pub fn apply_cleanup_plan(&self, plan_id: &str) -> Result<CleanupReceipt, String> {
         let started = Instant::now();
-        let plan = self.get_plan(plan_id)?;
+
+        if !Self::valid_id(plan_id, "plan_cache_") {
+            return Err(format!("invalid plan ID '{plan_id}'"));
+        }
+
+        // 1. Lock-first: acquire lock BEFORE touching or reading the plan
+        if !self.config_root.exists() {
+            fs::create_dir_all(&self.config_root).map_err(|e| e.to_string())?;
+        }
+        let _lock = EnvironmentFileLock::acquire(&self.config_root.join("cleanup.lock"), 5000)?;
+
+        // 2. Atomic claim: rename <plan_id>.json -> <plan_id>.in_progress
+        reject_links(&self.plans_dir)?;
+        let plan_file = self.plans_dir.join(format!("{plan_id}.json"));
+        let in_progress_file = self.plans_dir.join(format!("{plan_id}.in_progress"));
+
+        if !plan_file.is_file() {
+            if in_progress_file.is_file() {
+                return Err(format!("plan '{plan_id}' is currently in progress by another execution"));
+            }
+            return Err(format!("plan '{plan_id}' not found or already consumed; generate a new plan with 'ulvo cache clear'"));
+        }
+
+        fs::rename(&plan_file, &in_progress_file)
+            .map_err(|e| format!("failed to claim plan '{plan_id}': {e}"))?;
+
+        // 3. Read and deserialize claimed plan from .in_progress
+        let data = match bounded_read(&in_progress_file) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = fs::rename(&in_progress_file, &plan_file);
+                return Err(e);
+            }
+        };
+        let plan = match serde_json::from_str::<CacheCleanupPlan>(&data) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::rename(&in_progress_file, &plan_file);
+                return Err(format!("failed to deserialize plan: {e}"));
+            }
+        };
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_secs();
 
-        // 1. Check expiration
+        // 4. Authenticate plan via HMAC
+        let expected_hmac = match self.compute_plan_hmac(&plan) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::rename(&in_progress_file, &plan_file);
+                return Err(e);
+            }
+        };
+        match &plan.hmac_sha256 {
+            Some(h) if h == &expected_hmac => {},
+            _ => {
+                let _ = fs::remove_file(&in_progress_file);
+                return Err(format!("plan authentication failed: plan '{plan_id}' signature invalid or tampered"));
+            }
+        }
+
+        // 5. Check expiration
         if now > plan.expires_at_unix {
+            let _ = fs::remove_file(&in_progress_file);
             return Err(format!(
                 "plan '{plan_id}' expired at {} (current time: {}); generate a fresh plan",
                 plan.expires_at_unix, now
             ));
         }
 
-        // 2. Vault root boundary check
-        let vr = self.vault_root.canonicalize().map_err(|e| format!("canonicalize vault root: {e}"))?;
-        let plan_vr = PathBuf::from(&plan.vault_root)
-            .canonicalize()
-            .map_err(|e| format!("canonicalize plan vault root: {e}"))?;
+        // 6. Vault root boundary check
+        let vr = match self.vault_root.canonicalize() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::rename(&in_progress_file, &plan_file);
+                return Err(format!("canonicalize vault root: {e}"));
+            }
+        };
+        let plan_vr = match PathBuf::from(&plan.vault_root).canonicalize() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::rename(&in_progress_file, &plan_file);
+                return Err(format!("canonicalize plan vault root: {e}"));
+            }
+        };
         if vr != plan_vr {
+            let _ = fs::rename(&in_progress_file, &plan_file);
             return Err(format!(
                 "plan vault root '{}' does not match active vault '{}'",
                 plan_vr.display(),
@@ -504,31 +611,41 @@ impl CacheGovernanceService {
             ));
         }
 
-        // 3. Measure drive space before
+        // Measure drive space before
         let disk_before = get_disk_free_bytes(&self.vault_root).ok();
 
         let mut resources_removed = 0usize;
         let mut resources_skipped = Vec::new();
         let mut actual_physical_reclaimed = 0u64;
 
-        // 4. Acquire lock for cleanup execution
-        if !self.config_root.exists() {
-            fs::create_dir_all(&self.config_root).map_err(|e| e.to_string())?;
-        }
-        let _lock = EnvironmentFileLock::acquire(&self.config_root.join("cleanup.lock"), 3000)?;
+        let archive_root = self.vault_root.join("packages").join("python").join("uv-cache").join("archive-v0");
+        let scratch_root = self.vault_root.join("scratch");
 
-        // 5. Revalidate and execute each candidate
+        // 7. Revalidate and execute each candidate with exact handle-verified deletion
         for cand in &plan.candidates {
             let cand_path = PathBuf::from(&cand.full_path);
 
-            // Re-check path security
-            if !cand_path.exists() {
+            // Invariant 1: Candidate cannot have empty expected_identities (bypassed check)
+            if cand.expected_identities.is_empty() {
                 resources_skipped.push(SkippedResource {
                     path: cand.relative_path.clone(),
-                    reason: "candidate path no longer exists".to_string(),
+                    reason: "candidate has empty expected_identities (refused bypass)".to_string(),
                 });
                 continue;
             }
+
+            // Invariant 2: Candidate path must reside in authorized disposable roots
+            let in_archive = cand_path.starts_with(&archive_root);
+            let in_scratch = cand_path.starts_with(&scratch_root);
+            if !in_archive && !in_scratch {
+                resources_skipped.push(SkippedResource {
+                    path: cand.relative_path.clone(),
+                    reason: "candidate path is outside authorized disposable cache roots".to_string(),
+                });
+                continue;
+            }
+
+            // Invariant 3: Reject reparse points
             if reject_links(&cand_path).is_err() {
                 resources_skipped.push(SkippedResource {
                     path: cand.relative_path.clone(),
@@ -536,18 +653,68 @@ impl CacheGovernanceService {
                 });
                 continue;
             }
-            // Ensure path is strictly inside vault_root
-            if !cand_path.starts_with(&self.vault_root) {
+
+            // Invariant 4: Candidate must exist
+            if !cand_path.exists() {
                 resources_skipped.push(SkippedResource {
                     path: cand.relative_path.clone(),
-                    reason: "path escapes authorized vault root".to_string(),
+                    reason: "candidate path no longer exists".to_string(),
                 });
                 continue;
             }
 
-            // Revalidate every expected file identity and link count
-            let mut candidate_valid = true;
-            let mut skip_reason = String::new();
+            // Invariant 5: Bidirectional disk check for directories
+            if cand_path.is_dir() {
+                let mut disk_count = 0usize;
+                let mut disk_check_ok = true;
+                let mut stack = vec![cand_path.clone()];
+                while let Some(cur) = stack.pop() {
+                    if reject_links(&cur).is_err() {
+                        disk_check_ok = false;
+                        break;
+                    }
+                    if let Ok(entries) = fs::read_dir(&cur) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if reject_links(&p).is_err() {
+                                disk_check_ok = false;
+                                break;
+                            }
+                            if p.is_dir() {
+                                stack.push(p);
+                            } else if p.is_file() {
+                                disk_count += 1;
+                            }
+                        }
+                    }
+                    if !disk_check_ok {
+                        break;
+                    }
+                }
+
+                if !disk_check_ok {
+                    resources_skipped.push(SkippedResource {
+                        path: cand.relative_path.clone(),
+                        reason: "reparse point or invalid link detected in candidate tree".to_string(),
+                    });
+                    continue;
+                }
+
+                if disk_count != cand.expected_identities.len() {
+                    resources_skipped.push(SkippedResource {
+                        path: cand.relative_path.clone(),
+                        reason: format!(
+                            "unreviewed files detected on disk: expected {} files, found {} files; refused to prevent data loss",
+                            cand.expected_identities.len(), disk_count
+                        ),
+                    });
+                    continue;
+                }
+            }
+
+            // Invariant 6: Exact handle-verified deletion of each expected file
+            let mut candidate_failed = false;
+            let mut fail_reason = String::new();
 
             for exp in &cand.expected_identities {
                 let file_path = if cand_path.is_dir() {
@@ -556,71 +723,45 @@ impl CacheGovernanceService {
                     cand_path.clone()
                 };
 
-                if !file_path.exists() {
-                    candidate_valid = false;
-                    skip_reason = format!("expected file '{}' is missing", exp.relative_path);
-                    break;
-                }
-
-                if let Ok((id, info)) = query_file_identity_and_size(&file_path) {
-                    // Critical check: if link_count changed (e.g. became > 1), REFUSE deletion!
-                    if info.link_count != 1 {
-                        candidate_valid = false;
-                        skip_reason = format!(
-                            "active hardlink detected for '{}' (link_count is now {})",
-                            exp.relative_path, info.link_count
-                        );
-                        break;
-                    }
-                    if let Some(exp_idx) = exp.file_index {
-                        if id.file_index != exp_idx {
-                            candidate_valid = false;
-                            skip_reason = format!("file index changed for '{}'", exp.relative_path);
-                            break;
-                        }
-                    }
-                    if info.logical_bytes != exp.size_bytes {
-                        candidate_valid = false;
-                        skip_reason = format!("file size changed for '{}'", exp.relative_path);
-                        break;
-                    }
-                } else {
-                    candidate_valid = false;
-                    skip_reason = format!("failed to inspect identity for '{}'", exp.relative_path);
+                if let Err(e) = ulvo_adapters::delete_verified_file_exact(
+                    &file_path,
+                    exp.volume_serial_number,
+                    exp.file_index,
+                    exp.size_bytes,
+                ) {
+                    candidate_failed = true;
+                    fail_reason = e;
                     break;
                 }
             }
 
-            if !candidate_valid {
+            if candidate_failed {
                 resources_skipped.push(SkippedResource {
                     path: cand.relative_path.clone(),
-                    reason: skip_reason,
+                    reason: format!("handle-verified deletion failed: {fail_reason}"),
                 });
                 continue;
             }
 
-            // Safe removal of revalidated candidate
-            let remove_res = if cand_path.is_dir() {
-                fs::remove_dir_all(&cand_path)
-            } else {
-                fs::remove_file(&cand_path)
-            };
-
-            match remove_res {
-                Ok(_) => {
-                    resources_removed += 1;
-                    actual_physical_reclaimed += cand.physical_bytes;
-                }
-                Err(e) => {
+            // Invariant 7: If candidate was a directory, prune empty directories bottom-up
+            if cand_path.is_dir() {
+                if let Err(e) = ulvo_adapters::prune_empty_dirs_bottom_up(&cand_path) {
                     resources_skipped.push(SkippedResource {
                         path: cand.relative_path.clone(),
-                        reason: format!("removal failed (possible file lock or access denied): {e}"),
+                        reason: format!("pruning empty directories failed (possible unreviewed file remaining): {e}"),
                     });
+                    continue;
                 }
             }
+
+            resources_removed += 1;
+            actual_physical_reclaimed += cand.physical_bytes;
         }
 
-        // 6. Measure drive space after
+        // Clean up in_progress plan file
+        let _ = fs::remove_file(&in_progress_file);
+
+        // 8. Measure drive space after
         let disk_after = get_disk_free_bytes(&self.vault_root).ok();
         let volume_delta = match (disk_before, disk_after) {
             (Some(b), Some(a)) => Some(a as i64 - b as i64),
@@ -641,7 +782,7 @@ impl CacheGovernanceService {
             "REFUSED".to_string()
         };
 
-        let receipt = CleanupReceipt {
+        let mut receipt = CleanupReceipt {
             schema_version: 1,
             operation_id: op_id.clone(),
             plan_id: plan_id.to_string(),
@@ -653,12 +794,17 @@ impl CacheGovernanceService {
             resources_skipped,
             estimated_physical_bytes: plan.estimated_physical_bytes,
             actual_physical_bytes_reclaimed: actual_physical_reclaimed,
+            unlinked_allocated_bytes: Some(actual_physical_reclaimed),
             volume_free_bytes_before: disk_before,
             volume_free_bytes_after: disk_after,
             volume_free_bytes_delta: volume_delta,
             remaining_candidates_count: plan.total_candidates.saturating_sub(resources_removed),
             exit_status,
+            receipt_sha256: None,
         };
+
+        let receipt_canonical = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
+        receipt.receipt_sha256 = Some(ulvo_adapters::sha256_hex(&receipt_canonical));
 
         // Persist receipt to config_root/receipts/<op_id>.json
         if !self.receipts_dir.exists() {
@@ -669,12 +815,6 @@ impl CacheGovernanceService {
             .map_err(|e| format!("failed to serialize receipt: {e}"))?;
         let receipt_file = self.receipts_dir.join(format!("{op_id}.json"));
         write_atomic(&receipt_file, &receipt_bytes)?;
-
-        // Remove the consumed plan so it cannot be re-applied
-        let plan_file = self.plans_dir.join(format!("{plan_id}.json"));
-        if plan_file.is_file() {
-            let _ = fs::remove_file(plan_file);
-        }
 
         // Record in DiagnosticStore
         let diag_store = crate::diagnostics::DiagnosticStore::new(self.config_root.clone());

@@ -461,6 +461,8 @@ pub struct CacheListReport {
 pub struct ExpectedFileIdentity {
     pub relative_path: String,
     pub file_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_serial_number: Option<u64>,
     pub size_bytes: u64,
     pub link_count: u32,
 }
@@ -493,6 +495,8 @@ pub struct CacheCleanupPlan {
     pub offline_impact_summary: String,
     pub required_permissions: String,
     pub rollback_limitations: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -514,11 +518,15 @@ pub struct CleanupReceipt {
     pub resources_skipped: Vec<SkippedResource>,
     pub estimated_physical_bytes: u64,
     pub actual_physical_bytes_reclaimed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlinked_allocated_bytes: Option<u64>,
     pub volume_free_bytes_before: Option<u64>,
     pub volume_free_bytes_after: Option<u64>,
     pub volume_free_bytes_delta: Option<i64>,
     pub remaining_candidates_count: usize,
     pub exit_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_sha256: Option<String>,
 }
 
 #[cfg(test)]

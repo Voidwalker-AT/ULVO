@@ -141,8 +141,10 @@ fn test_stale_expired_plan_refusal() {
     fs::write(archive_dir.join("test.txt"), b"stale data").unwrap();
 
     let mut plan = svc.create_cleanup_plan(false).unwrap();
-    // Artificially expire the plan
+    // Artificially expire the plan and re-sign it
     plan.expires_at_unix = 1000; // Far in the past
+    let hmac = svc.compute_plan_hmac(&plan).unwrap();
+    plan.hmac_sha256 = Some(hmac);
     let plan_bytes = serde_json::to_vec_pretty(&plan).unwrap();
     fs::write(fix.config_root.join(format!("plans/{}.json", plan.plan_id)), plan_bytes).unwrap();
 
@@ -151,6 +153,28 @@ fn test_stale_expired_plan_refusal() {
     let err = res.unwrap_err();
     assert!(err.contains("expired"), "Apply must refuse expired plan: {}", err);
     assert!(archive_dir.exists(), "Expired plan must not delete any files");
+}
+
+#[test]
+fn test_tampered_plan_hmac_refusal() {
+    let fix = TestFixture::new("tampered_plan");
+    let svc = fix.service();
+
+    let archive_dir = fix.vault_root.join("packages/python/uv-cache/archive-v0/tamper_cand");
+    fs::create_dir_all(&archive_dir).unwrap();
+    fs::write(archive_dir.join("test.txt"), b"tamper data").unwrap();
+
+    let mut plan = svc.create_cleanup_plan(false).unwrap();
+    // Tamper with the plan without re-signing
+    plan.vault_root = fix.vault_root.join("forged").to_string_lossy().into_owned();
+    let plan_bytes = serde_json::to_vec_pretty(&plan).unwrap();
+    fs::write(fix.config_root.join(format!("plans/{}.json", plan.plan_id)), plan_bytes).unwrap();
+
+    let res = svc.apply_cleanup_plan(&plan.plan_id);
+    assert!(res.is_err());
+    let err = res.unwrap_err();
+    assert!(err.contains("plan authentication failed"), "Tampered plan must be refused: {}", err);
+    assert!(archive_dir.exists(), "Tampered plan must not delete any files");
 }
 
 #[test]
@@ -224,13 +248,54 @@ fn test_diagnostic_store_command_logging_and_redaction() {
 
     // Verify secrets are redacted in arguments
     let logged_args = event.arguments.unwrap();
-    assert_eq!(logged_args[2], "[REDACTED_ARG]");
-    assert_eq!(logged_args[3], "[REDACTED_ARG]");
+    assert_eq!(logged_args[2], "--token=[REDACTED_VALUE]");
+    assert_eq!(logged_args[3], "--api-key=[REDACTED_VALUE]");
     assert_eq!(logged_args[4], "--safe-arg=value");
 
     // Verify secrets are redacted in message
     assert!(!event.message.contains("secret_bearer_token"));
     assert!(event.message.contains("[REDACTED sensitive line]"));
+}
+
+#[test]
+fn test_positional_credential_and_url_auth_redaction() {
+    let fix = TestFixture::new("positional_redact");
+    let store = DiagnosticStore::new(fix.config_root.clone());
+
+    let args = vec![
+        "project".to_string(),
+        "auth".to_string(),
+        "--password".to_string(),
+        "hunter2".to_string(),
+        "-p".to_string(),
+        "custom_secret_pass".to_string(),
+        "--token".to_string(),
+        "ghp_SecretGithubPAT123456789".to_string(),
+        "https://myuser:mypassword123@internal.repo.com/org/repo.git".to_string(),
+    ];
+
+    let op_id = store
+        .record_command("cli", "ulvo project auth", &args, 50, 0, None, None, None, "auth test")
+        .unwrap();
+
+    let event = store.show(&op_id).unwrap();
+    let logged_args = event.arguments.unwrap();
+
+    // Positional --password hunter2
+    assert_eq!(logged_args[2], "[REDACTED_FLAG]");
+    assert_eq!(logged_args[3], "[REDACTED_VALUE]");
+
+    // Short flag -p custom_secret_pass
+    assert_eq!(logged_args[4], "[REDACTED_FLAG]");
+    assert_eq!(logged_args[5], "[REDACTED_VALUE]");
+
+    // Positional --token ghp_...
+    assert_eq!(logged_args[6], "[REDACTED_FLAG]");
+    assert_eq!(logged_args[7], "[REDACTED_VALUE]");
+
+    // URL credentials scrubbed
+    assert_eq!(logged_args[8], "https://[REDACTED_AUTH]@internal.repo.com/org/repo.git");
+    assert!(!logged_args[8].contains("mypassword123"));
 }
 
 #[test]
@@ -275,9 +340,122 @@ fn test_locked_file_partial_cleanup() {
     assert_eq!(receipt.resources_removed, 0);
     assert_eq!(receipt.resources_skipped.len(), 1);
     assert_eq!(receipt.exit_status, "REFUSED");
-    assert!(receipt.resources_skipped[0].reason.contains("removal failed"));
+    assert!(
+        receipt.resources_skipped[0].reason.contains("handle-verified deletion failed")
+            || receipt.resources_skipped[0].reason.contains("removal failed")
+    );
 
     drop(locked_file);
+}
+
+#[test]
+fn test_empty_expected_identities_refusal() {
+    let fix = TestFixture::new("empty_identities");
+    let svc = fix.service();
+
+    let archive_dir = fix.vault_root.join("packages/python/uv-cache/archive-v0/test_cand");
+    fs::create_dir_all(&archive_dir).unwrap();
+    fs::write(archive_dir.join("file.txt"), b"data").unwrap();
+
+    let mut plan = svc.create_cleanup_plan(false).unwrap();
+    // Forging candidate with empty expected_identities (bypass attempt)
+    plan.candidates[0].expected_identities.clear();
+    let hmac = svc.compute_plan_hmac(&plan).unwrap();
+    plan.hmac_sha256 = Some(hmac);
+    let plan_bytes = serde_json::to_vec_pretty(&plan).unwrap();
+    fs::write(fix.config_root.join(format!("plans/{}.json", plan.plan_id)), plan_bytes).unwrap();
+
+    let receipt = svc.apply_cleanup_plan(&plan.plan_id).unwrap();
+    assert_eq!(receipt.resources_removed, 0);
+    assert_eq!(receipt.resources_skipped.len(), 1);
+    assert!(receipt.resources_skipped[0].reason.contains("empty expected_identities"));
+    assert!(archive_dir.join("file.txt").exists(), "Candidate with empty identities must not be deleted");
+}
+
+#[test]
+fn test_out_of_bounds_candidate_path_refusal() {
+    let fix = TestFixture::new("out_of_bounds");
+    let svc = fix.service();
+
+    // Create an environment directory (which is protected)
+    let env_dir = fix.vault_root.join("environments/active_env");
+    fs::create_dir_all(&env_dir).unwrap();
+    fs::write(env_dir.join("python.exe"), b"executable").unwrap();
+
+    let mut plan = svc.create_cleanup_plan(false).unwrap();
+    // Forging candidate pointing to environments/ directory
+    plan.candidates.push(ulvo_core::lifecycle::CacheCleanupCandidate {
+        relative_path: "environments/active_env".into(),
+        full_path: env_dir.to_string_lossy().into_owned(),
+        category: "forged_env".into(),
+        ownership_proof: "forged".into(),
+        logical_bytes: 10,
+        physical_bytes: 10,
+        file_count: 1,
+        offline_impact: "high".into(),
+        expected_identities: vec![ulvo_core::lifecycle::ExpectedFileIdentity {
+            relative_path: "python.exe".into(),
+            file_index: None,
+            volume_serial_number: None,
+            size_bytes: 10,
+            link_count: 1,
+        }],
+    });
+    plan.total_candidates = plan.candidates.len();
+    let hmac = svc.compute_plan_hmac(&plan).unwrap();
+    plan.hmac_sha256 = Some(hmac);
+    let plan_bytes = serde_json::to_vec_pretty(&plan).unwrap();
+    fs::write(fix.config_root.join(format!("plans/{}.json", plan.plan_id)), plan_bytes).unwrap();
+
+    let receipt = svc.apply_cleanup_plan(&plan.plan_id).unwrap();
+    let env_skip = receipt.resources_skipped.iter().find(|s| s.path.contains("environments"));
+    assert!(env_skip.is_some(), "Forged candidate outside disposable roots must be skipped");
+    assert!(env_skip.unwrap().reason.contains("outside authorized disposable cache roots"));
+    assert!(env_dir.join("python.exe").exists(), "Protected environment must not be deleted");
+}
+
+#[test]
+fn test_unreviewed_file_in_directory_prevents_deletion() {
+    let fix = TestFixture::new("unreviewed_file");
+    let svc = fix.service();
+
+    let archive_dir = fix.vault_root.join("packages/python/uv-cache/archive-v0/cand_unreviewed");
+    fs::create_dir_all(&archive_dir).unwrap();
+    fs::write(archive_dir.join("file1.txt"), b"planned file").unwrap();
+
+    let plan = svc.create_cleanup_plan(false).unwrap();
+    assert_eq!(plan.total_candidates, 1);
+
+    // A concurrent process adds an unreviewed file after plan generation
+    fs::write(archive_dir.join("unreviewed_secret.txt"), b"do not delete me").unwrap();
+
+    let receipt = svc.apply_cleanup_plan(&plan.plan_id).unwrap();
+    assert_eq!(receipt.resources_removed, 0);
+    assert_eq!(receipt.resources_skipped.len(), 1);
+    assert!(receipt.resources_skipped[0].reason.contains("unreviewed files detected"));
+    assert!(archive_dir.join("file1.txt").exists());
+    assert!(archive_dir.join("unreviewed_secret.txt").exists());
+}
+
+#[test]
+fn test_offline_cache_classification_shared_not_disposable() {
+    let fix = TestFixture::new("offline_cache");
+    let svc = fix.service();
+
+    let uv_cache = fix.vault_root.join("packages/python/uv-cache");
+    fs::create_dir_all(uv_cache.join("wheels-v7")).unwrap();
+    fs::create_dir_all(uv_cache.join("sdists-v10")).unwrap();
+    fs::write(uv_cache.join("wheels-v7/torch.whl"), b"wheel binary").unwrap();
+    fs::write(uv_cache.join("sdists-v10/source.tar.gz"), b"source tarball").unwrap();
+
+    let report = svc.list_caches().unwrap();
+    let wheels_entry = report.entries.iter().find(|e| e.name == "uv-cache/wheels-v7").unwrap();
+    assert!(!wheels_entry.is_disposable, "wheels-v7 must not be disposable");
+    assert_eq!(wheels_entry.resource_class, ulvo_core::lifecycle::CacheResourceClass::UlvoOwnedShared);
+
+    let sdists_entry = report.entries.iter().find(|e| e.name == "uv-cache/sdists-v10").unwrap();
+    assert!(!sdists_entry.is_disposable, "sdists-v10 must not be disposable");
+    assert_eq!(sdists_entry.resource_class, ulvo_core::lifecycle::CacheResourceClass::UlvoOwnedShared);
 }
 
 #[test]

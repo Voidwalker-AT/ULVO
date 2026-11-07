@@ -40,14 +40,46 @@ pub fn install_crash_handler(config: PathBuf, component: &'static str) {
         previous(info);
     }));
 }
+pub fn mask_user_home(path_str: &str) -> String {
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let home_str = home.to_string_lossy().to_string();
+        if !home_str.is_empty() {
+            return path_str.replace(&home_str, "[USER]");
+        }
+    }
+    path_str.to_string()
+}
+
+pub fn scrub_url_credentials(input: &str) -> String {
+    if let Some(scheme_idx) = input.find("://") {
+        let after_scheme = &input[scheme_idx + 3..];
+        if let Some(at_idx) = after_scheme.find('@') {
+            let auth_part = &after_scheme[..at_idx];
+            if !auth_part.contains('/') {
+                let prefix = &input[..scheme_idx + 3];
+                let remainder = &after_scheme[at_idx..];
+                return format!("{prefix}[REDACTED_AUTH]{remainder}");
+            }
+        }
+    } else if let Some(at_idx) = input.find('@') {
+        let before_at = &input[..at_idx];
+        if before_at.contains(':') && !before_at.contains(' ') && !before_at.contains('/') {
+            let remainder = &input[at_idx..];
+            return format!("[REDACTED_AUTH]{remainder}");
+        }
+    }
+    input.to_string()
+}
+
 pub fn redact(input: &str) -> String {
     let mut result = String::new();
     for line in input.lines().take(256) {
-        let lower = line.to_ascii_lowercase();
-        let secret = ["token", "secret", "password", "authorization", "credential", "api_key", "api-key", "apikey", "bearer", "ghp_", "github_pat_", "sk-", "akia", "eyj", "://"]
+        let scrubbed_url = scrub_url_credentials(line);
+        let lower = scrubbed_url.to_ascii_lowercase();
+        let secret = ["token", "secret", "password", "authorization", "credential", "api_key", "api-key", "apikey", "bearer", "ghp_", "github_pat_", "glpat-", "sk-", "akia", "eyj", "npm_", "pypi-", "hf_"]
             .iter().any(|key| lower.contains(key));
         let safe = if secret { "[REDACTED sensitive line]".into() } else {
-            let mut s = line.to_string();
+            let mut s = scrubbed_url;
             if let Some(home) = std::env::var_os("USERPROFILE") { s = s.replace(&home.to_string_lossy().to_string(), "[USER]"); }
             s.chars().filter(|c| !c.is_control() || *c == '\t').take(1024).collect::<String>()
         };
@@ -88,14 +120,44 @@ impl DiagnosticStore {
         let _lock = EnvironmentFileLock::acquire(&self.root.join("logs.lock"), 1000)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
         let id = format!("op_{}_{}_{}", now.as_secs(), std::process::id(), now.subsec_nanos());
-        let sanitized_args: Vec<String> = args.iter().map(|a| {
-            let lower = a.to_ascii_lowercase();
-            if lower.contains("key") || lower.contains("token") || lower.contains("secret") || lower.contains("pass") || lower.contains("auth") {
-                "[REDACTED_ARG]".to_string()
-            } else {
-                redact(a).trim().chars().take(256).collect()
+        let mut sanitized_args: Vec<String> = Vec::with_capacity(args.len());
+        let mut redact_next = false;
+        let sensitive_flags = [
+            "--token", "--api-key", "--key", "--secret", "--password",
+            "--passwd", "--auth", "--authorization", "--bearer", "--access-token",
+            "--client-secret", "-p", "-k", "-t"
+        ];
+        let token_patterns = [
+            "ghp_", "github_pat_", "glpat-", "sk-", "akia", "eyj", "npm_", "pypi-", "hf_", "xoxb-", "xoxp-"
+        ];
+
+        for arg in args {
+            if redact_next {
+                sanitized_args.push("[REDACTED_VALUE]".to_string());
+                redact_next = false;
+                continue;
             }
-        }).collect();
+
+            let scrubbed = scrub_url_credentials(arg);
+            let lower = scrubbed.to_ascii_lowercase();
+            if sensitive_flags.iter().any(|&f| lower == f) {
+                sanitized_args.push("[REDACTED_FLAG]".to_string());
+                redact_next = true;
+            } else if let Some((flag, _val)) = scrubbed.split_once('=') {
+                let flag_lower = flag.to_ascii_lowercase();
+                if sensitive_flags.iter().any(|&f| flag_lower == f)
+                    || ["key", "token", "secret", "pass", "auth"].iter().any(|&k| flag_lower.contains(k)) {
+                    sanitized_args.push(format!("{}=[REDACTED_VALUE]", flag));
+                } else {
+                    sanitized_args.push(redact(&scrubbed).trim().chars().take(256).collect());
+                }
+            } else if token_patterns.iter().any(|&tp| lower.contains(tp))
+                || ["token", "secret", "password"].iter().any(|&k| lower.contains(k)) {
+                sanitized_args.push("[REDACTED_ARG]".to_string());
+            } else {
+                sanitized_args.push(redact(&scrubbed).trim().chars().take(256).collect());
+            }
+        }
         let sanitized_changes = resource_changes.map(|rc| {
             rc.into_iter().map(|r| redact(&r).trim().chars().take(256).collect()).collect()
         });
@@ -111,8 +173,8 @@ impl DiagnosticStore {
             exit_code: Some(exit_code),
             command: Some(redact(command).trim().chars().take(80).collect()),
             arguments: Some(sanitized_args),
-            vault_path: vault_path.map(|p| p.to_string_lossy().to_string()),
-            project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+            vault_path: vault_path.map(|p| mask_user_home(&p.to_string_lossy())),
+            project_path: project_path.map(|p| mask_user_home(&p.to_string_lossy())),
             resource_changes: sanitized_changes,
         };
         let bytes = serde_json::to_vec_pretty(&event).map_err(|e| e.to_string())?;
