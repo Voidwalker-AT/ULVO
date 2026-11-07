@@ -5,22 +5,42 @@ use crate::{Cli, presentation::{self, Color}};
 fn group(name: &str) -> usize {
     match name {
         "ls"|"info"|"inspect"|"project"|"workspace"|"run"|"exec" => 0,
-        "env"|"inventory"|"toolchain"|"catalog"|"vault" => 1,
-        "storage"|"cache" => 2,
+        "env"|"inventory"|"vault"|"toolchain"|"catalog" => 1,
+        "cache"|"storage" => 2,
         "status"|"doctor"|"logs"|"gpu" => 3,
         _ => 4,
+    }
+}
+fn command_order(name: &str) -> usize {
+    match name {
+        "ls" => 0, "info" => 1, "inspect" => 2, "project" => 3, "workspace" => 4, "run" => 5, "exec" => 6,
+        "env" => 10, "inventory" => 11, "vault" => 12, "toolchain" => 13, "catalog" => 14,
+        "cache" => 20, "storage" => 21,
+        "status" => 30, "logs" => 31, "gpu" => 32, "doctor" => 33,
+        "setup" => 40, "repair" => 41, "migrate" => 42, "agent" => 43, "ps" => 44,
+        _ => 99,
     }
 }
 pub fn command() -> Command {
     let mut cmd=Cli::command().color(clap::ColorChoice::Never);
     cmd.build();
+    let mut subcommands: Vec<_> = cmd.get_subcommands().filter(|s|!s.is_hide_set()).collect();
+    subcommands.sort_by_key(|s| command_order(s.get_name()));
+
     let mut groups: [Vec<String>;5]=Default::default();
-    for sub in cmd.get_subcommands().filter(|s|!s.is_hide_set()) {
+    for sub in subcommands {
         let aliases=sub.get_visible_aliases().collect::<Vec<_>>();
         let alias=if aliases.is_empty() { String::new() } else { format!(" [aliases: {}]",aliases.join(", ")) };
-        groups[group(sub.get_name())].push(format!("  {}{}\n      {}\n",sub.get_name(),alias,sub.get_about().map(|s|s.to_string()).unwrap_or_default()));
+        let name = sub.get_name();
+        let about = sub.get_about().map(|s|s.to_string()).unwrap_or_default();
+        let name_col = format!("{name}{alias}");
+        if name_col.len() <= 12 {
+            groups[group(name)].push(format!("  {:<12} {}\n", name_col, about));
+        } else {
+            groups[group(name)].push(format!("  {name_col}\n               {}\n", about));
+        }
     }
-    let names=["Projects and execution","Environments and runtimes","Storage and caches","Diagnostics","Agent and advanced management"];
+    let names=["PROJECTS & EXECUTION","ENVIRONMENTS & RUNTIMES","STORAGE & CACHES","DIAGNOSTICS","SYSTEM & ADVANCED"];
     let mut template="{about-with-newline}\n{usage-heading} {usage}\n\n".to_string();
     for (name,lines) in names.iter().zip(groups) { template.push_str(&format!("{name}:\n{}\n",lines.concat())); }
     template.push_str("Options:\n{options}\n{after-help}\n");
@@ -70,7 +90,7 @@ pub fn parse() -> Cli {
     #[test] fn grouped_help_keeps_commands_aliases_and_examples() {
         let mut cmd=command();let text=cmd.render_help().to_string();
         for sub in Cli::command().get_subcommands() { assert!(text.contains(sub.get_name()),"{} absent",sub.get_name()); }
-        for heading in ["Projects and execution:","Environments and runtimes:","Storage and caches:","Diagnostics:","Agent and advanced management:"] { assert!(text.contains(heading)); }
+        for heading in ["PROJECTS & EXECUTION:","ENVIRONMENTS & RUNTIMES:","STORAGE & CACHES:","DIAGNOSTICS:","SYSTEM & ADVANCED:"] { assert!(text.contains(heading)); }
         assert!(text.contains("aliases: tools"));assert!(text.contains("ulvo run -- python script.py"));
         assert!(cmd.try_get_matches_from(["ulvo","--no-color","env","status","project space Ω"]).is_ok());
     }

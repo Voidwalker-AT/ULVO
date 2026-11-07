@@ -47,7 +47,7 @@ def main():
     protected = [project/'.ulvo/manifest.toml',vault/'registry/projects.json']
     before = {str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in protected}
     welcome, err, _ = run('welcome',[],expected=0)
-    assert not ansi.search(welcome+err) and 'QUICK COMMANDS' in welcome and 'Unknown (not queried)' in welcome
+    assert not ansi.search(welcome+err) and 'QUICK START' in welcome and 'Not queried' in welcome
     checks['welcome-is-local-and-redirected-plain'] = True
     out,_,_=run('forced-color',['--color=always'],expected=0)
     assert '\x1b[36m' in out
@@ -60,7 +60,7 @@ def main():
         out,_,_=run('colored-help',words,expected=0)
         assert '\x1b[36m' in out
         if words[0]=='--color=always':
-            assert all(heading in ansi.sub('',out) for heading in ['Projects and execution:','Environments and runtimes:','Storage and caches:','Diagnostics:','Agent and advanced management:'])
+            assert all(heading in ansi.sub('',out) for heading in ['PROJECTS & EXECUTION:','ENVIRONMENTS & RUNTIMES:','STORAGE & CACHES:','DIAGNOSTICS:','SYSTEM & ADVANCED:'])
         out,err,_=run('help-no-color',words+['--no-color'],expected=0)
         assert '\x1b' not in out+err
     checks['help-policy-at-root-and-subcommand'] = True

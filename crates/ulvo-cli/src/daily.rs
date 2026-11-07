@@ -70,25 +70,34 @@ pub fn status(vault: &Path, json: bool) -> Result<i32, String> {
     let reg = registry(vault)?;
     let current = resolve_current(&std::env::current_dir().map_err(|e| e.to_string())?, &reg);
     if json {
+        let current_path = current.as_ref().ok().map(|p| ulvo_core::strip_unc_prefix(p).to_path_buf());
         ui::json(serde_json::json!({"schema_version": 1, "version": env!("CARGO_PKG_VERSION"),
             "registered_projects": reg.projects().len(), "vault_exists": vault.is_dir(),
-            "current_project": current.as_ref().ok(), "project_diagnostic": current.err()}));
+            "current_project": current_path, "project_diagnostic": current.err()}));
     } else {
+        let current_display = current.as_ref().map(|p| ulvo_core::strip_unc_prefix(p).display().to_string()).unwrap_or_else(|_| "None resolved".into());
         crate::ui::heading(format!("ULVO  v{}", env!("CARGO_PKG_VERSION")));
         crate::ui::note("Universal Language & Virtual Environment Orchestrator");
+        crate::ui::divider(56);
         crate::ui::line("");
-        crate::ui::heading("SYSTEM");
+        crate::ui::heading("  SYSTEM");
         crate::ui::field("Vault", vault.display());
-        crate::ui::field("Agent", "Unknown (not queried)");
-        crate::ui::field("Projects", format!("{} recorded (no scan)",reg.projects().len()));
-        crate::ui::field("Project", current.as_ref().map(|p|p.display().to_string()).unwrap_or_else(|_|"None resolved".into()));
+        crate::ui::field("Agent", "Not queried");
+        crate::ui::field("Projects", format!("{} registered", reg.projects().len()));
+        crate::ui::field("Project", current_display);
         crate::ui::line("");
-        crate::ui::heading("QUICK COMMANDS");
-        for (command,description) in [("ulvo ls","List recorded projects"),("ulvo info","Inspect current project"),("ulvo run -- ...","Execute a command"),("ulvo env","Environment status"),("ulvo doctor","Run diagnostics")] {
-            crate::ui::field(command,description);
+        crate::ui::heading("  QUICK START");
+        for (command, description) in [
+            ("ulvo ls", "List projects"),
+            ("ulvo info", "Inspect current project"),
+            ("ulvo run -- ...", "Execute in an environment"),
+            ("ulvo cache", "Manage caches"),
+            ("ulvo doctor", "Diagnose ULVO"),
+        ] {
+            crate::ui::field(command, description);
         }
         crate::ui::line("");
-        crate::ui::note("Run 'ulvo --help' for all commands.");
+        crate::ui::note("  Run 'ulvo --help' for all commands.");
     }
     Ok(0)
 }

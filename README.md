@@ -29,6 +29,7 @@ CLI setup and diagnostics do not require WebView2, Python, Node, Rust, an agent,
 a GPU or a development server. Bootstrap does not download prerequisites.
 
 Use [installation instructions](docs/INSTALLATION.md),
+[CLI Guide](docs/CLI_GUIDE.md),
 [privacy and diagnostics](docs/PRIVACY.md), and
 [troubleshooting and recovery](docs/TROUBLESHOOTING.md).
 Review the [release notes](docs/BETA_RELEASE_NOTES.md),

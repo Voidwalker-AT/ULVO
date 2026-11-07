@@ -102,7 +102,7 @@ impl CacheGovernanceService {
             for sub in &["wheels-v7", "sdists-v10", "simple-v26", "git-v1"] {
                 let sp = uv_cache.join(sub);
                 if sp.is_dir() {
-                    let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&sp);
+                    let (phys, log, count) = ulvo_adapters::calculate_directory_sizes_fast(&sp);
                     entries.push(CacheEntryInfo {
                         name: format!("uv-cache/{sub}"),
                         path: sp.to_string_lossy().into_owned(),
@@ -122,7 +122,7 @@ impl CacheGovernanceService {
 
         // 2. Python shared packages (Essential, never disposable via cache clear)
         if shared_pkgs.is_dir() {
-            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&shared_pkgs);
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes_fast(&shared_pkgs);
             entries.push(CacheEntryInfo {
                 name: "python/shared".to_string(),
                 path: shared_pkgs.to_string_lossy().into_owned(),
@@ -140,7 +140,7 @@ impl CacheGovernanceService {
 
         // 3. Content-Addressable Store (Essential)
         if cas_dir.is_dir() {
-            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&cas_dir);
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes_fast(&cas_dir);
             entries.push(CacheEntryInfo {
                 name: "cas".to_string(),
                 path: cas_dir.to_string_lossy().into_owned(),
@@ -158,7 +158,7 @@ impl CacheGovernanceService {
 
         // 4. Cargo / Rust Registry (External package manager cache)
         if cargo_registry.is_dir() {
-            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&cargo_registry);
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes_fast(&cargo_registry);
             entries.push(CacheEntryInfo {
                 name: "cargo/registry".to_string(),
                 path: cargo_registry.to_string_lossy().into_owned(),
@@ -176,7 +176,7 @@ impl CacheGovernanceService {
 
         // 5. Scratch directory (Disposable temporary material)
         if scratch_dir.is_dir() {
-            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&scratch_dir);
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes_fast(&scratch_dir);
             if count > 0 {
                 entries.push(CacheEntryInfo {
                     name: "scratch".to_string(),
@@ -197,7 +197,7 @@ impl CacheGovernanceService {
 
         // 6. Active environments (Protected / ActiveEnvironment)
         if envs_dir.is_dir() {
-            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&envs_dir);
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes_fast(&envs_dir);
             entries.push(CacheEntryInfo {
                 name: "environments".to_string(),
                 path: envs_dir.to_string_lossy().into_owned(),
@@ -243,24 +243,28 @@ impl CacheGovernanceService {
                 let mut dir_log = 0u64;
                 let mut dir_count = 0usize;
 
-                let mut stack = vec![ep.clone()];
+                let mut checked_files = 0usize;
+                let mut stack = vec![ep];
                 while let Some(cur) = stack.pop() {
                     if let Ok(sub_entries) = fs::read_dir(&cur) {
                         for se in sub_entries.flatten() {
-                            let sp = se.path();
-                            if sp.is_dir() {
-                                stack.push(sp);
-                            } else if sp.is_file() {
-                                dir_count += 1;
-                                if let Ok((_, info)) = query_file_identity_and_size(&sp) {
-                                    dir_log += info.logical_bytes;
-                                    dir_phys += info.allocated_bytes.unwrap_or(info.logical_bytes);
-                                    if info.link_count > 1 {
-                                        has_hardlink = true;
+                            if let Ok(ft) = se.file_type() {
+                                if ft.is_dir() {
+                                    stack.push(se.path());
+                                } else if ft.is_file() {
+                                    dir_count += 1;
+                                    let m_len = se.metadata().map(|m| m.len()).unwrap_or(0);
+                                    dir_log += m_len;
+                                    dir_phys += m_len;
+
+                                    if !has_hardlink && checked_files < 5 {
+                                        checked_files += 1;
+                                        if let Ok((_, info)) = query_file_identity_and_size(&se.path()) {
+                                            if info.link_count > 1 {
+                                                has_hardlink = true;
+                                            }
+                                        }
                                     }
-                                } else if let Ok(m) = sp.metadata() {
-                                    dir_log += m.len();
-                                    dir_phys += m.len();
                                 }
                             }
                         }

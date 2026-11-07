@@ -33,10 +33,12 @@ enum Commands {
     /// Concise local status and getting-started guidance; no discovery scan
     Status,
     /// List recorded projects without scanning or updating the registry
+    #[command(visible_alias = "list")]
     Ls,
     /// Inspect the nearest project, or an explicit project directory
     Info { project_path: Option<PathBuf> },
     /// List environments with active ULVO-owned process/lease records
+    #[command(visible_alias = "processes")]
     Ps,
     /// Offline first-run setup; no downloads or project migration are implied
     Setup { #[command(subcommand)] command: SetupCommands },
@@ -215,6 +217,7 @@ enum AgentCommands {
 #[derive(Subcommand)]
 enum CacheCommands {
     /// List cache entries, allocations, and classifications
+    #[command(visible_alias = "list")]
     Ls {
         /// Output in machine-readable JSON format
         #[arg(long)]
@@ -225,6 +228,7 @@ enum CacheCommands {
     /// View historical cache cleanup receipts and audit log
     History,
     /// Plan or apply safe cache cleanup (preview dry run by default; apply requires --apply --plan <id>)
+    #[command(visible_alias = "clean")]
     Clear {
         /// Expand cleanup scope to all disposable cache categories (dry run unless --apply --plan <id> is given)
         #[arg(long)]
@@ -263,12 +267,14 @@ enum CacheCommands {
         #[arg(long)]
         plan: Option<String>,
     },
-    /// Remove unreferenced wheels, expired metadata, and superseded package versions while preserving latest verified versions (legacy alias)
+    /// Remove unreferenced wheels, expired metadata, and superseded package versions (deprecated: use 'clear')
+    #[command(hide = true)]
     Prune {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Deep garbage collection subject to a configurable storage budget (legacy alias)
+    /// Deep garbage collection subject to a configurable storage budget (deprecated: use 'clear')
+    #[command(hide = true)]
     Gc {
         #[arg(long)]
         max_gb: Option<f64>,
@@ -483,7 +489,7 @@ enum EnvCommands {
         project_path: PathBuf,
     },
     /// Comprehensive audit of all materialized environments in the ULVO vault
-    #[command(visible_alias = "ls")]
+    #[command(visible_alias = "ls", visible_alias = "list")]
     Audit,
     /// Safely prune and reclaim all inactive, orphaned, and aborted environments in the ULVO vault
     Prune {
@@ -1349,7 +1355,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                         ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
                     } else {
                         ui::heading("ULVO Cache Inventory & Governance");
-                        ui::field("Vault Root", &rep.vault_root);
+                        ui::field("Vault Root", ulvo_core::strip_unc_prefix(std::path::Path::new(&rep.vault_root)).display());
                         ui::field("Total Physical Storage", format!("{} bytes ({:.2} MB, {:.2} GB)", rep.total_physical_bytes, rep.total_physical_bytes as f64 / 1_048_576.0, rep.total_physical_bytes as f64 / 1_073_741_824.0));
                         ui::field("Total Disposable Storage", format!("{} bytes ({:.2} MB)", rep.disposable_physical_bytes, rep.disposable_physical_bytes as f64 / 1_048_576.0));
                         ui::line("");
@@ -1527,6 +1533,10 @@ fn run(cli: Cli) -> Result<i32, String> {
                     Ok(0)
                 }
                 CacheCommands::Prune { dry_run } => {
+                    if !dry_run {
+                        ui::error("Direct unreviewed cache pruning is disabled for safety. Use 'ulvo cache clear' to generate a reviewed cryptographic cleanup plan, then execute with 'ulvo cache clear --apply --plan <plan_id>'.");
+                        return Ok(1);
+                    }
                     let rep = orchestrator.cache_prune(dry_run)?;
                     if cli.json {
                         ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
@@ -1546,6 +1556,10 @@ fn run(cli: Cli) -> Result<i32, String> {
                     Ok(0)
                 }
                 CacheCommands::Gc { max_gb, dry_run } => {
+                    if !dry_run {
+                        ui::error("Direct unreviewed garbage collection is disabled for safety. Use 'ulvo cache clear' to generate a reviewed cryptographic cleanup plan, then execute with 'ulvo cache clear --apply --plan <plan_id>'.");
+                        return Ok(1);
+                    }
                     let rep = orchestrator.cache_gc(max_gb, dry_run)?;
                     if cli.json {
                         ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
@@ -2478,7 +2492,7 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
                     if cli_json {
                         ui::json(serde_json::json!({ "success": false, "error": e }));
                     } else {
-                        eprintln!("Failed to start ULVO Agent: {}", e);
+                        ui::error(&format!("Failed to start ULVO Agent: {}", e));
                     }
                     Ok(1)
                 }
@@ -2504,7 +2518,7 @@ fn run_agent(subcommand: AgentCommands, cli_json: bool) -> Result<i32, String> {
                     if cli_json {
                         ui::json(serde_json::json!({ "success": false, "error": e }));
                     } else {
-                        eprintln!("Failed to restart ULVO Agent: {}", e);
+                        ui::error(&format!("Failed to restart ULVO Agent: {}", e));
                     }
                     Ok(1)
                 }

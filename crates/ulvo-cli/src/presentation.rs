@@ -2,10 +2,11 @@
 use std::{fmt::Display, io::{self, IsTerminal}, sync::OnceLock};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, PartialEq, Eq)]
 pub enum Color { #[default] Auto, Always, Never }
 #[derive(Clone, Copy)]
-pub enum Tone { Heading, Success, Warning, Error, Muted }
+#[allow(dead_code)]
+pub enum Tone { Heading, Success, Warning, Error, Info, Muted }
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub stdout_color: bool,
@@ -37,16 +38,20 @@ impl Theme {
         let out = io::stdout().is_terminal();
         let err = io::stderr().is_terminal();
         let disabled = json || no_color || std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty());
+        #[cfg(windows)]
+        if color == Color::Always && !disabled {
+            terminal::enable_vt();
+        }
         Self {
             stdout_color: Self::policy(color, disabled, out, terminal::ansi(false)),
             stderr_color: Self::policy(color, disabled, err, terminal::ansi(true)),
-            unicode: !ascii && out && terminal::utf8(),
+            unicode: !ascii && (out || err) && terminal::utf8(),
             width: terminal::width().clamp(12, 240),
         }
     }
     pub fn paint(&self, text: &str, tone: Tone, stderr: bool) -> String {
         if !(if stderr { self.stderr_color } else { self.stdout_color }) { return text.into(); }
-        let code = match tone { Tone::Heading => "36", Tone::Success => "32", Tone::Warning => "33", Tone::Error => "31", Tone::Muted => "90" };
+        let code = match tone { Tone::Heading => "36", Tone::Success => "32", Tone::Warning => "33", Tone::Error => "31", Tone::Info => "34", Tone::Muted => "90" };
         format!("\x1b[{code}m{text}\x1b[0m")
     }
     pub fn symbol(&self, tone: Tone) -> &'static str {
@@ -59,6 +64,11 @@ impl Theme {
     pub fn heading(&self, text: &str) -> String {
         wrap(&clean(text), self.width.saturating_sub(2).max(1)).into_iter()
             .map(|s| self.paint(&s, Tone::Heading, false)).collect::<Vec<_>>().join("\n")
+    }
+    pub fn divider(&self, len: usize) -> String {
+        let sym = if self.unicode { "─" } else { "-" };
+        let n = len.min(self.width);
+        sym.repeat(n)
     }
     pub fn field(&self, label: &str, value: &str) -> String {
         let label = clean(label); let value = clean(value);
@@ -126,6 +136,9 @@ fn clean(text: &str) -> String {
 pub fn init(color: Color, no_color: bool, ascii: bool, json: bool) { let _ = THEME.set(Theme::detect(color,no_color,ascii,json)); }
 fn theme() -> &'static Theme { THEME.get_or_init(|| Theme::detect(Color::Auto,false,false,false)) }
 pub fn heading(text: impl Display) { println!("{}",theme().heading(&text.to_string())); }
+pub fn divider(len: usize) { println!("{}",theme().paint(&theme().divider(len),Tone::Muted,false)); }
+#[allow(dead_code)]
+pub fn info(text: impl Display) { println!("{}",theme().paint(&wrap(&clean(&text.to_string()),theme().width).join("\n"),Tone::Info,false)); }
 pub fn field(label: &str, value: impl Display) { println!("{}",theme().field(label,&value.to_string())); }
 pub fn table(headers: &[&str], rows: Vec<Vec<String>>) { if !rows.is_empty() { println!("{}",theme().table(headers,&rows)); } }
 pub fn note(text: impl Display) { println!("{}",theme().paint(&wrap(&clean(&text.to_string()),theme().width).join("\n"),Tone::Muted,false)); }
@@ -165,10 +178,22 @@ mod terminal {
     extern "system" {
         fn GetStdHandle(id:u32)->*mut c_void;
         fn GetConsoleMode(handle:*mut c_void,mode:*mut u32)->i32;
+        fn SetConsoleMode(handle:*mut c_void,mode:u32)->i32;
         fn GetConsoleOutputCP()->u32;
         fn GetConsoleScreenBufferInfo(handle:*mut c_void,info:*mut Info)->i32;
     }
     pub fn ansi(stderr:bool)->bool { unsafe { let mut mode=0; GetConsoleMode(GetStdHandle(if stderr { -12i32 as u32 } else { -11i32 as u32 }),&mut mode)!=0 && mode&4!=0 } }
+    pub fn enable_vt() {
+        unsafe {
+            for id in [-11i32 as u32, -12i32 as u32] {
+                let h = GetStdHandle(id);
+                let mut mode = 0;
+                if GetConsoleMode(h, &mut mode) != 0 {
+                    let _ = SetConsoleMode(h, mode | 4);
+                }
+            }
+        }
+    }
     pub fn utf8()->bool { unsafe { GetConsoleOutputCP()==65001 } }
     pub fn width()->usize {
         if let Some(n)=std::env::var("COLUMNS").ok().and_then(|s|s.parse().ok()) { return n; }
@@ -179,6 +204,7 @@ mod terminal {
 #[cfg(not(windows))]
 mod terminal {
     pub fn ansi(_:bool)->bool { std::env::var("TERM").is_ok_and(|t|t!="dumb") }
+    pub fn enable_vt() {}
     pub fn utf8()->bool { ["LC_ALL","LC_CTYPE","LANG"].iter().find_map(|k|std::env::var(k).ok().filter(|s|!s.is_empty())).is_some_and(|s|s.to_ascii_lowercase().contains("utf")) }
     pub fn width()->usize { std::env::var("COLUMNS").ok().and_then(|s|s.parse().ok()).unwrap_or(80) }
 }
@@ -195,7 +221,10 @@ mod terminal {
         assert!(!Theme::policy(Color::Never,false,true,true));
         let t=Theme{stdout_color:true,stderr_color:false,..plain(80)};
         assert_eq!(t.paint("Done",Tone::Success,false),"\x1b[32mDone\x1b[0m");
+        assert_eq!(t.paint("Info",Tone::Info,false),"\x1b[34mInfo\x1b[0m");
         assert!(!t.paint("Fail",Tone::Error,true).contains('\x1b'));
+        assert_eq!(plain(20).divider(10), "----------");
+        assert_eq!(Theme{unicode:true,..plain(20)}.divider(10), "──────────");
     }
     #[test] fn symbols_errors_and_untrusted_controls() {
         let t=plain(80);assert!(t.error("runtime unavailable").starts_with("X runtime unavailable"));

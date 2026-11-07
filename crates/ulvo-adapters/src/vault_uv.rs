@@ -428,6 +428,47 @@ pub fn calculate_dir_size(dir: &Path) -> (u64, usize) {
     (total_bytes, file_count)
 }
 
+/// Fast traversal measuring logical and allocated sizes using cached directory entry metadata
+/// without opening handles or querying individual file identities.
+pub fn calculate_directory_sizes_fast(dir: &Path) -> (u64, u64, usize) {
+    let mut total_allocated_bytes = 0u64;
+    let mut total_logical_bytes = 0u64;
+    let mut file_count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(current) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&current) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if meta.file_attributes() & 0x400 != 0 {
+                            continue;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                    }
+
+                    if meta.is_dir() {
+                        stack.push(entry.path());
+                    } else if meta.is_file() {
+                        let len = meta.len();
+                        total_logical_bytes += len;
+                        total_allocated_bytes += len;
+                        file_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    (total_allocated_bytes, total_logical_bytes, file_count)
+}
+
 pub fn calculate_physical_dir_size(dir: &Path) -> (u64, usize) {
     let (physical, _, files) = calculate_directory_sizes(dir);
     (physical, files)
