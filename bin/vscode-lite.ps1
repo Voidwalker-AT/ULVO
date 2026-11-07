@@ -1,13 +1,14 @@
 <#
 .SYNOPSIS
-    Launches Visual Studio Code in Lightweight Mode (extensions disabled).
+    Persistently sets Visual Studio Code to Lightweight Mode (extensions disabled).
 .DESCRIPTION
-    Launches VS Code with '--disable-extensions --new-window'.
+    Configures VS Code via HKCU\Environment (VSCODE_EXTENSIONS) to point to an empty
+    extension directory so that ordinary shortcut launches (Desktop, Start menu, Taskbar)
+    open in lightweight mode.
+    Does NOT launch VS Code.
     Preserves all extensions, settings, user profiles, and themes.
-    Resolves the VS Code executable dynamically and handles running instances.
 .EXAMPLE
-    vscode-lite .
-    vscode-lite E:\Workspace\Active\ULVO
+    vscode-lite
 #>
 [CmdletBinding()]
 param(
@@ -15,6 +16,6 @@ param(
     [string[]]$ForwardArgs
 )
 
-$LauncherScript = Join-Path $PSScriptRoot "..\scripts\vscode_launcher.py"
-& python $LauncherScript --mode lite @ForwardArgs
+$ManagerScript = Join-Path $PSScriptRoot "..\scripts\vscode_mode_manager.py"
+& python $ManagerScript lite @ForwardArgs
 exit $LASTEXITCODE

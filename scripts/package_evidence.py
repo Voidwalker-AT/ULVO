@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-ULVO Forensic Evidence Packaging Script (VS Code Dormancy & Storage Reconciliation)
-Packages audit deliverables, scripts, and verification metrics into a self-contained ZIP archive,
-computes cryptographic SHA-256 digests, and validates archive integrity.
+ULVO Private Evidence Packaging Engine
+Packages audit reports, verification matrices, and scripts into a verifiable evidence ZIP
+and generates cryptographic SHA-256 manifests.
 """
 
 import os
@@ -13,12 +13,7 @@ import time
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-ULVO_ROOT = r'E:\Workspace\Active\ULVO'
-AUDIT_DIR = os.path.join(ULVO_ROOT, 'docs', 'audit')
-ZIP_OUT = os.path.join(AUDIT_DIR, 'ULVO_VSCode_Dormancy_Storage_Reconciliation_Evidence_20261108.zip')
-MANIFEST_OUT = os.path.join(AUDIT_DIR, 'PACKAGE_MANIFEST_DORMANCY_RECONCILIATION.sha256')
-
-def sha256_file(path):
+def compute_sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
         while chunk := f.read(65536):
@@ -26,104 +21,85 @@ def sha256_file(path):
     return h.hexdigest()
 
 def main():
-    print("Packaging Forensic Evidence Archive...")
+    base_dir = r'E:\Workspace\Active\ULVO'
+    out_dir = os.path.join(base_dir, 'docs', 'audit')
+    zip_name = 'ULVO_Persistent_VSCode_Mode_Storage_Reduction_Evidence_20261108.zip'
+    zip_path = os.path.join(out_dir, zip_name)
+    manifest_name = 'PACKAGE_MANIFEST_PERSISTENT_VSCODE_STORAGE.sha256'
+    manifest_path = os.path.join(out_dir, manifest_name)
 
-    # Files to include
-    doc_files = [
-        'VSCODE_DORMANCY_DESIGN.md',
-        'VSCODE_COMPRESSION_EXPERIMENT.md',
-        'ULVO_STORAGE_ACCOUNTING_RECONCILIATION.md',
-        'CARGO_RETENTION_SAFETY_FIX.md',
-        'STORAGE_GROWTH_PREVENTION.md',
-        'VERIFICATION_MATRIX.json',
-        'FINAL_REPORT.md',
-        'vscode_extensions_inventory.json',
-        'vscode_compression_experiment_results.json',
-        'storage_reconciliation_empirical.json'
+    files_to_package = [
+        # Documentation & Reports
+        r'docs\audit\FINAL_REPORT.md',
+        r'docs\audit\VERIFICATION_MATRIX.json',
+        r'docs\audit\VSCODE_PERSISTENT_MODE_IMPLEMENTATION.md',
+        r'docs\audit\VSCODE_MODE_VERIFICATION.md',
+        r'docs\audit\ULVO_STORAGE_ACCOUNTING_CORRECTION.md',
+        r'docs\audit\ULVO_STORAGE_ACCOUNTING_AUDIT.json',
+        r'docs\audit\PHYSICAL_RECLAMATION_PLAN.md',
+        r'docs\audit\RECLAMATION_EXECUTION_REPORT.md',
+        r'docs\audit\VSCODE_COMPRESSION_EXPERIMENT.md',
+        r'docs\audit\vscode_compression_experiment_results.json',
+        r'docs\audit\COMPRESSION_VERIFICATION.md',
+        r'docs\audit\STORAGE_GROWTH_PREVENTION.md',
+
+        # Scripts & Launchers
+        r'bin\vscode-lite.cmd',
+        r'bin\vscode-lite.ps1',
+        r'bin\vscode-full.cmd',
+        r'bin\vscode-full.ps1',
+        r'bin\vscode-status.cmd',
+        r'bin\vscode-status.ps1',
+        r'scripts\vscode_mode_manager.py',
+        r'scripts\correct_ulvo_storage_accounting.py',
+        r'scripts\test_storage_accounting_synthetic.py',
+        r'scripts\execute_physical_reclamation.py',
+        r'scripts\test_vscode_extension_compression.py',
+        r'tests\test_hardening.py'
     ]
 
-    bin_files = [
-        'vscode-lite.cmd',
-        'vscode-lite.ps1',
-        'vscode-full.cmd',
-        'vscode-full.ps1'
-    ]
+    print("================================================================================")
+    print(" [ULVO] Packaging Evidence Archive & Generating Cryptographic Manifest")
+    print("================================================================================")
 
-    script_files = [
-        'vscode_launcher.py',
-        'reclaim_e_drive.py',
-        'inspect_vscode_extensions.py',
-        'experiment_vscode_compression.py',
-        'reconcile_ulvo_storage.py',
-        'package_evidence.py'
-    ]
-
-    # Remove old zip if present
-    if os.path.exists(ZIP_OUT):
-        os.remove(ZIP_OUT)
-
-    manifest_entries = []
-
-    with zipfile.ZipFile(ZIP_OUT, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        # Add doc files
-        for df in doc_files:
-            fp = os.path.join(AUDIT_DIR, df)
-            arcname = f"docs/audit/{df}"
-            if os.path.exists(fp):
-                zf.write(fp, arcname=arcname)
-                h = sha256_file(fp)
-                manifest_entries.append((h, arcname))
-                print(f"  Added {arcname} (SHA-256: {h[:12]}...)")
+    manifest_lines = []
+    with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel_path in files_to_package:
+            full_path = os.path.join(base_dir, rel_path)
+            if os.path.isfile(full_path):
+                file_hash = compute_sha256(full_path)
+                arcname = rel_path.replace('\\', '/')
+                zf.write(full_path, arcname=arcname)
+                manifest_lines.append(f"{file_hash}  {arcname}")
+                print(f" Packed: {arcname:<60} (SHA256: {file_hash[:16]}...)")
             else:
-                print(f"  WARNING: Missing doc file {fp}")
+                print(f" [WARN] File missing: {rel_path}")
 
-        # Add bin files
-        for bf in bin_files:
-            fp = os.path.join(ULVO_ROOT, 'bin', bf)
-            arcname = f"bin/{bf}"
-            if os.path.exists(fp):
-                zf.write(fp, arcname=arcname)
-                h = sha256_file(fp)
-                manifest_entries.append((h, arcname))
-                print(f"  Added {arcname} (SHA-256: {h[:12]}...)")
-            else:
-                print(f"  WARNING: Missing bin file {fp}")
-
-        # Add script files
-        for sf in script_files:
-            fp = os.path.join(ULVO_ROOT, 'scripts', sf)
-            arcname = f"scripts/{sf}"
-            if os.path.exists(fp):
-                zf.write(fp, arcname=arcname)
-                h = sha256_file(fp)
-                manifest_entries.append((h, arcname))
-                print(f"  Added {arcname} (SHA-256: {h[:12]}...)")
-            else:
-                print(f"  WARNING: Missing script file {fp}")
-
-    # Verify zip integrity
-    with zipfile.ZipFile(ZIP_OUT, 'r') as zf:
-        test_res = zf.testzip()
-        assert test_res is None, f"Zip integrity test failed on {test_res}"
-        print(f"Zipfile integrity test PASSED cleanly!")
-
-    zip_hash = sha256_file(ZIP_OUT)
-    zip_size = os.path.getsize(ZIP_OUT)
-    print(f"Final Evidence ZIP: {ZIP_OUT}")
-    print(f"Size: {zip_size:,} bytes ({zip_size/(1024*1024):.2f} MB)")
-    print(f"SHA-256: {zip_hash}")
+    # Integrity verification of ZIP
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        bad_file = zf.testzip()
+        if bad_file:
+            print(f" [ERROR] Corrupted file in archive: {bad_file}")
+            return 1
+        print(" [VERIFIED] Archive CRC/Decompression verification passed (testzip OK).")
 
     # Write manifest
-    with open(MANIFEST_OUT, 'w', encoding='utf-8') as f:
-        f.write(f"# ULVO VS Code Dormancy & Storage Reconciliation Evidence Manifest\n")
-        f.write(f"# Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f"# Evidence ZIP: ULVO_VSCode_Dormancy_Storage_Reconciliation_Evidence_20261108.zip\n")
-        f.write(f"# Evidence ZIP SHA-256: {zip_hash}\n")
-        f.write(f"# Evidence ZIP Size: {zip_size} bytes\n\n")
-        for h, name in sorted(manifest_entries, key=lambda x: x[1]):
-            f.write(f"{h}  {name}\n")
+    with open(manifest_path, 'w', encoding='utf-8') as f:
+        f.write("# ULVO Cryptographic Manifest — Persistent VS Code Mode & Storage Reduction\n")
+        f.write(f"# Timestamp: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
+        f.write(f"# Repository: {base_dir}\n")
+        f.write("\n".join(manifest_lines) + "\n")
 
-    print(f"Package manifest generated: {MANIFEST_OUT}")
+    print(f" Manifest exported: {manifest_path}")
+
+    zip_hash = compute_sha256(zip_path)
+    zip_size = os.path.getsize(zip_path)
+    print("--------------------------------------------------------------------------------")
+    print(f" Archive Absolute Path: {zip_path}")
+    print(f" Archive Size:          {zip_size:,} bytes ({zip_size / 1024:.2f} KB)")
+    print(f" Archive SHA-256:       {zip_hash}")
+    print("================================================================================")
+    return 0
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

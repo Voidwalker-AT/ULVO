@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    Launches Visual Studio Code in Full Mode (standard extensions enabled).
+    Persistently restores Visual Studio Code to Full Development Mode (all extensions enabled).
 .DESCRIPTION
-    Launches VS Code with normal extension availability.
+    Restores default VS Code extension loading so that ordinary shortcut launches
+    (Desktop, Start menu, Taskbar) open with all installed extensions.
+    Does NOT launch VS Code.
     Preserves all extensions, settings, user profiles, and themes.
-    Resolves the VS Code executable dynamically and handles running instances.
 .EXAMPLE
-    vscode-full .
-    vscode-full E:\Workspace\Active\ULVO
+    vscode-full
 #>
 [CmdletBinding()]
 param(
@@ -15,6 +15,6 @@ param(
     [string[]]$ForwardArgs
 )
 
-$LauncherScript = Join-Path $PSScriptRoot "..\scripts\vscode_launcher.py"
-& python $LauncherScript --mode full @ForwardArgs
+$ManagerScript = Join-Path $PSScriptRoot "..\scripts\vscode_mode_manager.py"
+& python $ManagerScript full @ForwardArgs
 exit $LASTEXITCODE

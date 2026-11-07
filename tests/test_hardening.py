@@ -18,6 +18,13 @@ class HardeningTests(unittest.TestCase):
         # New fixtures are ignored test output, not additional historical proof.
         guarded_path(ROOT, 'tests/tmp').mkdir(exist_ok=True)
 
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        tmp_dir = guarded_path(ROOT, 'tests/tmp')
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     def test_relocated_root_and_missing_sentinel(self):
         base = fresh_directory(ROOT, f'tests/tmp/relocated-{uuid.uuid4().hex}')
         for part in ('tests', '.git'):

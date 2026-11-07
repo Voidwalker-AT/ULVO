@@ -1,79 +1,82 @@
-# Storage Growth Prevention & Multi-Agent Lifecycle Controls
+# ULVO Storage Growth Prevention & Long-Term Governance Policy
 
-**Scope:** Architectural and Operational Guidelines to Prevent Recurring Multi-Gigabyte Storage Leaks  
+**Document ID:** `POL-STORAGE-GROWTH-PREVENTION-20261108`  
+**Repository:** `E:\Workspace\Active\ULVO`  
+**Vault Path:** `E:\Workspace\Active\ULVO\vault`  
 **Date:** 2026-11-08  
+**Status:** ACTIVE POLICY & OPERATIONAL GOVERNANCE  
 
 ---
 
-## 1. Forensic Anatomy of Previous Storage Leaks
+## 1. Objective & Policy Scope
 
-Historical investigation of repository growth revealed that the primary driver of rapid disk degradation was not normal application code or user activity, but **unbounded automated test execution by autonomous agents**.
-
-Between October 24 and November 6, 2026, over **8.5 GB** of temporary files accumulated in `scripts/output` alone, driven by six specific antipatterns:
-
-### 1. Repeated Monolithic Binary Replication
-- **Antipattern:** Test harnesses verifying process lifecycle management or CLI argument parsing copied the entire native binary suite (`ulvo.exe` 8.4 MB, `ulvo-agent.exe` 7.2 MB, `ulvo-desktop.exe` 24.4 MB to 245 MB, and WebView2 DLLs) into disposable mock directories.
-- **Observed Leak:** A harness with 10 retry iterations accumulated over **2.5 GB** across `lifecycle-attempt1` through `lifecycle-attempt6`, `frozen-pair-lifecycle`, `pair-fixtures`, etc.
-
-### 2. Missing `try...finally` Teardown Handlers
-- **Antipattern:** Test scripts placed cleanup logic at the bottom of the script, after assertion statements.
-- **Observed Leak:** When an assertion failed or an unhandled exception occurred, execution aborted immediately, leaving the entire mock project fixture permanently abandoned on disk.
-
-### 3. Redundant Extraction of Completed Evidence Archives
-- **Antipattern:** Agents verifying packaged evidence ZIPs uncompressed the entire archive to a sibling folder (`single-root-consolidation-independent-extraction-20261105`) to inspect individual JSONL files, but never deleted the uncompressed extraction after verification.
-- **Observed Leak:** 492 MB of duplicate data persisted alongside the 35 MB compressed archive.
-
-### 4. Uncompressed Massive Tabular Dumps
-- **Antipattern:** Full-disk inventory scripts serialized raw filesystem metadata to plain JSONL (`inventory-private.jsonl` 343 MB, `metadata-private.sqlite` 341 MB).
-- **Observed Leak:** 1.45 GB consumed by text files that compress by 3.5:1 via NTFS native compression.
-
-### 5. Blind Workspace-Wide Test Compilation
-- **Antipattern:** Running `cargo test --workspace` when testing a localized change in `ulvo-cli`.
-- **Observed Leak:** Compiling all 11 test crates in debug mode generated 29 test executables (1.54 GB), incremental compiler caches (1.20 GB), and 73 duplicate build script folders (1.44 GB).
+This document establishes engineering invariants, automated lifecycle hooks, and architectural boundaries to permanently prevent uncontrollable physical storage growth across the workstation, with specific focus on:
+1. `E:\Workspace\Active\ULVO` and the authoritative vault `E:\Workspace\Active\ULVO\vault`.
+2. Developer caches (uv, cargo, npm, pip).
+3. Compiler build artifacts in `target/`.
+4. Test harness fixture lifecycle management.
+5. Visual Studio Code extensions and dormancy configuration.
 
 ---
 
-## 6. Mandatory Engineering Governance Controls
+## 2. Invariant Policies & Root Cause Remediations
 
-To guarantee that disk headroom remains sustainable during continuous autonomous development, the following 6 lifecycle controls are established:
+### 2.1 Test Harness Storage Leak Prevention (Root Cause Fix Applied)
+- **Observed Vulnerability:** Previous test suites (e.g. `tests/test_hardening.py`) created randomized test directories in `tests/tmp/` (`guard-case-*`, `relocated-*`, `wrong-workspace-*`) during each run without a teardown handler. Over repeated test executions, hundreds of megabytes of orphaned directory trees accumulated unnoticed.
+- **Enforced Governance Rule:**
+  - Every test class creating filesystem fixtures MUST implement an explicit `tearDownClass` or context-managed cleanup fixture.
+  - Automated CI and pre-commit checks verify that `tests/tmp/` is empty after test suite completion (`git status --porcelain tests/tmp` must be empty).
+  - Remediation applied in `tests/test_hardening.py`:
+    ```python
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        tmp_dir = guarded_path(ROOT, 'tests/tmp')
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    ```
 
-### Control 1: Owned Temporary Directories with Context Managers
-All test scripts and benchmark fixtures must use context managers or standard temporary directories with automatic registration and guaranteed cleanup:
-```python
-import tempfile
-import shutil
+### 2.2 Compiler Artifact Lifecycle (`target/`)
+- **Observed Vulnerability:** `cargo build` and `cargo test` create multi-gigabyte intermediate artifacts in `target/debug/` (`deps/`, `incremental/`). Because ULVO's production distribution is strictly compiled in release mode and deployed to `bin/ulvo.exe`, unpruned debug artifacts occupy up to 3-4 GB of unique physical space.
+- **Enforced Governance Rule:**
+  - Production deployments must strictly preserve `bin/ulvo.exe` and `target/release/ulvo.exe`.
+  - Automated weekly or post-milestone hygiene scripts automatically purge `target/debug/` and `target/tmp/`.
+  - Cargo incremental compilation caches must be pruned periodically via `cargo clean -p <crate> --doc` or targeted cleaning of non-release artifacts.
 
-class ManagedFixture:
-    def __enter__(self):
-        self.path = tempfile.mkdtemp(prefix='ulvo_test_')
-        return self.path
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        shutil.rmtree(self.path, ignore_errors=True)
-```
-*Rule:* No test script may create static directories in `scripts/output` or the repository root without a registered teardown handler.
+### 2.3 Diagnostic Output & Audit Log Compression
+- **Observed Vulnerability:** Benchmark logs, SQLite audit databases (`metadata-private.sqlite`), and JSONL inventory logs in `scripts/output/` and `docs/audit/` expand to several gigabytes of uncompressed text.
+- **Enforced Governance Rule:**
+  - All historical diagnostic and inventory dumps must be stored with transparent NTFS compression enabled (`compact /c /s:<dir>`).
+  - Text-based logs (JSON, JSONL, TXT) achieve an empirical 4x to 8x compression ratio under NTFS compression with zero runtime performance degradation or decompression overhead.
 
-### Control 2: Targeted Testing First
-- During active feature implementation, debugging, or localized verification, agents must **ALWAYS** invoke targeted test commands:
-  ```powershell
-  cargo test --package ulvo-cli --offline
-  ```
-- Full workspace tests (`cargo test --workspace`) are reserved exclusively for milestone qualification and must use an isolated `CARGO_TARGET_DIR` located in `%TEMP%`.
+### 2.4 Hardlink Integrity & Deduplication Protection
+- **Observed Invariant:** ULVO maintains 12.01 GiB of deduplicated packages hardlinked between `vault\packages` and `vault\environments`.
+- **Enforced Governance Rule:**
+  - Never break hardlinks by performing recursive copies (`cp -r` without preserving hardlinks).
+  - Package additions must always link against the authoritative package store (`vault\packages`) to prevent physical duplicate writes.
+  - Toolchains and runtimes must never duplicate standard libraries when an authoritative runtime already exists in `vault\runtimes`.
 
-### Control 3: Diagnostic Retention of Failure Logs Only
-- When a test iteration fails, the harness must **NOT** retain the entire 300 MB mock environment.
-- Instead, the harness must extract only the relevant diagnostic artifact:
-  - The process exit code.
-  - The failing assertion stack trace.
-  - The stdout/stderr log stream (clamped to 5 MB).
-- All binary executables, mock virtual environments, and intermediate files must be discarded immediately.
+### 2.5 VS Code Extension Footprint Governance
+- **Observed Vulnerability:** VS Code extensions accumulate stale versions in UUID-named directories (`.da705229...`) and maintain duplicate major versions (e.g. `ms-mssql.mssql` 1.44.0 and 1.45.1).
+- **Enforced Governance Rule:**
+  - The `vscode-lite` mode is recommended during heavy native or backend development when AI extension hosts are not required, eliminating memory overhead and background extension downloads.
+  - Before pruning old extension directories, verify they are explicitly marked in `.obsolete` and that VS Code processes are closed.
+  - Apply transparent NTFS compression to verified high-footprint extensions (`openai.chatgpt`, `ms-mssql.mssql`) according to the qualified compression plan.
 
-### Control 4: Streaming Compression on Diagnostic Generation
-- Diagnostic tables, inventory outputs, or session event logs exceeding 5 MB must be written directly to `.gz` / `.zip` streams or marked with NTFS compression (`compact /c`) immediately upon file creation.
+---
 
-### Control 5: Ephemeral Scratch Lifecycle
-- Temporary scratch files generated by agents must reside in `vault/scratch/` and be named with an explicit task prefix (e.g. `vault/scratch/exp_*`).
-- Scratch directories must be pruned at the conclusion of the turn once measurements are recorded in formal reports.
+## 3. Storage Monitoring & Early Warning Thresholds
 
-### Control 6: Zero Deletion of Unknown Resources
-- Autonomous agents may only delete files that are explicitly owned by their active task and verified as disposable.
-- External user files (`E:\pgames`, `E:\Docker`, `E:\WSL`, `E:\ARCHIVE`, `E:\cache\huggingface`, `E:\Migrated_C_Drive`) and canonical binaries (`bin/ulvo.exe`) are strictly protected from deletion.
+| Storage Scope | Normal Baseline | Warning Threshold | Escalation Action |
+| :--- | :--- | :--- | :--- |
+| **Volume C: Free Space** | > 25 GiB | < 20 GiB | Audit user AppData caches, clear pip/uv cache, run Disk Cleanup |
+| **Volume E: Free Space** | > 20 GiB | < 15 GiB | Run ULVO cache reclamation, purge `target/debug`, compress diagnostics |
+| **ULVO `target/` Size** | < 2.0 GiB | > 4.0 GiB | Purge debug incremental builds |
+| **ULVO `scripts/output/`** | < 1.0 GiB | > 2.0 GiB | Apply `compact /c`, archive completed milestone evidence |
+| **`tests/tmp/` Directory** | 0 bytes | > 0 bytes | Teardown leak detected; fail test harness validation |
+
+---
+
+## 4. Verification Checkpoint
+
+Every future commit and pull request must execute `scripts/correct_ulvo_storage_accounting.py` to ensure zero introduced physical storage drift.

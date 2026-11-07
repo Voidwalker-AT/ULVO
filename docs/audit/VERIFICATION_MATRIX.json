@@ -1,150 +1,103 @@
 {
-  "schema_version": "2.0.0",
-  "audit_name": "ULVO VS Code Dormancy, Storage Accounting Reconciliation & Build Retention Safety Audit",
-  "audit_timestamp": "2026-11-08T00:03:00+05:30",
-  "git_state": {
-    "branch": "codex/vscode-dormancy-storage-accounting",
-    "base_commit": "1b95e8f79feae9a22fd02c58d30928d04553aa0e",
-    "working_tree_clean": false,
-    "active_subsystems_modified": [
-      "bin/vscode-lite.cmd",
-      "bin/vscode-lite.ps1",
-      "bin/vscode-full.cmd",
-      "bin/vscode-full.ps1",
-      "scripts/vscode_launcher.py",
-      "scripts/reclaim_e_drive.py",
-      "scripts/inspect_vscode_extensions.py",
-      "scripts/experiment_vscode_compression.py",
-      "scripts/reconcile_ulvo_storage.py"
-    ]
-  },
-  "vscode_lightweight_mode_qualification": {
-    "vscode_executable_resolved": "C:\\Users\\hp\\AppData\\Local\\Programs\\Microsoft VS Code\\bin\\code.cmd",
-    "resolution_method": "Dynamic PATH & Standard Windows Locations",
-    "vscode_version": "1.141.0",
-    "vscode_lite": {
-      "command": "bin/vscode-lite --dry-run E:\\Workspace\\Active\\CrossModalLab",
-      "flags_emitted": ["--disable-extensions", "--new-window"],
-      "running_instance_detection": true,
-      "mode_isolation": "Verified isolated new window",
-      "exit_code": 0,
-      "status": "PASS"
+  "timestamp": "2026-11-08T00:35:00Z",
+  "goal": "ULVO — Persistent VS Code Mode Switching & Verified Physical Storage Reduction",
+  "branch": "codex/persistent-vscode-mode-storage-reduction",
+  "repository": "E:\\Workspace\\Active\\ULVO",
+  "vault": "E:\\Workspace\\Active\\ULVO\\vault",
+  "protected_project": "E:\\Workspace\\Active\\CrossModalLab",
+  "verification_results": [
+    {
+      "test_case_id": "TC-01",
+      "category": "VSCode Mode Switching",
+      "description": "vscode-lite persistently selects lightweight mode without launching VS Code",
+      "status": "PASS",
+      "evidence": "Registry HKCU\\Environment\\VSCODE_EXTENSIONS set to E:\\Migrated_C_Drive\\.vscode\\extensions-lite; 0 Code.exe processes launched"
     },
-    "vscode_full": {
-      "command": "bin/vscode-full --dry-run E:\\Workspace\\Active\\CrossModalLab",
-      "flags_emitted": [],
-      "extension_availability": "Full normal extensions enabled",
-      "exit_code": 0,
-      "status": "PASS"
+    {
+      "test_case_id": "TC-02",
+      "category": "VSCode Mode Switching",
+      "description": "Ordinary launch under lightweight mode loads 0 extensions",
+      "status": "PASS",
+      "evidence": "code.cmd --list-extensions returns 0 extensions"
     },
-    "preservation_checks": {
-      "extensions_directory_mutated": false,
-      "user_settings_modified": false,
-      "profiles_directory_preserved": true,
-      "profiles_detected": ["-286115e9", "-364b7b89", "-7492eea4", "1c9a7bbd", "793a6be8", "builtin"],
-      "update_metadata_preserved": true
+    {
+      "test_case_id": "TC-03",
+      "category": "VSCode Mode Switching",
+      "description": "vscode-full persistently restores original development configuration without launching VS Code",
+      "status": "PASS",
+      "evidence": "Registry HKCU\\Environment\\VSCODE_EXTENSIONS cleared; 0 Code.exe processes launched"
+    },
+    {
+      "test_case_id": "TC-04",
+      "category": "VSCode Mode Switching",
+      "description": "Ordinary launch under full mode loads all 45 installed extensions",
+      "status": "PASS",
+      "evidence": "code.cmd --list-extensions returns 45 extensions; all 55 extension dirs intact on disk"
+    },
+    {
+      "test_case_id": "TC-05",
+      "category": "VSCode Mode Switching",
+      "description": "vscode-status displays accurate mode, active extensions directory, extension count, and ordinary launch behavior",
+      "status": "PASS",
+      "evidence": "bin/vscode-status.cmd and bin/vscode-status.ps1 display full status and platform invariants"
+    },
+    {
+      "test_case_id": "TC-06",
+      "category": "Storage Accounting",
+      "description": "Storage accounting is order-independent and accurately separates logical, recursive, unique, shared, and reclaimable bytes",
+      "status": "PASS",
+      "evidence": "scripts/test_storage_accounting_synthetic.py verified identical bytes across forward and reverse traversal orders"
+    },
+    {
+      "test_case_id": "TC-07",
+      "category": "Storage Accounting",
+      "description": "Whole-vault accounting executed with 0 traversal errors and reconciled Explorer size vs true physical size",
+      "status": "PASS",
+      "evidence": "465,841 files scanned in 17.55s; 0 errors; Explorer recursive = 71.27 GiB, True unique physical = 29.32 GiB; Hardlink deduplication = 12.01 GiB"
+    },
+    {
+      "test_case_id": "TC-08",
+      "category": "Physical Storage Reduction",
+      "description": "Reclaim verified inactive artifacts and compress cold diagnostics on E:",
+      "status": "PASS",
+      "evidence": "Purged target/debug (2.46 GB), target/test-pres; compressed scripts/output; Net E: free space gained: +2.511 GiB (+2,696,253,440 bytes)"
+    },
+    {
+      "test_case_id": "TC-09",
+      "category": "Storage Leak Prevention",
+      "description": "Prevent recurring test fixture accumulation in tests/tmp",
+      "status": "PASS",
+      "evidence": "Added tearDownClass in tests/test_hardening.py; tests/tmp confirmed 0 residual files"
+    },
+    {
+      "test_case_id": "TC-10",
+      "category": "VSCode Extension Compression",
+      "description": "Isolated compression benchmark on OpenAI ChatGPT extension demonstrates lossless space recovery",
+      "status": "PASS",
+      "evidence": "500 sample files; 1.68x ratio; 40.4% physical space saved (369.4 MB); 0 SHA-256 hash mismatches; Live plan submitted for operator approval"
+    },
+    {
+      "test_case_id": "TC-11",
+      "category": "Invariant Protection",
+      "description": "Canonical release binary bin/ulvo.exe SHA-256 integrity preserved",
+      "status": "PASS",
+      "evidence": "SHA-256: 9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4"
+    },
+    {
+      "test_case_id": "TC-12",
+      "category": "Invariant Protection",
+      "description": "CrossModalLab PyTorch CUDA and full test suite preserved",
+      "status": "PASS",
+      "evidence": "PyTorch 2.6.0+cu124 on NVIDIA GeForce RTX 2050; 358 unittests ran in 57.09s, 100% OK"
     }
-  },
-  "vscode_compression_experiment": {
-    "target_directory": "E:\\Migrated_C_Drive\\.vscode\\extensions",
-    "total_extensions": 58,
-    "total_files": 43843,
-    "total_logical_bytes": 5148214506,
-    "total_physical_bytes": 5148214506,
-    "current_compression_ratio": "1.0:1 (0.0% compressed)",
-    "hardlinked_files": 0,
-    "reparse_points": 0,
-    "sample_evaluation": {
-      "architectures_tested": [
-        "Category A: Web/JS/CSS (markdown-preview-enhanced)",
-        "Category B: AST/Type Stubs (vscode-pylance)",
-        "Category C: Large Native PE (codeium)",
-        "Category D: UI Assemblies (mongodb-vscode)"
-      ],
-      "sample_uncompressed_mb": 405.69,
-      "sample_compressed_mb": 209.05,
-      "sample_saved_mb": 196.64,
-      "sample_compression_ratio": "1.94:1",
-      "sample_reduction_percentage": 48.5,
-      "hash_preservation_bit_for_bit": true,
-      "uncompressed_read_latency_ms": 1045.90,
-      "compressed_read_latency_ms": 1033.66,
-      "net_latency_delta_percent": -1.2,
-      "manifest_activation_valid": true,
-      "decompression_reversibility_verified": true
-    },
-    "full_directory_projection": {
-      "projected_physical_mb": 2529.99,
-      "projected_physical_gb": 2.47,
-      "projected_net_savings_mb": 2379.73,
-      "projected_net_savings_gb": 2.32,
-      "approval_plan_prepared": true
-    }
-  },
-  "ulvo_storage_accounting_reconciliation": {
-    "target_root": "E:\\Workspace\\Active\\ULVO",
-    "total_files": 468021,
-    "total_folders": 48849,
-    "unique_inodes": 268725,
-    "hardlinked_files": 278278,
-    "hardlink_percentage": 59.46,
-    "windows_explorer_logical_bytes": 76931985695,
-    "windows_explorer_logical_gib": 71.648,
-    "windows_explorer_size_on_disk_bytes": 75828667504,
-    "windows_explorer_size_on_disk_gib": 70.621,
-    "true_unique_physical_bytes": 31296028330,
-    "true_unique_physical_gib": 29.147,
-    "true_unique_physical_gb_decimal": 31.296,
-    "phantom_hardlink_inflation_bytes": 44532639174,
-    "phantom_hardlink_inflation_gib": 41.474,
-    "phantom_hardlink_inflation_gb_decimal": 44.533,
-    "inflation_ratio_percentage": 142.3,
-    "reconciliation_verdict": "EXPLAINED_AND_VERIFIED"
-  },
-  "cargo_retention_safety_fix": {
-    "script_path": "scripts/reclaim_e_drive.py",
-    "destructive_timestamp_pruning_disabled": true,
-    "mode": "AUDIT_ONLY",
-    "external_automation_references_count": 0,
-    "supported_mechanisms_documented": [
-      "CARGO_TARGET_DIR for isolated disposable qualification runs",
-      "cargo clean --package <name> for targeted crate rebuilds"
-    ],
-    "blind_cargo_clean_prohibited": true,
-    "status": "PASS"
-  },
-  "invariants_and_regressions": {
-    "canonical_cli_binary": {
-      "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
-      "expected_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
-      "actual_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
-      "verified_identical": true,
-      "status": "PASS"
-    },
-    "crossmodallab_qualification": {
-      "python_environment": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610",
-      "pytorch_version": "2.6.0+cu124",
-      "cuda_available": true,
-      "cuda_device": "NVIDIA GeForce RTX 2050",
-      "unittest_results": {
-        "tests_run": 358,
-        "tests_passed": 358,
-        "tests_failed": 0,
-        "tests_errored": 0,
-        "status": "PASS"
-      }
-    },
-    "current_volume_headroom": {
-      "c_drive_free_bytes": 31581245440,
-      "c_drive_free_gib": 29.412,
-      "e_drive_free_bytes": 22738509824,
-      "e_drive_free_gib": 21.177,
-      "e_drive_free_gb_decimal": 22.739
-    }
-  },
-  "overall_verdict": {
-    "mission_qualification": "SUCCESS",
-    "all_safety_invariants_met": true,
-    "regressions_detected": 0
+  ],
+  "storage_baselines": {
+    "volume_c_pre": 31550369792,
+    "volume_c_post": 31543947264,
+    "volume_c_delta_bytes": -6422528,
+    "volume_e_pre": 22737354752,
+    "volume_e_post": 25433608192,
+    "volume_e_delta_bytes": 2696253440,
+    "volume_e_delta_gib": 2.511
   }
 }
