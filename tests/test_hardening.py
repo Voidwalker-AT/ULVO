@@ -13,20 +13,31 @@ ROOT = repository_root(__file__)
 
 
 class HardeningTests(unittest.TestCase):
+    _created_fixtures = []
+
     @classmethod
     def setUpClass(cls):
-        # New fixtures are ignored test output, not additional historical proof.
+        # Ensure tests/tmp root exists without clearing other processes' fixtures
         guarded_path(ROOT, 'tests/tmp').mkdir(exist_ok=True)
+        cls._created_fixtures = []
 
     @classmethod
     def tearDownClass(cls):
         import shutil
-        tmp_dir = guarded_path(ROOT, 'tests/tmp')
-        if tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Fixture-specific ownership: safely remove only fixtures created by this test class
+        for fixture_path in cls._created_fixtures:
+            try:
+                p = guarded_path(ROOT, fixture_path)
+                if p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+                elif p.is_file():
+                    p.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def test_relocated_root_and_missing_sentinel(self):
         base = fresh_directory(ROOT, f'tests/tmp/relocated-{uuid.uuid4().hex}')
+        self._created_fixtures.append(base)
         for part in ('tests', '.git'):
             guarded_path(ROOT, base / part).mkdir()
         write_new(ROOT, base / 'Cargo.toml', (ROOT / 'Cargo.toml').read_text())
@@ -44,6 +55,7 @@ class HardeningTests(unittest.TestCase):
 
     def test_link_and_collision_rejected(self):
         out = fresh_directory(ROOT, f'tests/tmp/guard-case-{uuid.uuid4().hex}')
+        self._created_fixtures.append(out)
         write_new(ROOT, out / 'file.txt', 'preserve')
         with self.assertRaises(FileExistsError):
             write_new(ROOT, out / 'file.txt', 'overwrite')
@@ -83,6 +95,7 @@ class HardeningTests(unittest.TestCase):
 
     def test_guard_rejects_wrong_workspace_members(self):
         base = fresh_directory(ROOT, f'tests/tmp/wrong-workspace-{uuid.uuid4().hex}')
+        self._created_fixtures.append(base)
         for part in ('tests', '.git'):
             guarded_path(ROOT, base / part).mkdir()
         write_new(ROOT, base / 'Cargo.toml', '[workspace]\nmembers=[]\n')

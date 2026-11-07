@@ -1,0 +1,104 @@
+{
+  "Python / uv": {
+    "status": "VERIFIED READ-ONLY",
+    "binary": "C:\\Users\\hp\\.local\\bin\\uv.EXE",
+    "version": "uv 0.13.1 (62faed335 2026-10-13 x86_64-pc-windows-msvc)",
+    "cache_root": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
+    "supported_prune_commands": [
+      "uv cache prune",
+      "uv cache clean"
+    ],
+    "has_native_dry_run": false,
+    "hardlink_semantics": "Supported on NTFS (links archive-v0 into environments)",
+    "offline_requirements": "archive-v0 wheel tarballs must be preserved if offline install needed",
+    "notes": "uv lacks native --dry-run; ULVO must not invoke uv prune during dry-run preview."
+  },
+  "Node.js / npm": {
+    "status": "VERIFIED APPLY IN ISOLATED FIXTURE",
+    "binary": "C:\\Program Files\\nodejs\\npm.CMD",
+    "version": "11.12.1",
+    "cache_root": "C:\\Users\\hp\\AppData\\Local\\npm-cache",
+    "supported_commands": [
+      "npm cache verify",
+      "npm cache ls"
+    ],
+    "has_native_dry_run": false,
+    "garbage_collection_behavior": "npm cache verify validates index and garbage collects unindexed chunks",
+    "global_package_preservation": "Global packages reside in prefix, completely disjoint from _cacache",
+    "isolated_fixture_verified": true,
+    "notes": "Never modify live npm cache directly; verify works on isolated fixture."
+  },
+  "Rust / Cargo": {
+    "status": "VERIFIED PREVIEW",
+    "binary": "E:\\Workspace\\Active\\ULVO\\vault\\runtimes\\rust\\cargo\\bin\\cargo.exe",
+    "version": "cargo 1.96.0 (30a34c682 2026-05-25)",
+    "cache_root": "E:\\Workspace\\Active\\ULVO\\vault\\runtimes\\rust\\cargo",
+    "supported_commands": [
+      "cargo clean --dry-run",
+      "cargo clean --doc",
+      "cargo clean -p <pkg>"
+    ],
+    "has_native_dry_run": true,
+    "dry_run_tested_in_fixture": true,
+    "live_target_policy": "BLOCKED: cargo clean against live project targets is prohibited during normal audit.",
+    "notes": "Cargo clean supports native -n/--dry-run. Intermediate test binaries are discoverable."
+  },
+  "Ruby / RubyGems": {
+    "status": "VERIFIED PREVIEW",
+    "binary": "C:\\Ruby40-x64\\bin\\gem.CMD",
+    "version": "RubyGems 4.0.3",
+    "cache_root": "C:\\Ruby40-x64\\lib\\ruby\\gems\\4.0.0\\cache",
+    "supported_commands": [
+      "gem cleanup -d",
+      "gem cleanup --dry-run"
+    ],
+    "has_native_dry_run": true,
+    "notes": "gem cleanup supports native -d/--dry-run preview."
+  },
+  "Go": {
+    "status": "VERIFIED PREVIEW",
+    "binary": "C:\\Program Files\\Go\\bin\\go.EXE",
+    "version": "go version go1.26.5 windows/amd64",
+    "cache_root": "C:\\Users\\hp/go/pkg/mod/cache",
+    "supported_commands": [
+      "go clean -n",
+      "go clean -cache",
+      "go clean -testcache"
+    ],
+    "has_native_dry_run": true,
+    "notes": "go clean -n prints remove commands without executing them."
+  },
+  ".NET / NuGet": {
+    "status": "VERIFIED READ-ONLY",
+    "binary": "C:\\Program Files\\dotnet\\dotnet.EXE",
+    "version": ".NET SDK 10.0.403",
+    "cache_root": "C:\\Users\\hp/.nuget/packages",
+    "supported_commands": [
+      "dotnet nuget locals -l all",
+      "dotnet nuget locals -c all"
+    ],
+    "has_native_dry_run": false,
+    "locals_listing": [
+      "http-cache: C:\\Users\\hp\\AppData\\Local\\NuGet\\v3-cache",
+      "global-packages: C:\\Users\\hp\\.nuget\\packages\\",
+      "temp: C:\\Users\\hp\\AppData\\Local\\Temp\\NuGetScratch",
+      "plugins-cache: C:\\Users\\hp\\AppData\\Local\\NuGet\\plugins-cache"
+    ],
+    "notes": "dotnet nuget locals supports -l for listing but -c lacks native dry-run."
+  },
+  "Maven": {
+    "status": "UNSUPPORTED",
+    "binary": null,
+    "reason": "Maven (mvn) is not installed on this workstation."
+  },
+  "Gradle": {
+    "status": "UNSUPPORTED",
+    "binary": null,
+    "reason": "Gradle (gradle) is not installed on this workstation."
+  },
+  "MSYS2 / pacman": {
+    "status": "UNSUPPORTED",
+    "binary": null,
+    "reason": "MSYS2 / pacman (pacman) is not installed on this workstation."
+  }
+}

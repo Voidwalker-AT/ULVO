@@ -17,34 +17,37 @@ sys.stdout.reconfigure(encoding='utf-8')
 
 ROOT = r'E:\Workspace\Active\ULVO'
 EXPORT_DIR = os.path.join(ROOT, 'docs', 'audit')
-ARCHIVE_NAME = 'ULVO_Integrated_Ecosystem_VSCode_Dormancy_Evidence_20261108.zip'
+ARCHIVE_NAME = 'ULVO_Cache_Governance_Storage_Reliability_Evidence_20261108.zip'
 ARCHIVE_PATH = os.path.join(EXPORT_DIR, ARCHIVE_NAME)
 
 FILES_TO_PACKAGE = [
-    # Deliverables
-    ('docs/audit/INTEGRATED_ECOSYSTEM_ARCHITECTURE.md', 'INTEGRATED_ECOSYSTEM_ARCHITECTURE.md'),
-    ('docs/audit/RESOURCE_CONSUMER_MATRIX.csv', 'RESOURCE_CONSUMER_MATRIX.csv'),
-    ('docs/audit/PACKAGE_MANAGER_INTEGRATION.md', 'PACKAGE_MANAGER_INTEGRATION.md'),
-    ('docs/audit/VAULT_STORAGE_BREAKDOWN.md', 'VAULT_STORAGE_BREAKDOWN.md'),
-    ('docs/audit/STORAGE_OPTIMIZATION_EXPERIMENTS.md', 'STORAGE_OPTIMIZATION_EXPERIMENTS.md'),
-    ('docs/audit/CACHE_CLI_QUALIFICATION.md', 'CACHE_CLI_QUALIFICATION.md'),
-    ('docs/audit/VSCODE_DORMANCY_VERIFICATION.md', 'VSCODE_DORMANCY_VERIFICATION.md'),
-    ('docs/audit/VSCODE_COMPRESSION_RESULTS.md', 'VSCODE_COMPRESSION_RESULTS.md'),
+    # Deliverables (The 9 Milestone Reports)
+    ('docs/audit/CLEANUP_ENGINE_SECURITY_REVIEW.md', 'CLEANUP_ENGINE_SECURITY_REVIEW.md'),
+    ('docs/audit/NATIVE_PACKAGE_MANAGER_QUALIFICATION.md', 'NATIVE_PACKAGE_MANAGER_QUALIFICATION.md'),
+    ('docs/audit/CACHE_CLI_ACCEPTANCE.md', 'CACHE_CLI_ACCEPTANCE.md'),
+    ('docs/audit/VSCODE_SHORTCUT_VERIFICATION.md', 'VSCODE_SHORTCUT_VERIFICATION.md'),
+    ('docs/audit/STORAGE_ACCOUNTING_CORRECTION.md', 'STORAGE_ACCOUNTING_CORRECTION.md'),
     ('docs/audit/STORAGE_GROWTH_PREVENTION.md', 'STORAGE_GROWTH_PREVENTION.md'),
+    ('docs/audit/REGRESSION_REPORT.md', 'REGRESSION_REPORT.md'),
     ('docs/audit/VERIFICATION_MATRIX.json', 'VERIFICATION_MATRIX.json'),
     ('docs/audit/FINAL_IMPLEMENTATION_REPORT.md', 'FINAL_IMPLEMENTATION_REPORT.md'),
-    ('docs/audit/vscode_compression_live_results.json', 'data/vscode_compression_live_results.json'),
-    ('docs/audit/storage_optimization_experiments_results.json', 'data/storage_optimization_experiments_results.json'),
+
+    # Data & Audit Receipts
+    ('docs/audit/native_package_manager_qualification.json', 'data/native_package_manager_qualification.json'),
     ('docs/audit/ULVO_STORAGE_ACCOUNTING_AUDIT.json', 'data/ULVO_STORAGE_ACCOUNTING_AUDIT.json'),
-    # Scripts
-    ('scripts/map_ecosystems.py', 'scripts/map_ecosystems.py'),
-    ('scripts/run_storage_optimization_experiments.py', 'scripts/run_storage_optimization_experiments.py'),
-    ('scripts/vscode_mode_manager.py', 'scripts/vscode_mode_manager.py'),
-    ('scripts/verify_vscode_mode_transitions.py', 'scripts/verify_vscode_mode_transitions.py'),
-    ('scripts/execute_staged_vscode_compression.py', 'scripts/execute_staged_vscode_compression.py'),
+
+    # Hardened Scripts
     ('scripts/execute_physical_reclamation.py', 'scripts/execute_physical_reclamation.py'),
-    # Acceptance Tests
-    ('crates/ulvo-cli/tests/cache_cli_acceptance.rs', 'tests/cache_cli_acceptance.rs')
+    ('scripts/qualify_native_package_managers.py', 'scripts/qualify_native_package_managers.py'),
+    ('scripts/correct_ulvo_storage_accounting.py', 'scripts/correct_ulvo_storage_accounting.py'),
+    ('scripts/package_evidence.py', 'scripts/package_evidence.py'),
+
+    # Test Suites
+    ('tests/test_cleanup_security_adversarial.py', 'tests/test_cleanup_security_adversarial.py'),
+    ('tests/test_storage_accounting_synthetic.py', 'tests/test_storage_accounting_synthetic.py'),
+    ('tests/test_hardening.py', 'tests/test_hardening.py'),
+    ('crates/ulvo-cli/tests/cache_cli_acceptance.rs', 'tests/cache_cli_acceptance.rs'),
+    ('crates/ulvo-services/tests/cache_governance_tests.rs', 'tests/cache_governance_tests.rs')
 ]
 
 def compute_sha256_bytes(data: bytes) -> str:

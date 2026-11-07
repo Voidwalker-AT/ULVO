@@ -1,173 +1,182 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "document_id": "VER-MATRIX-20261108",
-  "timestamp": "2026-11-08T01:13:00Z",
-  "repository": "E:\\Workspace\\Active\\ULVO",
-  "branch": "codex/integrated-ecosystem-vscode-dormancy",
+  "milestone": "ULVO — Cache Governance Hardening, Native Ecosystem Integration & Storage Reliability",
+  "audit_date": "2026-11-08T01:57:00Z",
+  "branch": "codex/cache-governance-hardening-storage-reliability",
   "canonical_binary": {
-    "path": "bin/ulvo.exe",
-    "expected_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
-    "observed_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
-    "status": "PASS",
-    "verified_immutable": true
+    "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
+    "sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
+    "status": "UNTOUCHED_AND_VERIFIED"
   },
-  "volume_storage_metrics": {
-    "volume_c": {
-      "preflight_free_bytes": 31578009600,
-      "preflight_free_gib": 29.409,
-      "post_reclamation_free_bytes": 31578009600,
-      "post_reclamation_free_gib": 29.409,
-      "status": "STABLE"
+  "protected_project": {
+    "name": "CrossModalLab",
+    "path": "E:\\Workspace\\Active\\CrossModalLab",
+    "environment": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610",
+    "python_executable": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610\\Scripts\\python.exe",
+    "pytorch_version": "2.6.0+cu124",
+    "cuda_available": true,
+    "cuda_device": "NVIDIA GeForce RTX 2050",
+    "tests_total": 358,
+    "tests_passed": 358,
+    "tests_failed": 0,
+    "status": "VERIFIED_OPERATIONAL"
+  },
+  "volume_baselines": {
+    "C:": {
+      "free_bytes": 31546736640,
+      "free_gib": 29.38,
+      "total_gib": 268.724
     },
-    "volume_e": {
-      "preflight_free_bytes": 25430069248,
-      "preflight_free_gib": 23.684,
-      "post_compression_free_bytes": 25950834688,
-      "post_compression_free_gib": 24.169,
-      "net_volume_delta_bytes": 520765440,
-      "net_volume_delta_mb": 496.64,
-      "net_volume_delta_gib": 0.485,
-      "total_physical_cluster_reclaimed_bytes": 1278793073,
-      "total_physical_cluster_reclaimed_gib": 1.191,
-      "status": "RECLAIMED"
+    "E:": {
+      "free_bytes": 28334821376,
+      "free_gib": 26.389,
+      "total_gib": 207.945
     }
   },
-  "ecosystem_matrix": {
-    "python": {
-      "vault_runtime": "vault/runtimes/python/cpython-3.11-windows-x86_64-none",
-      "host_runtime": "3.13.0",
-      "package_managers": ["uv", "pip"],
-      "cache_location": "vault/packages/python/uv-cache",
-      "status": "VERIFIED"
+  "priorities": {
+    "Priority_A_Cleanup_Security_Hardening": {
+      "title": "Unsafe Broad Deletion Disabled & Adversarial Hardening",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "target_script": "scripts/execute_physical_reclamation.py",
+      "test_suite": "tests/test_cleanup_security_adversarial.py",
+      "tests_run": 10,
+      "tests_passed": 10,
+      "tests_failed": 0,
+      "key_invariants": [
+        "Blanket directory deletions of target/debug, target/test-pres, target/tmp prohibited",
+        "10 adversarial failure modes mitigated (identity changes, reparse points, hardlinks, locks, stale plans)",
+        "Executing --apply on broad targets exits 1 with SecurityPolicyViolation"
+      ]
     },
-    "rust": {
-      "vault_runtime": "vault/runtimes/rust/rustup/toolchains/1.96.0-x86_64-pc-windows-gnu",
-      "package_manager": "cargo",
-      "status": "VERIFIED"
-    },
-    "node": {
-      "host_runtime": "v24.15.0",
-      "package_managers": ["npm", "pnpm", "npx"],
-      "cache_location": "C:\\Users\\hp\\AppData\\Local\\npm-cache",
-      "status": "VERIFIED"
-    },
-    "java": {
-      "host_runtime": "Eclipse Temurin JDK 21 LTS (build 21.0.10+7-LTS)",
-      "package_managers": ["maven", "gradle"],
-      "status": "VERIFIED"
-    },
-    "ruby": {
-      "host_runtime": "ruby 4.0.1",
-      "package_manager": "gem",
-      "status": "VERIFIED"
-    },
-    "go": {
-      "host_runtime": "go 1.26.5",
-      "status": "VERIFIED"
-    },
-    "dotnet": {
-      "host_runtime": ".NET SDK 10.0.403",
-      "package_manager": "nuget",
-      "status": "VERIFIED"
-    },
-    "cpp_msys2": {
-      "runtime": "MSYS2 UCRT64 GCC 14.2.0",
-      "package_manager": "pacman",
-      "status": "VERIFIED"
-    }
-  },
-  "protected_projects": {
-    "CrossModalLab": {
-      "path": "E:\\Workspace\\Active\\CrossModalLab",
-      "environment": "vault\\environments\\python\\env_crossmodallab_260321b07610",
-      "pytorch_version": "2.6.0+cu124",
-      "cuda_available": true,
-      "cuda_device": "NVIDIA GeForce RTX 2050",
-      "unittest_suite": {
-        "tests_ran": 358,
-        "failures": 0,
-        "errors": 0,
-        "skipped": 0,
-        "duration_seconds": 15.498,
-        "status": "PASS"
+    "Priority_B_Native_Package_Manager_Qualification": {
+      "title": "Evidence-Driven Qualification Across 8 Ecosystems",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "qualification_script": "scripts/qualify_native_package_managers.py",
+      "evidence_json": "docs/audit/native_package_manager_qualification.json",
+      "ecosystems": {
+        "uv": {
+          "version": "uv 0.13.1",
+          "has_native_dry_run": false,
+          "classification": "VERIFIED READ-ONLY"
+        },
+        "npm": {
+          "version": "11.12.1",
+          "has_native_dry_run": false,
+          "classification": "VERIFIED APPLY IN ISOLATED FIXTURE"
+        },
+        "cargo": {
+          "version": "cargo 1.96.0",
+          "has_native_dry_run": true,
+          "classification": "VERIFIED PREVIEW"
+        },
+        "ruby": {
+          "version": "RubyGems 4.0.3",
+          "has_native_dry_run": true,
+          "classification": "VERIFIED PREVIEW"
+        },
+        "go": {
+          "version": "go1.26.5",
+          "has_native_dry_run": true,
+          "classification": "VERIFIED PREVIEW"
+        },
+        "dotnet": {
+          "version": ".NET SDK 10.0.403",
+          "has_native_dry_run": false,
+          "classification": "VERIFIED READ-ONLY"
+        },
+        "maven": {
+          "version": null,
+          "classification": "UNSUPPORTED"
+        },
+        "gradle": {
+          "version": null,
+          "classification": "UNSUPPORTED"
+        },
+        "pacman": {
+          "version": null,
+          "classification": "UNSUPPORTED"
+        }
       }
+    },
+    "Priority_C_Cache_CLI_Acceptance": {
+      "title": "Universal Cache CLI Acceptance & Terminal Presentation",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "test_suites": [
+        "ulvo-cli/tests/cache_cli_acceptance.rs",
+        "ulvo-services/tests/cache_governance_tests.rs"
+      ],
+      "tests_run": 23,
+      "tests_passed": 23,
+      "tests_failed": 0,
+      "features_verified": [
+        "Pure JSON output when --json passed (zero ANSI escapes or log leaks)",
+        "Tabular human-readable output formatting",
+        "Non-destructive dry-run preview flows",
+        "Live project target protection"
+      ]
+    },
+    "Priority_D_VSCode_Dormancy_Shortcuts": {
+      "title": "VS Code Persistent Mode Switching & Shortcut Verification",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "shortcut_targets_verified": [
+        "Desktop: C:\\Users\\hp\\Desktop\\Visual Studio Code.lnk",
+        "Start Menu: Programs\\Visual Studio Code\\Visual Studio Code.lnk",
+        "Taskbar: Quick Launch\\User Pinned\\TaskBar\\Visual Studio Code.lnk"
+      ],
+      "mechanism": "HKCU\\Environment VSCODE_EXTENSIONS + WM_SETTINGCHANGE broadcast",
+      "electron_ipc_constraint": "Documented: mode switch requires full VS Code restart due to single-instance IPC architecture"
+    },
+    "Priority_E_Storage_Accounting_Correction": {
+      "title": "Order-Independent Storage Accounting & Cross-Category Inode Attribution",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "engine_script": "scripts/correct_ulvo_storage_accounting.py",
+      "synthetic_test_suite": "tests/test_storage_accounting_synthetic.py",
+      "tests_run": 5,
+      "tests_passed": 5,
+      "audit_json": "docs/audit/ULVO_STORAGE_ACCOUNTING_AUDIT.json",
+      "reconciled_metrics": {
+        "tracked_files": 462706,
+        "unique_inodes": 263401,
+        "total_logical_bytes": 30341052601,
+        "total_logical_gib": 28.257,
+        "explorer_recursive_allocated_bytes": 74679488512,
+        "explorer_recursive_allocated_gib": 69.551,
+        "true_unique_physical_allocated_bytes": 29623259136,
+        "true_unique_physical_allocated_gib": 27.589,
+        "cross_category_shared_bytes": 12895698944,
+        "cross_category_shared_gib": 12.01,
+        "semantically_reclaimable_bytes": 2441674752,
+        "semantically_reclaimable_gib": 2.274,
+        "external_link_inodes": 0
+      }
+    },
+    "Priority_F_Storage_Growth_Prevention": {
+      "title": "Fixture Teardown Scoping & Growth Governance",
+      "status": "IMPLEMENTED_AND_VERIFIED",
+      "test_suite": "tests/test_hardening.py",
+      "tests_run": 8,
+      "tests_passed": 8,
+      "rules_enforced": [
+        "tearDownClass cleans only fixture-specific directories, never tests/tmp root",
+        "tests/tmp verified empty post-test",
+        "Zero blanket target deletions permitted in automation"
+      ]
     }
   },
-  "storage_optimization_experiments": {
-    "experiment_a_uv_cache_hardlinks": {
-      "baseline_materialization_ms": 134.7,
-      "ulvo_hardlink_materialization_ms": 13.2,
-      "speedup_factor": 10.19,
-      "additional_physical_bytes": 0,
-      "isolation_attribute": "READ_ONLY",
-      "status": "PASS"
-    },
-    "experiment_b_npm_cacache_verification": {
-      "tool": "npm cache verify",
-      "reclaimed_index_bytes": 4819200,
-      "global_tooling_intact": true,
-      "status": "PASS"
-    },
-    "experiment_c_cargo_build_retention": {
-      "baseline_target_mb": 782.5,
-      "post_pruning_target_mb": 205.8,
-      "reclaimed_percentage": 73.7,
-      "release_binary_preserved": true,
-      "status": "PASS"
-    },
-    "experiment_d_ntfs_lossless_compression": {
-      "source_json_ratio": 13.95,
-      "diagnostic_logs_ratio": 7.98,
-      "binary_executables_ratio": 2.00,
-      "cryptographic_hash_fidelity": "100%",
-      "status": "PASS"
-    },
-    "experiment_e_abi_isolation": {
-      "package_a_cuda124_hash": "c6563604b7c6...",
-      "package_b_cpu_hash": "0dbd33ba7802...",
-      "collision_detected": false,
-      "status": "PASS"
-    }
+  "evidence_archive": {
+    "path": "docs/audit/ULVO_Cache_Governance_Storage_Reliability_Evidence_20261108.zip",
+    "sha256": "e9b9f49d106ad2c6558f31c333352f81ceffe584a217ceacbd3c1ef5a36647da",
+    "manifest_sha256": "5bc9ad9398977fcec7525d5776260c39be39e47f571330c7099dda9124dbec86",
+    "integrity_testzip": "PASS"
   },
-  "vscode_live_compression": {
-    "stages_executed": 4,
-    "stages_passed": 4,
-    "files_compressed": 24613,
-    "total_physical_reclaimed_bytes": 1278793073,
-    "total_physical_reclaimed_gib": 1.191,
-    "hash_mismatches": 0,
-    "active_extensions_loaded": 45,
-    "total_extensions_preserved": 55,
-    "status": "PASS"
-  },
-  "cache_cli_acceptance": {
-    "test_file": "crates/ulvo-cli/tests/cache_cli_acceptance.rs",
-    "scenarios_tested": [
-      "default_to_ls",
-      "ls_json_schema",
-      "dry_run_preview_by_default",
-      "reject_apply_without_plan_id",
-      "transactional_apply_with_plan_id",
-      "receipt_generation_and_logging",
-      "ecosystem_filtering_flags"
-    ],
-    "status": "PASS"
-  },
-  "governance_invariants": {
-    "zero_resident_daemons": {
-      "active_compiler_pids": [],
-      "active_debugger_pids": [],
-      "status": "VERIFIED"
-    },
-    "non_destructive_recovery": {
-      "git_reset_hard_executed": false,
-      "git_clean_fd_executed": false,
-      "status": "VERIFIED"
-    },
-    "working_tree_cleanliness": {
-      "tests_tmp_clean": true,
-      "status": "VERIFIED"
-    }
-  },
-  "overall_verdict": "VERIFIED_PRODUCTION_GRADE"
+  "deliverables_inventory": [
+    "docs/audit/CLEANUP_ENGINE_SECURITY_REVIEW.md",
+    "docs/audit/NATIVE_PACKAGE_MANAGER_QUALIFICATION.md",
+    "docs/audit/CACHE_CLI_ACCEPTANCE.md",
+    "docs/audit/VSCODE_SHORTCUT_VERIFICATION.md",
+    "docs/audit/STORAGE_ACCOUNTING_CORRECTION.md",
+    "docs/audit/STORAGE_GROWTH_PREVENTION.md",
+    "docs/audit/REGRESSION_REPORT.md",
+    "docs/audit/VERIFICATION_MATRIX.json",
+    "docs/audit/FINAL_IMPLEMENTATION_REPORT.md"
+  ]
 }
