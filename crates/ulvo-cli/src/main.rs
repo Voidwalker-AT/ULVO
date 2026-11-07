@@ -138,7 +138,7 @@ enum Commands {
     /// Package-cache governance, audit, and storage budgets
     Cache {
         #[command(subcommand)]
-        subcommand: CacheCommands,
+        subcommand: Option<CacheCommands>,
     },
     /// Universal storage intelligence, vault accounting, and deduplication reporting
     Storage {
@@ -214,14 +214,28 @@ enum AgentCommands {
 
 #[derive(Subcommand)]
 enum CacheCommands {
+    /// List cache entries, allocations, and classifications
+    Ls,
     /// Show exact physical allocation per package manager (uv, cargo, npm, etc.)
     Status,
-    /// Remove unreferenced wheels, expired metadata, and superseded package versions while preserving latest verified versions
+    /// Plan or apply safe cache cleanup (preview dry run by default; apply requires --plan <id>)
+    Clear {
+        /// Expand cleanup scope to all disposable cache categories (dry run unless --apply --plan <id> is given)
+        #[arg(long)]
+        all: bool,
+        /// Apply a previously reviewed and approved cleanup plan
+        #[arg(long)]
+        apply: bool,
+        /// Explicit plan ID to apply (required when --apply is specified)
+        #[arg(long)]
+        plan: Option<String>,
+    },
+    /// Remove unreferenced wheels, expired metadata, and superseded package versions while preserving latest verified versions (legacy alias)
     Prune {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Deep garbage collection subject to a configurable storage budget (e.g. --max-gb)
+    /// Deep garbage collection subject to a configurable storage budget (legacy alias)
     Gc {
         #[arg(long)]
         max_gb: Option<f64>,
@@ -562,18 +576,108 @@ fn run(cli: Cli) -> Result<i32, String> {
             ui::json(serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?); Ok(0)
         }
         Commands::Logs { command } => {
-            let logs = ulvo_services::DiagnosticStore::new(paths.config_root);
+            let logs = ulvo_services::DiagnosticStore::new(paths.config_root.clone());
+            let gov = ulvo_services::CacheGovernanceService::new(&paths.vault_root, &paths.config_root)?;
             match command.unwrap_or(LogCommands::List) {
-                LogCommands::List => ui::json(serde_json::to_string_pretty(&logs.list()?).map_err(|e| e.to_string())?),
-                LogCommands::Show { operation_id } => ui::json(serde_json::to_string_pretty(&logs.show(&operation_id)?).map_err(|e| e.to_string())?),
-                LogCommands::Export { destination } => { logs.export(&destination)?; ui::line(format!("Diagnostic export written")); }
+                LogCommands::List => {
+                    let events = logs.list()?;
+                    let receipts = gov.list_receipts().unwrap_or_default();
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": 1,
+                            "diagnostic_events": events,
+                            "cleanup_receipts": receipts,
+                        })).map_err(|e| e.to_string())?);
+                    } else {
+                        ui::heading("ULVO Operations & Diagnostics Log");
+                        let mut rows = Vec::new();
+                        for r in &receipts {
+                            let time_str = format!("op:{}", &r.operation_id.chars().take(24).collect::<String>());
+                            rows.push(vec![
+                                time_str,
+                                format!("{}ms", r.duration_ms),
+                                "cache_cleanup".to_string(),
+                                r.exit_status.clone(),
+                                format!("reclaimed {} MB (plan {})", r.actual_physical_bytes_reclaimed / 1_048_576, &r.plan_id.chars().take(16).collect::<String>()),
+                            ]);
+                        }
+                        for e in &events {
+                            let id_str = e.operation_id.chars().take(24).collect::<String>();
+                            rows.push(vec![
+                                id_str,
+                                e.duration_ms.map(|d| format!("{d}ms")).unwrap_or_else(|| "-".into()),
+                                e.component.clone(),
+                                e.classification.clone(),
+                                e.message.lines().next().unwrap_or("").chars().take(50).collect::<String>(),
+                            ]);
+                        }
+                        if rows.is_empty() {
+                            ui::note("No diagnostic operations recorded.");
+                        } else {
+                            ui::table(&["Operation ID", "Duration", "Component", "Status", "Summary"], rows);
+                        }
+                        ui::line("");
+                        ui::note("Inspect an operation receipt with: ulvo logs show <operation-id>");
+                    }
+                }
+                LogCommands::Show { operation_id } => {
+                    if let Ok(receipt) = gov.get_receipt(&operation_id) {
+                        if cli.json {
+                            ui::json(serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?);
+                        } else {
+                            ui::heading(format!("ULVO Cleanup Operation Receipt ({})", receipt.operation_id));
+                            ui::field("Plan ID", &receipt.plan_id);
+                            ui::field("Status", &receipt.exit_status);
+                            ui::field("Duration", format!("{} ms", receipt.duration_ms));
+                            ui::field("Resources Removed", format!("{}/{}", receipt.resources_removed, receipt.resources_selected));
+                            ui::field("Physical Space Reclaimed", format!("{} bytes ({:.2} MB)", receipt.actual_physical_bytes_reclaimed, receipt.actual_physical_bytes_reclaimed as f64 / 1_048_576.0));
+                            ui::field("Estimated Was", format!("{} bytes ({:.2} MB)", receipt.estimated_physical_bytes, receipt.estimated_physical_bytes as f64 / 1_048_576.0));
+                            if let Some(delta) = receipt.volume_free_bytes_delta {
+                                ui::field("Drive Free Space Delta", format!("{} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0));
+                            }
+                            if !receipt.resources_skipped.is_empty() {
+                                ui::line("");
+                                ui::warning("Skipped Resources:");
+                                for s in &receipt.resources_skipped {
+                                    ui::line(format!("  - {} (Reason: {})", s.path, s.reason));
+                                }
+                            }
+                        }
+                        return Ok(0);
+                    }
+
+                    let event = logs.show(&operation_id)?;
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&event).map_err(|e| e.to_string())?);
+                    } else {
+                        ui::heading(format!("ULVO Diagnostic Event ({})", event.operation_id));
+                        ui::field("Component", &event.component);
+                        ui::field("Status", &event.classification);
+                        if let Some(d) = event.duration_ms {
+                            ui::field("Duration", format!("{d} ms"));
+                        }
+                        if let Some(c) = &event.command {
+                            ui::field("Command", c);
+                        }
+                        if let Some(args) = &event.arguments {
+                            ui::field("Arguments", format!("{args:?}"));
+                        }
+                        ui::field("Message", &event.message);
+                    }
+                }
+                LogCommands::Export { destination } => {
+                    logs.export(&destination)?;
+                    ui::line(format!("Diagnostic export written"));
+                }
                 LogCommands::Capture { tool, timeout_seconds, args } => {
                     let registry = ulvo_discovery::load_vault_registry_readonly(&paths.vault_root)?;
                     let resolver = ulvo_adapters::GatewayResolver::new(&registry).with_vault_root(paths.vault_root);
                     let (id, code) = logs.capture(&resolver, &tool, &args, timeout_seconds)?;
-                    ui::line(format!("Operation {id}; exit {code}. Use logs show to inspect redacted output.")); return Ok(code);
+                    ui::line(format!("Operation {id}; exit {code}. Use logs show to inspect redacted output."));
+                    return Ok(code);
                 }
-            }; Ok(0)
+            };
+            Ok(0)
         }
         Commands::Inventory { all_backends, verify } => {
             let result = ulvo_discovery::inventory(all_backends, verify);
@@ -1200,9 +1304,114 @@ fn run(cli: Cli) -> Result<i32, String> {
             Ok(exec_res.exit_code)
         }
         Commands::Cache { subcommand } => {
-            let vault_path = ulvo_discovery::resolve_vault_root(None)?;
-            let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path)?;
-            match subcommand {
+            let vault_path = ulvo_discovery::resolve_vault_root(cli.vault_root.as_deref())?;
+            let config_path = ulvo_adapters::resolve_paths(Some(&vault_path), cli.config_root.as_deref())?.config_root;
+            let gov = ulvo_services::CacheGovernanceService::new(&vault_path, &config_path)?;
+            let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path.clone())?;
+
+            match subcommand.unwrap_or(CacheCommands::Ls) {
+                CacheCommands::Ls => {
+                    let rep = gov.list_caches()?;
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                    } else {
+                        ui::heading("ULVO Cache Inventory & Governance");
+                        ui::field("Vault Root", &rep.vault_root);
+                        ui::field("Total Physical Storage", format!("{} bytes ({:.2} MB, {:.2} GB)", rep.total_physical_bytes, rep.total_physical_bytes as f64 / 1_048_576.0, rep.total_physical_bytes as f64 / 1_073_741_824.0));
+                        ui::field("Total Disposable Storage", format!("{} bytes ({:.2} MB)", rep.disposable_physical_bytes, rep.disposable_physical_bytes as f64 / 1_048_576.0));
+                        ui::line("");
+                        let rows: Vec<Vec<String>> = rep.entries.iter().map(|e| vec![
+                            e.name.clone(),
+                            format!("{:?}", e.resource_class),
+                            e.file_count.to_string(),
+                            format!("{:.2} MB", e.physical_bytes as f64 / 1_048_576.0),
+                            format!("{:.2} MB", e.logical_bytes as f64 / 1_048_576.0),
+                            if e.is_disposable { "YES".to_string() } else { "NO".to_string() },
+                        ]).collect();
+                        ui::table(&["Cache Entry", "Classification", "Files", "Physical", "Logical", "Disposable"], rows);
+                        ui::line("");
+                        ui::note("To preview cleanup of disposable cache, run 'ulvo cache clear'.");
+                    }
+                    Ok(0)
+                }
+                CacheCommands::Clear { all, apply, plan } => {
+                    if apply {
+                        let plan_id = match plan {
+                            Some(id) if !id.trim().is_empty() => id,
+                            _ => {
+                                let err_msg = "--apply requires a valid, reviewed plan ID via --plan <id>. Run 'ulvo cache clear' to generate a plan first.";
+                                if cli.json {
+                                    ui::json(serde_json::json!({
+                                        "schema_version": 1,
+                                        "error": err_msg,
+                                        "code": "MISSING_PLAN_ID"
+                                    }));
+                                    return Ok(1);
+                                } else {
+                                    ui::error(err_msg);
+                                    return Ok(1);
+                                }
+                            }
+                        };
+
+                        let receipt = gov.apply_cleanup_plan(&plan_id)?;
+                        if cli.json {
+                            ui::json(serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?);
+                        } else {
+                            ui::heading(format!("ULVO Cache Cleanup Receipt ({})", receipt.operation_id));
+                            ui::field("Plan ID", &receipt.plan_id);
+                            ui::field("Status", &receipt.exit_status);
+                            ui::field("Duration", format!("{} ms", receipt.duration_ms));
+                            ui::field("Resources Removed", format!("{}/{}", receipt.resources_removed, receipt.resources_selected));
+                            ui::field("Actual Physical Reclaimed", format!("{} bytes ({:.2} MB)", receipt.actual_physical_bytes_reclaimed, receipt.actual_physical_bytes_reclaimed as f64 / 1_048_576.0));
+                            ui::field("Estimated Was", format!("{} bytes ({:.2} MB)", receipt.estimated_physical_bytes, receipt.estimated_physical_bytes as f64 / 1_048_576.0));
+                            if let Some(delta) = receipt.volume_free_bytes_delta {
+                                ui::field("Drive Free Space Delta", format!("{} bytes ({:.2} MB)", delta, delta as f64 / 1_048_576.0));
+                            }
+                            if !receipt.resources_skipped.is_empty() {
+                                ui::line("");
+                                ui::warning("Skipped Resources:");
+                                for s in &receipt.resources_skipped {
+                                    ui::line(format!("  - {} (Reason: {})", s.path, s.reason));
+                                }
+                            }
+                            ui::line("");
+                            ui::check("Receipt Recorded", true, format!("Inspect receipt details with 'ulvo logs show {}'", receipt.operation_id));
+                        }
+                        Ok(0)
+                    } else {
+                        let plan = gov.create_cleanup_plan(all)?;
+                        if cli.json {
+                            ui::json(serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
+                        } else {
+                            ui::heading(format!("ULVO Cache Cleanup Plan Preview ({})", plan.plan_id));
+                            ui::field("Target Scope", &plan.target_scope);
+                            ui::field("Eligible Candidates", format!("{}", plan.total_candidates));
+                            ui::field("Estimated Physical Savings", format!("{} bytes ({:.2} MB)", plan.estimated_physical_bytes, plan.estimated_physical_bytes as f64 / 1_048_576.0));
+                            ui::field("Estimated Logical Bytes", format!("{} bytes ({:.2} MB)", plan.estimated_logical_bytes, plan.estimated_logical_bytes as f64 / 1_048_576.0));
+                            ui::field("Offline Rebuild Impact", &plan.offline_impact_summary);
+                            ui::field("Plan Expiration", "Valid for 30 minutes");
+                            ui::line("");
+                            if !plan.candidates.is_empty() {
+                                let rows: Vec<Vec<String>> = plan.candidates.iter().map(|c| vec![
+                                    c.relative_path.clone(),
+                                    c.category.clone(),
+                                    c.file_count.to_string(),
+                                    format!("{:.2} MB", c.physical_bytes as f64 / 1_048_576.0),
+                                    "0 active links".to_string(),
+                                ]).collect();
+                                ui::table(&["Candidate Path", "Category", "Files", "Physical", "References"], rows);
+                                ui::line("");
+                                ui::warning("This is a preview dry run. No files have been deleted.");
+                                ui::line(format!("To execute this cleanup plan, run:
+  ulvo cache clear --apply --plan {}", plan.plan_id));
+                            } else {
+                                ui::check("Cache Clean", true, "Zero unreferenced disposable cache files found in vault.");
+                            }
+                        }
+                        Ok(0)
+                    }
+                }
                 CacheCommands::Status => {
                     let rep = orchestrator.cache_status()?;
                     if cli.json {
@@ -1852,19 +2061,31 @@ fn run(cli: Cli) -> Result<i32, String> {
 fn main() {
     let cli = help::parse();
     let json = cli.json;
-    // Inspections must not create diagnostic directories or add events merely
-    // because they were invoked. Execution and explicit management keep logging.
     let inspection = daily::is_inspection(cli.command.as_ref());
     let log_root = ulvo_adapters::resolve_paths(cli.vault_root.as_deref(), cli.config_root.as_deref()).ok().map(|p| p.config_root);
     if let Some(root) = &log_root { ulvo_services::install_crash_handler(root.clone(), "cli"); }
+    let started = std::time::Instant::now();
     let outcome = run(cli);
+    let duration_ms = started.elapsed().as_millis() as u64;
     if let Some(root) = log_root.filter(|_| !inspection) {
-        let (classification, message) = match &outcome {
-            Ok(0) => ("VERIFIED", "CLI operation completed".to_string()),
-            Ok(code) => ("FAILED", format!("CLI operation exited with code {code}")),
-            Err(e) => ("FAILED", e.clone()),
+        let (exit_code, _classification, message) = match &outcome {
+            Ok(0) => (0, "VERIFIED", "CLI operation completed".to_string()),
+            Ok(code) => (*code, "FAILED", format!("CLI operation exited with code {code}")),
+            Err(e) => (1, "FAILED", e.clone()),
         };
-        if let Err(e) = ulvo_services::DiagnosticStore::new(root).record("cli", classification, &message) { eprintln!("ULVO diagnostic recording unavailable: {}", ulvo_services::redact(&e)); }
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let cmd_name = raw_args.first().cloned().unwrap_or_else(|| "ulvo".into());
+        let _ = ulvo_services::DiagnosticStore::new(root).record_command(
+            "cli",
+            &cmd_name,
+            &raw_args,
+            duration_ms,
+            exit_code,
+            None,
+            None,
+            None,
+            &message,
+        );
     }
     match outcome {
         Ok(code) => {

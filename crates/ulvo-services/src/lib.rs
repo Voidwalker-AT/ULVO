@@ -18,6 +18,7 @@ pub mod agent_ipc;
 mod agent_process;
 pub mod build_governance;
 pub mod watch_supervisor;
+pub mod cache_governance;
 
 pub use catalog::*;
 pub use provisioning::*;
@@ -27,6 +28,7 @@ pub use storage::*;
 pub use agent_ipc::*;
 pub use build_governance::*;
 pub use watch_supervisor::*;
+pub use cache_governance::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserPreferences {

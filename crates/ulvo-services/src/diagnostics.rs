@@ -15,6 +15,20 @@ pub struct DiagnosticEvent {
     pub timestamp: u64,
     pub classification: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_changes: Option<Vec<String>>,
 }
 
 pub struct DiagnosticStore { root: PathBuf }
@@ -50,7 +64,57 @@ impl DiagnosticStore {
         let _lock = EnvironmentFileLock::acquire(&self.root.join("logs.lock"), 1000)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
         let id = format!("op_{}_{}_{}", now.as_secs(), std::process::id(), now.subsec_nanos());
-        let event = DiagnosticEvent { schema_version: 1, operation_id: id.clone(), component: redact(component).trim().chars().take(40).collect(), timestamp: now.as_secs(), classification: redact(classification).trim().chars().take(40).collect(), message: redact(message) };
+        let event = DiagnosticEvent { schema_version: 1, operation_id: id.clone(), component: redact(component).trim().chars().take(40).collect(), timestamp: now.as_secs(), classification: redact(classification).trim().chars().take(40).collect(), message: redact(message), duration_ms: None, exit_code: None, command: None, arguments: None, vault_path: None, project_path: None, resource_changes: None };
+        let bytes = serde_json::to_vec_pretty(&event).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_RECORD_BYTES { return Err("diagnostic event exceeds record budget".into()); }
+        write_atomic(&self.root.join(format!("{id}.json")), &bytes)?;
+        self.rotate(now.as_secs())?;
+        Ok(id)
+    }
+
+    pub fn record_command(
+        &self,
+        component: &str,
+        command: &str,
+        args: &[String],
+        duration_ms: u64,
+        exit_code: i32,
+        vault_path: Option<&std::path::Path>,
+        project_path: Option<&std::path::Path>,
+        resource_changes: Option<Vec<String>>,
+        message: &str,
+    ) -> Result<String, String> {
+        reject_links(&self.root)?;
+        let _lock = EnvironmentFileLock::acquire(&self.root.join("logs.lock"), 1000)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
+        let id = format!("op_{}_{}_{}", now.as_secs(), std::process::id(), now.subsec_nanos());
+        let sanitized_args: Vec<String> = args.iter().map(|a| {
+            let lower = a.to_ascii_lowercase();
+            if lower.contains("key") || lower.contains("token") || lower.contains("secret") || lower.contains("pass") || lower.contains("auth") {
+                "[REDACTED_ARG]".to_string()
+            } else {
+                redact(a).trim().chars().take(256).collect()
+            }
+        }).collect();
+        let sanitized_changes = resource_changes.map(|rc| {
+            rc.into_iter().map(|r| redact(&r).trim().chars().take(256).collect()).collect()
+        });
+        let classification = if exit_code == 0 { "VERIFIED" } else { "FAILED" };
+        let event = DiagnosticEvent {
+            schema_version: 1,
+            operation_id: id.clone(),
+            component: redact(component).trim().chars().take(40).collect(),
+            timestamp: now.as_secs(),
+            classification: classification.to_string(),
+            message: redact(message),
+            duration_ms: Some(duration_ms),
+            exit_code: Some(exit_code),
+            command: Some(redact(command).trim().chars().take(80).collect()),
+            arguments: Some(sanitized_args),
+            vault_path: vault_path.map(|p| p.to_string_lossy().to_string()),
+            project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+            resource_changes: sanitized_changes,
+        };
         let bytes = serde_json::to_vec_pretty(&event).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_RECORD_BYTES { return Err("diagnostic event exceeds record budget".into()); }
         write_atomic(&self.root.join(format!("{id}.json")), &bytes)?;

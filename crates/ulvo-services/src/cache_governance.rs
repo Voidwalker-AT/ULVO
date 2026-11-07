@@ -1,0 +1,751 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use ulvo_adapters::{
+    bounded_read, get_disk_free_bytes, query_file_identity_and_size, reject_links, write_atomic,
+    EnvironmentFileLock,
+};
+use ulvo_core::lifecycle::{
+    CacheCleanupCandidate, CacheCleanupPlan, CacheEntryInfo, CacheListReport, CacheResourceClass,
+    CleanupReceipt, ExpectedFileIdentity, SkippedResource,
+};
+
+pub const DEFAULT_PLAN_EXPIRATION_SECS: u64 = 1800; // 30 minutes
+
+pub struct CacheGovernanceService {
+    vault_root: PathBuf,
+    config_root: PathBuf,
+    plans_dir: PathBuf,
+    receipts_dir: PathBuf,
+}
+
+impl CacheGovernanceService {
+    pub fn new<P1: AsRef<Path>, P2: AsRef<Path>>(vault_root: P1, config_root: P2) -> Result<Self, String> {
+        let vr = vault_root.as_ref().to_path_buf();
+        let cr = config_root.as_ref().to_path_buf();
+        let plans_dir = cr.join("plans");
+        let receipts_dir = cr.join("receipts");
+
+        Ok(Self {
+            vault_root: vr,
+            config_root: cr,
+            plans_dir,
+            receipts_dir,
+        })
+    }
+
+    pub fn vault_root(&self) -> &Path {
+        &self.vault_root
+    }
+
+    pub fn config_root(&self) -> &Path {
+        &self.config_root
+    }
+
+    /// List all vault cache locations, physical/logical sizes, and classifications.
+    pub fn list_caches(&self) -> Result<CacheListReport, String> {
+        let vr = &self.vault_root;
+        let packages_dir = vr.join("packages");
+        let uv_cache = packages_dir.join("python").join("uv-cache");
+        let shared_pkgs = packages_dir.join("python").join("shared");
+        let cas_dir = packages_dir.join("cas");
+        let cargo_registry = vr.join("runtimes").join("rust").join("cargo").join("registry");
+        let scratch_dir = vr.join("scratch");
+        let envs_dir = vr.join("environments");
+
+        let mut entries = Vec::new();
+        let mut total_logical = 0u64;
+        let mut total_physical = 0u64;
+        let mut total_disposable = 0u64;
+
+        // 1. Python uv-cache components
+        if uv_cache.is_dir() {
+            let archive_dir = uv_cache.join("archive-v0");
+            if archive_dir.is_dir() {
+                let (disp_bytes, disp_logical, disp_count, shared_bytes, shared_logical, shared_count) =
+                    self.analyze_archive_v0(&archive_dir);
+
+                if disp_count > 0 {
+                    entries.push(CacheEntryInfo {
+                        name: "uv-cache/archive-v0 (unreferenced)".to_string(),
+                        path: archive_dir.to_string_lossy().into_owned(),
+                        resource_class: CacheResourceClass::UlvoOwnedDisposable,
+                        logical_bytes: disp_logical,
+                        physical_bytes: disp_bytes,
+                        file_count: disp_count,
+                        active_references: 0,
+                        is_disposable: true,
+                        description: "Extracted wheel archives with zero active hardlinks; safe for reviewed cleanup".to_string(),
+                    });
+                    total_disposable += disp_bytes;
+                    total_physical += disp_bytes;
+                    total_logical += disp_logical;
+                }
+
+                if shared_count > 0 {
+                    entries.push(CacheEntryInfo {
+                        name: "uv-cache/archive-v0 (referenced)".to_string(),
+                        path: archive_dir.to_string_lossy().into_owned(),
+                        resource_class: CacheResourceClass::UlvoOwnedShared,
+                        logical_bytes: shared_logical,
+                        physical_bytes: shared_bytes,
+                        file_count: shared_count,
+                        active_references: 1,
+                        is_disposable: false,
+                        description: "Extracted wheel archives actively hardlinked into virtual environments; essential".to_string(),
+                    });
+                    total_physical += shared_bytes;
+                    total_logical += shared_logical;
+                }
+            }
+
+            for sub in &["wheels-v7", "sdists-v10", "simple-v26", "git-v1"] {
+                let sp = uv_cache.join(sub);
+                if sp.is_dir() {
+                    let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&sp);
+                    entries.push(CacheEntryInfo {
+                        name: format!("uv-cache/{sub}"),
+                        path: sp.to_string_lossy().into_owned(),
+                        resource_class: CacheResourceClass::UlvoOwnedDisposable,
+                        logical_bytes: log,
+                        physical_bytes: phys,
+                        file_count: count,
+                        active_references: 0,
+                        is_disposable: true,
+                        description: format!("Downloaded package wheels and index cache in {sub}"),
+                    });
+                    total_disposable += phys;
+                    total_physical += phys;
+                    total_logical += log;
+                }
+            }
+        }
+
+        // 2. Python shared packages (Essential, never disposable via cache clear)
+        if shared_pkgs.is_dir() {
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&shared_pkgs);
+            entries.push(CacheEntryInfo {
+                name: "python/shared".to_string(),
+                path: shared_pkgs.to_string_lossy().into_owned(),
+                resource_class: CacheResourceClass::UlvoOwnedShared,
+                logical_bytes: log,
+                physical_bytes: phys,
+                file_count: count,
+                active_references: 1,
+                is_disposable: false,
+                description: "Verified shared immutable packages pool (PyTorch, CUDA, etc.); essential".to_string(),
+            });
+            total_physical += phys;
+            total_logical += log;
+        }
+
+        // 3. Content-Addressable Store (Essential)
+        if cas_dir.is_dir() {
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&cas_dir);
+            entries.push(CacheEntryInfo {
+                name: "cas".to_string(),
+                path: cas_dir.to_string_lossy().into_owned(),
+                resource_class: CacheResourceClass::UlvoOwnedShared,
+                logical_bytes: log,
+                physical_bytes: phys,
+                file_count: count,
+                active_references: 1,
+                is_disposable: false,
+                description: "Content-addressed immutable artifact store; essential".to_string(),
+            });
+            total_physical += phys;
+            total_logical += log;
+        }
+
+        // 4. Cargo / Rust Registry (Disposable caches)
+        if cargo_registry.is_dir() {
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&cargo_registry);
+            entries.push(CacheEntryInfo {
+                name: "cargo/registry".to_string(),
+                path: cargo_registry.to_string_lossy().into_owned(),
+                resource_class: CacheResourceClass::UlvoOwnedDisposable,
+                logical_bytes: log,
+                physical_bytes: phys,
+                file_count: count,
+                active_references: 0,
+                is_disposable: true,
+                description: "Cargo crates.io index and downloaded .crate archives".to_string(),
+            });
+            total_disposable += phys;
+            total_physical += phys;
+            total_logical += log;
+        }
+
+        // 5. Scratch directory (Disposable temporary material)
+        if scratch_dir.is_dir() {
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&scratch_dir);
+            if count > 0 {
+                entries.push(CacheEntryInfo {
+                    name: "scratch".to_string(),
+                    path: scratch_dir.to_string_lossy().into_owned(),
+                    resource_class: CacheResourceClass::UlvoOwnedDisposable,
+                    logical_bytes: log,
+                    physical_bytes: phys,
+                    file_count: count,
+                    active_references: 0,
+                    is_disposable: true,
+                    description: "Temporary scratch files and staging material".to_string(),
+                });
+                total_disposable += phys;
+                total_physical += phys;
+                total_logical += log;
+            }
+        }
+
+        // 6. Active environments (Protected / ActiveEnvironment)
+        if envs_dir.is_dir() {
+            let (phys, log, count) = ulvo_adapters::calculate_directory_sizes(&envs_dir);
+            entries.push(CacheEntryInfo {
+                name: "environments".to_string(),
+                path: envs_dir.to_string_lossy().into_owned(),
+                resource_class: CacheResourceClass::ActiveEnvironment,
+                logical_bytes: log,
+                physical_bytes: phys,
+                file_count: count,
+                active_references: 1,
+                is_disposable: false,
+                description: "Materialized project virtual environments; protected from cache cleanup".to_string(),
+            });
+            total_physical += phys;
+            total_logical += log;
+        }
+
+        Ok(CacheListReport {
+            schema_version: 1,
+            vault_root: vr.to_string_lossy().into_owned(),
+            total_logical_bytes: total_logical,
+            total_physical_bytes: total_physical,
+            disposable_physical_bytes: total_disposable,
+            entries,
+        })
+    }
+
+    /// Analyzes archive-v0 splitting into (disp_bytes, disp_log, disp_files, shared_bytes, shared_log, shared_files).
+    fn analyze_archive_v0(&self, archive_dir: &Path) -> (u64, u64, usize, u64, u64, usize) {
+        let mut disp_bytes = 0u64;
+        let mut disp_log = 0u64;
+        let mut disp_files = 0usize;
+        let mut shared_bytes = 0u64;
+        let mut shared_log = 0u64;
+        let mut shared_files = 0usize;
+
+        if let Ok(entries) = fs::read_dir(archive_dir) {
+            for entry in entries.flatten() {
+                let ep = entry.path();
+                if !ep.is_dir() {
+                    continue;
+                }
+                let mut has_hardlink = false;
+                let mut dir_phys = 0u64;
+                let mut dir_log = 0u64;
+                let mut dir_count = 0usize;
+
+                let mut stack = vec![ep.clone()];
+                while let Some(cur) = stack.pop() {
+                    if let Ok(sub_entries) = fs::read_dir(&cur) {
+                        for se in sub_entries.flatten() {
+                            let sp = se.path();
+                            if sp.is_dir() {
+                                stack.push(sp);
+                            } else if sp.is_file() {
+                                dir_count += 1;
+                                if let Ok((_, info)) = query_file_identity_and_size(&sp) {
+                                    dir_log += info.logical_bytes;
+                                    dir_phys += info.allocated_bytes.unwrap_or(info.logical_bytes);
+                                    if info.link_count > 1 {
+                                        has_hardlink = true;
+                                    }
+                                } else if let Ok(m) = sp.metadata() {
+                                    dir_log += m.len();
+                                    dir_phys += m.len();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if has_hardlink {
+                    shared_bytes += dir_phys;
+                    shared_log += dir_log;
+                    shared_files += dir_count;
+                } else {
+                    disp_bytes += dir_phys;
+                    disp_log += dir_log;
+                    disp_files += dir_count;
+                }
+            }
+        }
+
+        (disp_bytes, disp_log, disp_files, shared_bytes, shared_log, shared_files)
+    }
+
+    /// Generates a reviewed CacheCleanupPlan. This is strictly a read-only preview operation.
+    pub fn create_cleanup_plan(&self, scope_all: bool) -> Result<CacheCleanupPlan, String> {
+        reject_links(&self.vault_root)?;
+        let vr = &self.vault_root;
+        let archive_dir = vr.join("packages").join("python").join("uv-cache").join("archive-v0");
+        let scratch_dir = vr.join("scratch");
+
+        let mut candidates = Vec::new();
+        let mut est_physical = 0u64;
+        let mut est_logical = 0u64;
+
+        // 1. Scan archive-v0 for candidate directories where 100% of files have link_count == 1
+        if archive_dir.is_dir() {
+            reject_links(&archive_dir)?;
+            if let Ok(entries) = fs::read_dir(&archive_dir) {
+                for entry in entries.flatten() {
+                    let ep = entry.path();
+                    if !ep.is_dir() || reject_links(&ep).is_err() {
+                        continue;
+                    }
+
+                    let mut all_link_count_one = true;
+                    let mut file_identities = Vec::new();
+                    let mut cand_logical = 0u64;
+                    let mut cand_physical = 0u64;
+                    let mut cand_file_count = 0usize;
+
+                    let mut stack = vec![ep.clone()];
+                    while let Some(cur) = stack.pop() {
+                        if reject_links(&cur).is_err() {
+                            all_link_count_one = false;
+                            break;
+                        }
+                        if let Ok(sub_entries) = fs::read_dir(&cur) {
+                            for se in sub_entries.flatten() {
+                                let sp = se.path();
+                                if reject_links(&sp).is_err() {
+                                    all_link_count_one = false;
+                                    break;
+                                }
+                                if sp.is_dir() {
+                                    stack.push(sp);
+                                } else if sp.is_file() {
+                                    cand_file_count += 1;
+                                    if let Ok((id, info)) = query_file_identity_and_size(&sp) {
+                                        cand_logical += info.logical_bytes;
+                                        cand_physical += info.allocated_bytes.unwrap_or(info.logical_bytes);
+                                        if info.link_count != 1 {
+                                            all_link_count_one = false;
+                                            break;
+                                        }
+                                        let rel = sp
+                                            .strip_prefix(&ep)
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|_| sp.to_string_lossy().into_owned());
+
+                                        file_identities.push(ExpectedFileIdentity {
+                                            relative_path: rel,
+                                            file_index: Some(id.file_index),
+                                            size_bytes: info.logical_bytes,
+                                            link_count: info.link_count,
+                                        });
+                                    } else {
+                                        all_link_count_one = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !all_link_count_one {
+                            break;
+                        }
+                    }
+
+                    if all_link_count_one && cand_file_count > 0 {
+                        let rel_cand = ep
+                            .strip_prefix(vr)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| ep.to_string_lossy().into_owned());
+
+                        est_physical += cand_physical;
+                        est_logical += cand_logical;
+
+                        candidates.push(CacheCleanupCandidate {
+                            relative_path: rel_cand,
+                            full_path: ep.to_string_lossy().into_owned(),
+                            category: "unreferenced_uv_archive".to_string(),
+                            ownership_proof: "ULVO-owned wheel extraction in archive-v0 with 0 external hardlinks".to_string(),
+                            logical_bytes: cand_logical,
+                            physical_bytes: cand_physical,
+                            file_count: cand_file_count,
+                            offline_impact: "Wheel will require PyPI re-download if requested offline in future environments".to_string(),
+                            expected_identities: file_identities,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. If scope_all, also check scratch directory
+        if scope_all && scratch_dir.is_dir() && reject_links(&scratch_dir).is_ok() {
+            if let Ok(entries) = fs::read_dir(&scratch_dir) {
+                for entry in entries.flatten() {
+                    let sp = entry.path();
+                    if sp.is_file() && reject_links(&sp).is_ok() {
+                        if let Ok((id, info)) = query_file_identity_and_size(&sp) {
+                            if info.link_count == 1 {
+                                est_physical += info.allocated_bytes.unwrap_or(info.logical_bytes);
+                                est_logical += info.logical_bytes;
+                                let rel = sp
+                                    .strip_prefix(vr)
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|_| sp.to_string_lossy().into_owned());
+
+                                candidates.push(CacheCleanupCandidate {
+                                    relative_path: rel.clone(),
+                                    full_path: sp.to_string_lossy().into_owned(),
+                                    category: "scratch_temporary_file".to_string(),
+                                    ownership_proof: "ULVO scratch temporary file with 0 external hardlinks".to_string(),
+                                    logical_bytes: info.logical_bytes,
+                                    physical_bytes: info.allocated_bytes.unwrap_or(info.logical_bytes),
+                                    file_count: 1,
+                                    offline_impact: "None (ephemeral scratch data)".to_string(),
+                                    expected_identities: vec![ExpectedFileIdentity {
+                                        relative_path: rel,
+                                        file_index: Some(id.file_index),
+                                        size_bytes: info.logical_bytes,
+                                        link_count: 1,
+                                    }],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let plan_id = format!("plan_cache_{}_{:x}", now, std::process::id() ^ (now as u32));
+        let expires_at = now + DEFAULT_PLAN_EXPIRATION_SECS;
+
+        let total_cands = candidates.len();
+        let plan = CacheCleanupPlan {
+            schema_version: 1,
+            plan_id: plan_id.clone(),
+            created_at_unix: now,
+            expires_at_unix: expires_at,
+            vault_root: vr.to_string_lossy().into_owned(),
+            target_scope: if scope_all { "All".to_string() } else { "Standard".to_string() },
+            candidates,
+            total_candidates: total_cands,
+            estimated_physical_bytes: est_physical,
+            estimated_logical_bytes: est_logical,
+            offline_impact_summary: "Packages in these archives will need to be re-downloaded from PyPI if installed offline in future environments.".to_string(),
+            required_permissions: "Write/Delete access to ULVO vault package cache directory".to_string(),
+            rollback_limitations: "Deleted cache files cannot be rolled back without re-downloading from PyPI or rebuild.".to_string(),
+        };
+
+        // Persist plan atomically to config_root/plans/<plan_id>.json
+        if !self.plans_dir.exists() {
+            fs::create_dir_all(&self.plans_dir).map_err(|e| format!("failed to create plans directory: {e}"))?;
+        }
+        reject_links(&self.plans_dir)?;
+        let plan_bytes = serde_json::to_vec_pretty(&plan).map_err(|e| format!("failed to serialize plan: {e}"))?;
+        let plan_file = self.plans_dir.join(format!("{plan_id}.json"));
+        write_atomic(&plan_file, &plan_bytes)?;
+
+        Ok(plan)
+    }
+
+    /// Retrieves an existing plan by ID.
+    pub fn get_plan(&self, plan_id: &str) -> Result<CacheCleanupPlan, String> {
+        if !Self::valid_id(plan_id, "plan_cache_") {
+            return Err(format!("invalid plan ID '{plan_id}'"));
+        }
+        reject_links(&self.plans_dir)?;
+        let plan_file = self.plans_dir.join(format!("{plan_id}.json"));
+        if !plan_file.is_file() {
+            return Err(format!("plan '{plan_id}' not found; generate a new plan with 'ulvo cache clear'"));
+        }
+        let data = bounded_read(&plan_file)?;
+        let plan = serde_json::from_str::<CacheCleanupPlan>(&data)
+            .map_err(|e| format!("failed to deserialize plan: {e}"))?;
+        Ok(plan)
+    }
+
+    /// Revalidates and applies an approved plan. Produces an auditable CleanupReceipt.
+    pub fn apply_cleanup_plan(&self, plan_id: &str) -> Result<CleanupReceipt, String> {
+        let started = Instant::now();
+        let plan = self.get_plan(plan_id)?;
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+
+        // 1. Check expiration
+        if now > plan.expires_at_unix {
+            return Err(format!(
+                "plan '{plan_id}' expired at {} (current time: {}); generate a fresh plan",
+                plan.expires_at_unix, now
+            ));
+        }
+
+        // 2. Vault root boundary check
+        let vr = self.vault_root.canonicalize().map_err(|e| format!("canonicalize vault root: {e}"))?;
+        let plan_vr = PathBuf::from(&plan.vault_root)
+            .canonicalize()
+            .map_err(|e| format!("canonicalize plan vault root: {e}"))?;
+        if vr != plan_vr {
+            return Err(format!(
+                "plan vault root '{}' does not match active vault '{}'",
+                plan_vr.display(),
+                vr.display()
+            ));
+        }
+
+        // 3. Measure drive space before
+        let disk_before = get_disk_free_bytes(&self.vault_root).ok();
+
+        let mut resources_removed = 0usize;
+        let mut resources_skipped = Vec::new();
+        let mut actual_physical_reclaimed = 0u64;
+
+        // 4. Acquire lock for cleanup execution
+        if !self.config_root.exists() {
+            fs::create_dir_all(&self.config_root).map_err(|e| e.to_string())?;
+        }
+        let _lock = EnvironmentFileLock::acquire(&self.config_root.join("cleanup.lock"), 3000)?;
+
+        // 5. Revalidate and execute each candidate
+        for cand in &plan.candidates {
+            let cand_path = PathBuf::from(&cand.full_path);
+
+            // Re-check path security
+            if !cand_path.exists() {
+                resources_skipped.push(SkippedResource {
+                    path: cand.relative_path.clone(),
+                    reason: "candidate path no longer exists".to_string(),
+                });
+                continue;
+            }
+            if reject_links(&cand_path).is_err() {
+                resources_skipped.push(SkippedResource {
+                    path: cand.relative_path.clone(),
+                    reason: "candidate contains reparse point or symlink".to_string(),
+                });
+                continue;
+            }
+            // Ensure path is strictly inside vault_root
+            if !cand_path.starts_with(&self.vault_root) {
+                resources_skipped.push(SkippedResource {
+                    path: cand.relative_path.clone(),
+                    reason: "path escapes authorized vault root".to_string(),
+                });
+                continue;
+            }
+
+            // Revalidate every expected file identity and link count
+            let mut candidate_valid = true;
+            let mut skip_reason = String::new();
+
+            for exp in &cand.expected_identities {
+                let file_path = if cand_path.is_dir() {
+                    cand_path.join(&exp.relative_path)
+                } else {
+                    cand_path.clone()
+                };
+
+                if !file_path.exists() {
+                    candidate_valid = false;
+                    skip_reason = format!("expected file '{}' is missing", exp.relative_path);
+                    break;
+                }
+
+                if let Ok((id, info)) = query_file_identity_and_size(&file_path) {
+                    // Critical check: if link_count changed (e.g. became > 1), REFUSE deletion!
+                    if info.link_count != 1 {
+                        candidate_valid = false;
+                        skip_reason = format!(
+                            "active hardlink detected for '{}' (link_count is now {})",
+                            exp.relative_path, info.link_count
+                        );
+                        break;
+                    }
+                    if let Some(exp_idx) = exp.file_index {
+                        if id.file_index != exp_idx {
+                            candidate_valid = false;
+                            skip_reason = format!("file index changed for '{}'", exp.relative_path);
+                            break;
+                        }
+                    }
+                    if info.logical_bytes != exp.size_bytes {
+                        candidate_valid = false;
+                        skip_reason = format!("file size changed for '{}'", exp.relative_path);
+                        break;
+                    }
+                } else {
+                    candidate_valid = false;
+                    skip_reason = format!("failed to inspect identity for '{}'", exp.relative_path);
+                    break;
+                }
+            }
+
+            if !candidate_valid {
+                resources_skipped.push(SkippedResource {
+                    path: cand.relative_path.clone(),
+                    reason: skip_reason,
+                });
+                continue;
+            }
+
+            // Safe removal of revalidated candidate
+            let remove_res = if cand_path.is_dir() {
+                fs::remove_dir_all(&cand_path)
+            } else {
+                fs::remove_file(&cand_path)
+            };
+
+            match remove_res {
+                Ok(_) => {
+                    resources_removed += 1;
+                    actual_physical_reclaimed += cand.physical_bytes;
+                }
+                Err(e) => {
+                    resources_skipped.push(SkippedResource {
+                        path: cand.relative_path.clone(),
+                        reason: format!("removal failed (possible file lock or access denied): {e}"),
+                    });
+                }
+            }
+        }
+
+        // 6. Measure drive space after
+        let disk_after = get_disk_free_bytes(&self.vault_root).ok();
+        let volume_delta = match (disk_before, disk_after) {
+            (Some(b), Some(a)) => Some(a as i64 - b as i64),
+            _ => None,
+        };
+
+        let completed_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let op_id = format!("op_cleanup_{}_{:x}", completed_now, std::process::id() ^ (completed_now as u32));
+
+        let exit_status = if resources_skipped.is_empty() {
+            "SUCCESS".to_string()
+        } else if resources_removed > 0 {
+            "PARTIAL".to_string()
+        } else {
+            "REFUSED".to_string()
+        };
+
+        let receipt = CleanupReceipt {
+            schema_version: 1,
+            operation_id: op_id.clone(),
+            plan_id: plan_id.to_string(),
+            started_at_unix: now,
+            completed_at_unix: completed_now,
+            duration_ms: started.elapsed().as_millis() as u64,
+            resources_selected: plan.total_candidates,
+            resources_removed,
+            resources_skipped,
+            estimated_physical_bytes: plan.estimated_physical_bytes,
+            actual_physical_bytes_reclaimed: actual_physical_reclaimed,
+            volume_free_bytes_before: disk_before,
+            volume_free_bytes_after: disk_after,
+            volume_free_bytes_delta: volume_delta,
+            remaining_candidates_count: plan.total_candidates.saturating_sub(resources_removed),
+            exit_status,
+        };
+
+        // Persist receipt to config_root/receipts/<op_id>.json
+        if !self.receipts_dir.exists() {
+            fs::create_dir_all(&self.receipts_dir).map_err(|e| e.to_string())?;
+        }
+        reject_links(&self.receipts_dir)?;
+        let receipt_bytes = serde_json::to_vec_pretty(&receipt)
+            .map_err(|e| format!("failed to serialize receipt: {e}"))?;
+        let receipt_file = self.receipts_dir.join(format!("{op_id}.json"));
+        write_atomic(&receipt_file, &receipt_bytes)?;
+
+        // Remove the consumed plan so it cannot be re-applied
+        let plan_file = self.plans_dir.join(format!("{plan_id}.json"));
+        if plan_file.is_file() {
+            let _ = fs::remove_file(plan_file);
+        }
+
+        // Record in DiagnosticStore
+        let diag_store = crate::diagnostics::DiagnosticStore::new(self.config_root.clone());
+        let msg = format!(
+            "Cleanup plan {plan_id} applied: removed {resources_removed}/{} candidates; reclaimed {actual_physical_reclaimed} physical bytes",
+            plan.total_candidates
+        );
+        let _ = diag_store.record("cache_cleanup", &receipt.exit_status, &msg);
+
+        Ok(receipt)
+    }
+
+    /// Retrieves an existing cleanup receipt by operation ID.
+    pub fn get_receipt(&self, op_id: &str) -> Result<CleanupReceipt, String> {
+        if !Self::valid_id(op_id, "op_cleanup_") {
+            return Err(format!("invalid operation ID '{op_id}'"));
+        }
+        reject_links(&self.receipts_dir)?;
+        let receipt_file = self.receipts_dir.join(format!("{op_id}.json"));
+        if !receipt_file.is_file() {
+            return Err(format!("receipt '{op_id}' not found"));
+        }
+        let data = bounded_read(&receipt_file)?;
+        let receipt = serde_json::from_str::<CleanupReceipt>(&data)
+            .map_err(|e| format!("failed to deserialize receipt: {e}"))?;
+        Ok(receipt)
+    }
+
+    /// Lists all persisted cleanup receipts.
+    pub fn list_receipts(&self) -> Result<Vec<CleanupReceipt>, String> {
+        let mut receipts = Vec::new();
+        if !self.receipts_dir.is_dir() {
+            return Ok(receipts);
+        }
+        reject_links(&self.receipts_dir)?;
+        if let Ok(entries) = fs::read_dir(&self.receipts_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                if p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && Self::valid_id(stem, "op_cleanup_")
+                    && reject_links(&p).is_ok()
+                {
+                    if let Ok(data) = bounded_read(&p) {
+                        if let Ok(r) = serde_json::from_str::<CleanupReceipt>(&data) {
+                            receipts.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        receipts.sort_by_key(|r| std::cmp::Reverse(r.completed_at_unix));
+        Ok(receipts)
+    }
+
+    fn valid_id(id: &str, prefix: &str) -> bool {
+        id.starts_with(prefix)
+            && id.len() <= 120
+            && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_ids() {
+        assert!(CacheGovernanceService::valid_id("plan_cache_123_abc", "plan_cache_"));
+        assert!(CacheGovernanceService::valid_id("op_cleanup_123_abc", "op_cleanup_"));
+        assert!(!CacheGovernanceService::valid_id("../escape", "plan_cache_"));
+        assert!(!CacheGovernanceService::valid_id("plan_cache_123/evil", "plan_cache_"));
+    }
+}

@@ -10,6 +10,9 @@ __pycache__/
 
 # Workstation-specific bootstrap selection (absolute private vault path)
 /config/preferences.json
+/config/logs/
+/config/plans/
+/config/receipts/
 
 # Windows build artifacts
 /.cargo-local-windows/

@@ -421,6 +421,106 @@ pub struct PackageCacheGcReport {
     pub reclaimed_packages: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CacheResourceClass {
+    UlvoOwnedDisposable,
+    UlvoOwnedShared,
+    ActiveEnvironment,
+    ExternalPackageManager,
+    BuildIntermediate,
+    LogsAndDiagnostics,
+    RecoveryAndRollback,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheEntryInfo {
+    pub name: String,
+    pub path: String,
+    pub resource_class: CacheResourceClass,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub file_count: usize,
+    pub active_references: usize,
+    pub is_disposable: bool,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheListReport {
+    pub schema_version: u32,
+    pub vault_root: String,
+    pub total_logical_bytes: u64,
+    pub total_physical_bytes: u64,
+    pub disposable_physical_bytes: u64,
+    pub entries: Vec<CacheEntryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpectedFileIdentity {
+    pub relative_path: String,
+    pub file_index: Option<u64>,
+    pub size_bytes: u64,
+    pub link_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheCleanupCandidate {
+    pub relative_path: String,
+    pub full_path: String,
+    pub category: String,
+    pub ownership_proof: String,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub file_count: usize,
+    pub offline_impact: String,
+    pub expected_identities: Vec<ExpectedFileIdentity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheCleanupPlan {
+    pub schema_version: u32,
+    pub plan_id: String,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub vault_root: String,
+    pub target_scope: String,
+    pub candidates: Vec<CacheCleanupCandidate>,
+    pub total_candidates: usize,
+    pub estimated_physical_bytes: u64,
+    pub estimated_logical_bytes: u64,
+    pub offline_impact_summary: String,
+    pub required_permissions: String,
+    pub rollback_limitations: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkippedResource {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupReceipt {
+    pub schema_version: u32,
+    pub operation_id: String,
+    pub plan_id: String,
+    pub started_at_unix: u64,
+    pub completed_at_unix: u64,
+    pub duration_ms: u64,
+    pub resources_selected: usize,
+    pub resources_removed: usize,
+    pub resources_skipped: Vec<SkippedResource>,
+    pub estimated_physical_bytes: u64,
+    pub actual_physical_bytes_reclaimed: u64,
+    pub volume_free_bytes_before: Option<u64>,
+    pub volume_free_bytes_after: Option<u64>,
+    pub volume_free_bytes_delta: Option<i64>,
+    pub remaining_candidates_count: usize,
+    pub exit_status: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
