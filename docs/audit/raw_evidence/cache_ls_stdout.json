@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "vault_root": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault",
+  "total_logical_bytes": 67228858632,
+  "total_physical_bytes": 41277946432,
+  "disposable_physical_bytes": 4973524112,
+  "entries": [
+    {
+      "name": "uv-cache/archive-v0 (unreferenced)",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache\\archive-v0",
+      "resource_class": "ULVO_OWNED_DISPOSABLE",
+      "logical_bytes": 4864016444,
+      "physical_bytes": 4973378728,
+      "file_count": 50550,
+      "active_references": 0,
+      "is_disposable": true,
+      "description": "Extracted wheel archives with zero active hardlinks; safe for reviewed cleanup"
+    },
+    {
+      "name": "uv-cache/archive-v0 (referenced)",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache\\archive-v0",
+      "resource_class": "ULVO_OWNED_SHARED",
+      "logical_bytes": 12619216398,
+      "physical_bytes": 12779657312,
+      "file_count": 81228,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Extracted wheel archives actively hardlinked into virtual environments; essential"
+    },
+    {
+      "name": "uv-cache/wheels-v7",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache\\wheels-v7",
+      "resource_class": "ULVO_OWNED_SHARED",
+      "logical_bytes": 486516,
+      "physical_bytes": 2219720,
+      "file_count": 1130,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Downloaded package archives and index cache in wheels-v7 (essential for offline reproducibility)"
+    },
+    {
+      "name": "uv-cache/sdists-v10",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache\\sdists-v10",
+      "resource_class": "ULVO_OWNED_SHARED",
+      "logical_bytes": 59437368,
+      "physical_bytes": 66030384,
+      "file_count": 3252,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Downloaded package archives and index cache in sdists-v10 (essential for offline reproducibility)"
+    },
+    {
+      "name": "uv-cache/simple-v26",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache\\simple-v26",
+      "resource_class": "ULVO_OWNED_SHARED",
+      "logical_bytes": 55612532,
+      "physical_bytes": 56070144,
+      "file_count": 495,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Downloaded package archives and index cache in simple-v26 (essential for offline reproducibility)"
+    },
+    {
+      "name": "uv-cache/git-v1",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache\\git-v1",
+      "resource_class": "ULVO_OWNED_SHARED",
+      "logical_bytes": 25977336,
+      "physical_bytes": 16574360,
+      "file_count": 94,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Downloaded package archives and index cache in git-v1 (essential for offline reproducibility)"
+    },
+    {
+      "name": "python/shared",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\shared",
+      "resource_class": "ULVO_OWNED_SHARED",
+      "logical_bytes": 4844578772,
+      "physical_bytes": 4886182304,
+      "file_count": 17714,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Verified shared immutable packages pool (PyTorch, CUDA, etc.); essential"
+    },
+    {
+      "name": "cas",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\packages\\cas",
+      "resource_class": "ULVO_OWNED_SHARED",
+      "logical_bytes": 222,
+      "physical_bytes": 224,
+      "file_count": 2,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Content-addressed immutable artifact store; essential"
+    },
+    {
+      "name": "cargo/registry",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\runtimes\\rust\\cargo\\registry",
+      "resource_class": "EXTERNAL_PACKAGE_MANAGER",
+      "logical_bytes": 347276980,
+      "physical_bytes": 368135232,
+      "file_count": 12058,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Cargo crates.io index and downloaded .crate archives (managed by Cargo)"
+    },
+    {
+      "name": "scratch",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\scratch",
+      "resource_class": "ULVO_OWNED_DISPOSABLE",
+      "logical_bytes": 140602,
+      "physical_bytes": 145384,
+      "file_count": 10,
+      "active_references": 0,
+      "is_disposable": true,
+      "description": "Temporary scratch files and staging material"
+    },
+    {
+      "name": "environments",
+      "path": "\\\\?\\E:\\Workspace\\Active\\ULVO\\vault\\environments",
+      "resource_class": "ACTIVE_ENVIRONMENT",
+      "logical_bytes": 44412115462,
+      "physical_bytes": 18129552640,
+      "file_count": 217451,
+      "active_references": 1,
+      "is_disposable": false,
+      "description": "Materialized project virtual environments; protected from cache cleanup"
+    }
+  ]
+}

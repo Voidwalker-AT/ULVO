@@ -1,0 +1,2 @@
+PyTorch 2.6.0+cu124 | CUDA: True | Device: NVIDIA GeForce RTX 2050
+Tensor op test: True
