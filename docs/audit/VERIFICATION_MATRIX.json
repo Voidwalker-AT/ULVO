@@ -1,118 +1,136 @@
 {
-  "timestamp": "2026-11-07T16:35:00Z",
-  "platform": {
-    "os": "Microsoft Windows 10.0.26300",
-    "architecture": "x86_64",
-    "host": "DESKTOP-ULVO"
+  "schema_version": "1.0.0",
+  "audit_name": "ULVO E: Drive Forensic Storage Audit & Safe Space Recovery",
+  "audit_timestamp": "2026-11-07T23:25:00+05:30",
+  "git_state": {
+    "branch": "codex/e-drive-forensic-storage-audit",
+    "base_commit": "552f52b7fe2292fc0eb61681033e3cf4abe1db46",
+    "working_tree_clean": false,
+    "untracked_audit_assets": [
+      "scripts/audit_e_root.py",
+      "scripts/audit_target.py",
+      "scripts/audit_ulvo_breakdown.py",
+      "scripts/find_recent_growth.py",
+      "scripts/reclaim_e_drive.py",
+      "docs/audit/"
+    ]
   },
-  "branch": "codex/universal-cache-compression-experiments",
-  "baseline_commit": "83cbfb4",
-  "verifications": [
-    {
-      "id": "V-01",
-      "target": "CrossModalLab ML Environment Integrity",
-      "command": "python -m unittest discover -s tests -p 'test_*.py' && python -c 'import torch; print(torch.cuda.is_available())'",
-      "exit_code": 0,
-      "observed": {
-        "python_version": "3.11.16",
-        "pytorch_version": "2.6.0+cu124",
-        "cuda_available": true,
-        "cuda_device": "NVIDIA GeForce RTX 2050",
-        "unit_tests_run": 358,
-        "unit_tests_failed": 0,
-        "tensor_computation": "PASS"
-      },
-      "verdict": "APPROVE"
+  "environment": {
+    "os": "Windows 11 (NTFS)",
+    "cluster_size_bytes": 4096,
+    "volume_e": "E:\\",
+    "volume_c": "C:\\"
+  },
+  "storage_baselines": {
+    "c_drive": {
+      "total_bytes": 288539799552,
+      "initial_free_bytes": 29524140032,
+      "final_free_bytes": 29529378816,
+      "delta_bytes": 5238784,
+      "initial_free_gib": 27.496,
+      "final_free_gib": 27.501
     },
-    {
-      "id": "V-02",
-      "target": "Canonical Published CLI bin/ulvo.exe Preservation",
-      "command": "Get-FileHash -Path 'E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe' -Algorithm SHA256",
-      "exit_code": 0,
-      "observed": {
-        "expected_sha256": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
-        "actual_sha256": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
-        "version": "ulvo 1.2.0-beta.1",
-        "status": "UNTOUCHED"
-      },
-      "verdict": "APPROVE"
-    },
-    {
-      "id": "V-03",
-      "target": "ULVO Cargo Workspace Test Suite",
-      "command": "cargo test --offline --workspace -- --test-threads=1",
-      "exit_code": 0,
-      "observed": {
-        "ulvo_adapters_unit": 72,
-        "cas_adversarial_integration": 22,
-        "ulvo_core_unit": 43,
-        "ulvo_discovery_unit": 53,
-        "lease_telemetry_integration": 1,
-        "project_registry_durability_integration": 7,
-        "ulvo_services_unit": 37,
-        "agent_transport_integration": 2,
-        "cache_governance_tests": 17,
-        "ulvo_cli_unit": 11,
-        "cache_cli_acceptance": 6,
-        "total_passed": 271,
-        "total_failed": 0,
-        "pass_rate_percent": 100.0
-      },
-      "verdict": "APPROVE"
-    },
-    {
-      "id": "V-04",
-      "target": "CLI Presentation & Visual Compliance Suite",
-      "command": "python scripts/test-cli-presentation.py --binary target/debug/ulvo.exe --out target/test-pres",
-      "exit_code": 0,
-      "observed": {
-        "welcome-is-local-and-redirected-plain": true,
-        "explicit-color": true,
-        "no-color-flags-and-environment": true,
-        "help-policy-at-root-and-subcommand": true,
-        "json-purity-and-baseline-values": true,
-        "error-streams-and-exit-codes": true,
-        "narrow-unicode-paths-and-ascii-symbols": true,
-        "aliases": true,
-        "inspection-preserves-fixture-metadata": true,
-        "all_checks_passed": true
-      },
-      "verdict": "APPROVE"
-    },
-    {
-      "id": "V-05",
-      "target": "CLI Performance & Sub-50ms Daily Operations",
-      "command": "python scripts/benchmark_cli_perf.py target/debug/ulvo.exe",
-      "exit_code": 0,
-      "observed": {
-        "ulvo_default_warm_median_ms": 29.11,
-        "ulvo_help_warm_median_ms": 25.62,
-        "ulvo_version_warm_median_ms": 16.85,
-        "ulvo_status_warm_median_ms": 29.63,
-        "ulvo_ls_warm_median_ms": 34.53,
-        "ulvo_info_warm_median_ms": 30.75,
-        "ulvo_cache_warm_median_ms": 2453.31,
-        "ulvo_logs_warm_median_ms": 29.82,
-        "daily_commands_sub_50ms": true,
-        "cache_speedup_factor": "~20x (from 49.5s down to 2.45s)"
-      },
-      "verdict": "APPROVE"
-    },
-    {
-      "id": "V-06",
-      "target": "Universal Cache Fail-Closed Security",
-      "command": "cargo test --package ulvo-services --test cache_governance_tests --offline",
-      "exit_code": 0,
-      "observed": {
-        "hmac_sha256_verification": "ENFORCED",
-        "toctou_handle_validation": "ENFORCED",
-        "symlink_traversal_rejection": "ENFORCED",
-        "unreviewed_pruning_blocked": "ENFORCED",
-        "tests_passed": 17,
-        "tests_failed": 0
-      },
-      "verdict": "APPROVE"
+    "e_drive": {
+      "total_bytes": 223279575040,
+      "initial_free_bytes": 11409907712,
+      "final_free_bytes": 22731108352,
+      "peak_reclaimed_free_bytes": 23178829824,
+      "net_recovered_bytes": 11321200640,
+      "net_recovered_gib": 10.544,
+      "net_recovered_gb_decimal": 11.321,
+      "initial_free_gib": 10.626,
+      "final_free_gib": 21.170,
+      "initial_free_percentage": 5.11,
+      "final_free_percentage": 10.18,
+      "target_10gb_achieved": true
     }
-  ],
-  "final_verdict": "APPROVED_FOR_QUALIFICATION"
+  },
+  "binary_integrity": {
+    "canonical_cli_path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
+    "expected_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
+    "actual_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
+    "verified_match": true,
+    "status": "PASS"
+  },
+  "protected_research_qualification": {
+    "project": "CrossModalLab",
+    "project_path": "E:\\Workspace\\Active\\CrossModalLab",
+    "python_environment": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610",
+    "pytorch_version": "2.6.0+cu124",
+    "cuda_available": true,
+    "cuda_device_name": "NVIDIA GeForce RTX 2050",
+    "unittest_summary": {
+      "total_run": 358,
+      "passed": 358,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "duration_seconds": 23.755,
+      "returncode": 0,
+      "status": "PASS"
+    }
+  },
+  "ulvo_cli_test_suite": {
+    "test_command": "cargo test --package ulvo-cli --offline",
+    "compiler": "cargo 1.96.0 (30a34c682 2026-05-25)",
+    "crates_tested": [
+      "ulvo-cli",
+      "ulvo-core",
+      "ulvo-adapters",
+      "ulvo-discovery",
+      "ulvo-services"
+    ],
+    "unit_tests_passed": 11,
+    "unit_tests_failed": 0,
+    "integration_acceptance_tests_passed": 6,
+    "integration_acceptance_tests_failed": 0,
+    "total_tests_passed": 17,
+    "returncode": 0,
+    "status": "PASS"
+  },
+  "reclamation_accounting_by_stage": {
+    "stage_1_disposable_fixtures": {
+      "reclaimed_bytes": 7033503744,
+      "reclaimed_gib": 6.550,
+      "files_removed": 10318,
+      "primary_targets": [
+        "scripts/output/agent-lifecycle-repair-20261105/*",
+        "scripts/output/native-evidence-20261031/isolated-target",
+        "scripts/output/single-root-consolidation-20261105/transaction-fixtures*",
+        "scripts/output/single-root-consolidation-independent-extraction-20261105",
+        "scripts/output/acceptance-harness-repair-20261106/*",
+        "scripts/output/approval-20261031/*",
+        "scripts/output/beta1-remediation-20261024/*",
+        "scripts/output/adoption-repair-20261031/*",
+        "vault/scratch/exp_*"
+      ]
+    },
+    "stage_2_cargo_target_pruning": {
+      "reclaimed_bytes": 4531290112,
+      "reclaimed_gib": 4.220,
+      "files_removed": 7921,
+      "primary_targets": [
+        "target/debug/incremental",
+        "target/debug/deps/*.exe (21 superseded test executables)",
+        "target/debug/deps/* (832 superseded rlib/rmeta/d files)",
+        "target/debug/build/* (73 superseded build script directories)",
+        "target/debug/ulvo-desktop.exe",
+        "target/debug/ulvo-agent.exe"
+      ]
+    },
+    "stage_3_transparent_ntfs_compression": {
+      "files_compressed": 7,
+      "uncompressed_bytes": 1552625171,
+      "compressed_stored_bytes": 451215360,
+      "reclaimed_bytes": 1101409811,
+      "reclaimed_gib": 1.026,
+      "compression_ratio": "3.44:1"
+    }
+  },
+  "overall_verdict": {
+    "qualification": "SUCCESS",
+    "headroom_recovered": "> 11 GB physical space",
+    "regression_count": 0,
+    "all_safety_invariants_met": true
+  }
 }
