@@ -31,7 +31,7 @@ from scripts.vscode_mode_manager import (
 )
 
 def get_live_extension_list():
-    reg_val = get_registry_vscode_extensions()
+    reg_val, _ = get_registry_vscode_extensions()
     env = os.environ.copy()
     if reg_val:
         env['VSCODE_EXTENSIONS'] = reg_val
@@ -48,7 +48,7 @@ def test_transitions():
     print(" [TEST 1] Transition FULL -> LITE")
     print("================================================================================")
     assert set_lite_mode() == 0, "set_lite_mode failed"
-    reg = get_registry_vscode_extensions()
+    reg, _ = get_registry_vscode_extensions()
     assert reg == LITE_EXTENSIONS_DIR, f"Registry mismatch: {reg}"
     exts_lite = get_live_extension_list()
     assert len(exts_lite) == 0, f"Expected 0 extensions in lite, got {len(exts_lite)}"
@@ -58,7 +58,7 @@ def test_transitions():
     print(" [TEST 2] Idempotence Test: Repeated LITE call")
     print("================================================================================")
     assert set_lite_mode() == 0, "Repeated set_lite_mode failed"
-    reg = get_registry_vscode_extensions()
+    reg, _ = get_registry_vscode_extensions()
     assert reg == LITE_EXTENSIONS_DIR, f"Registry mismatch on repeat: {reg}"
     exts_lite_repeat = get_live_extension_list()
     assert len(exts_lite_repeat) == 0, f"Expected 0 extensions on repeat, got {len(exts_lite_repeat)}"
@@ -68,7 +68,7 @@ def test_transitions():
     print(" [TEST 3] Transition LITE -> FULL")
     print("================================================================================")
     assert set_full_mode() == 0, "set_full_mode failed"
-    reg = get_registry_vscode_extensions()
+    reg, _ = get_registry_vscode_extensions()
     assert reg is None, f"Registry should be None (restored default), got {reg}"
     exts_full = get_live_extension_list()
     assert len(exts_full) == 45, f"Expected 45 extensions in full, got {len(exts_full)}"
@@ -78,7 +78,7 @@ def test_transitions():
     print(" [TEST 4] Idempotence Test: Repeated FULL call")
     print("================================================================================")
     assert set_full_mode() == 0, "Repeated set_full_mode failed"
-    reg = get_registry_vscode_extensions()
+    reg, _ = get_registry_vscode_extensions()
     assert reg is None, f"Registry mismatch on repeat: {reg}"
     exts_full_repeat = get_live_extension_list()
     assert len(exts_full_repeat) == 45, f"Expected 45 extensions on repeat, got {len(exts_full_repeat)}"

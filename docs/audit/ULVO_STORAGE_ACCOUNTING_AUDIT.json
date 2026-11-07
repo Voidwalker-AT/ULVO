@@ -1,14 +1,14 @@
 {
-  "timestamp": "2026-11-07T18:55:45Z",
+  "timestamp": "2026-11-07T19:15:47Z",
   "base_dir": "E:\\Workspace\\Active\\ULVO",
-  "elapsed_seconds": 17.549328565597534,
+  "elapsed_seconds": 16.900533437728882,
   "summary": {
-    "total_files": 465841,
-    "total_unique_inodes": 266545,
-    "total_logical_bytes": 31921325581,
-    "total_recursive_alloc_bytes": 76525960737,
-    "total_unique_alloc_bytes": 31482240545,
-    "efficiency_ratio": 1.0139470707420706,
+    "total_files": 460207,
+    "total_unique_inodes": 260923,
+    "total_logical_bytes": 29474675536,
+    "total_recursive_alloc_bytes": 73675276761,
+    "total_unique_alloc_bytes": 28751413721,
+    "efficiency_ratio": 1.025155695717033,
     "error_count": 0
   },
   "categories": {
@@ -78,17 +78,17 @@
       "reclaimable_inodes_count": 52562
     },
     "vault_scratch": {
-      "file_count": 11,
-      "unique_inodes_count": 11,
-      "logical_bytes": 146156,
-      "recursive_alloc_bytes": 184320,
-      "internal_unique_alloc_bytes": 184320,
-      "exclusive_alloc_bytes": 184320,
+      "file_count": 37,
+      "unique_inodes_count": 37,
+      "logical_bytes": 12201324,
+      "recursive_alloc_bytes": 7462912,
+      "internal_unique_alloc_bytes": 7462912,
+      "exclusive_alloc_bytes": 7462912,
       "shared_alloc_bytes": 0,
-      "reclaimable_alloc_bytes": 184320,
-      "exclusive_inodes_count": 11,
+      "reclaimable_alloc_bytes": 7462912,
+      "exclusive_inodes_count": 37,
       "shared_inodes_count": 0,
-      "reclaimable_inodes_count": 11
+      "reclaimable_inodes_count": 37
     },
     "vault_bin_config": {
       "file_count": 3,
@@ -104,17 +104,17 @@
       "reclaimable_inodes_count": 3
     },
     "repo_target": {
-      "file_count": 9425,
-      "unique_inodes_count": 9366,
-      "logical_bytes": 4357267601,
-      "recursive_alloc_bytes": 4387086336,
-      "internal_unique_alloc_bytes": 4039823360,
-      "exclusive_alloc_bytes": 4039823360,
+      "file_count": 3709,
+      "unique_inodes_count": 3662,
+      "logical_bytes": 1778562243,
+      "recursive_alloc_bytes": 1790373888,
+      "internal_unique_alloc_bytes": 1562886144,
+      "exclusive_alloc_bytes": 1562886144,
       "shared_alloc_bytes": 0,
-      "reclaimable_alloc_bytes": 4039823360,
-      "exclusive_inodes_count": 9366,
+      "reclaimable_alloc_bytes": 1562886144,
+      "exclusive_inodes_count": 3662,
       "shared_inodes_count": 0,
-      "reclaimable_inodes_count": 9366
+      "reclaimable_inodes_count": 3662
     },
     "repo_src_docs_bin": {
       "file_count": 0,
@@ -130,43 +130,43 @@
       "reclaimable_inodes_count": 0
     },
     "repo_scripts": {
-      "file_count": 10755,
-      "unique_inodes_count": 10735,
-      "logical_bytes": 2141600386,
-      "recursive_alloc_bytes": 1067581440,
-      "internal_unique_alloc_bytes": 1067417600,
-      "exclusive_alloc_bytes": 1067417600,
+      "file_count": 10759,
+      "unique_inodes_count": 10739,
+      "logical_bytes": 2141632646,
+      "recursive_alloc_bytes": 806185820,
+      "internal_unique_alloc_bytes": 806103900,
+      "exclusive_alloc_bytes": 806103900,
       "shared_alloc_bytes": 0,
-      "reclaimable_alloc_bytes": 1067417600,
-      "exclusive_inodes_count": 10735,
+      "reclaimable_alloc_bytes": 806103900,
+      "exclusive_inodes_count": 10739,
       "shared_inodes_count": 0,
-      "reclaimable_inodes_count": 10735
+      "reclaimable_inodes_count": 10739
     },
     "repo_docs": {
-      "file_count": 312,
-      "unique_inodes_count": 312,
-      "logical_bytes": 4420296,
-      "recursive_alloc_bytes": 2661921,
-      "internal_unique_alloc_bytes": 2661921,
-      "exclusive_alloc_bytes": 2661921,
+      "file_count": 318,
+      "unique_inodes_count": 318,
+      "logical_bytes": 4477300,
+      "recursive_alloc_bytes": 2537085,
+      "internal_unique_alloc_bytes": 2537085,
+      "exclusive_alloc_bytes": 2537085,
       "shared_alloc_bytes": 0,
-      "reclaimable_alloc_bytes": 2661921,
-      "exclusive_inodes_count": 312,
+      "reclaimable_alloc_bytes": 2537085,
+      "exclusive_inodes_count": 318,
       "shared_inodes_count": 0,
-      "reclaimable_inodes_count": 312
+      "reclaimable_inodes_count": 318
     },
     "repo_git": {
-      "file_count": 203,
-      "unique_inodes_count": 203,
-      "logical_bytes": 3117119,
-      "recursive_alloc_bytes": 3661824,
-      "internal_unique_alloc_bytes": 3661824,
-      "exclusive_alloc_bytes": 3661824,
+      "file_count": 249,
+      "unique_inodes_count": 249,
+      "logical_bytes": 3277068,
+      "recursive_alloc_bytes": 3932160,
+      "internal_unique_alloc_bytes": 3932160,
+      "exclusive_alloc_bytes": 3932160,
       "shared_alloc_bytes": 0,
-      "reclaimable_alloc_bytes": 3661824,
-      "exclusive_inodes_count": 203,
+      "reclaimable_alloc_bytes": 3932160,
+      "exclusive_inodes_count": 249,
       "shared_inodes_count": 0,
-      "reclaimable_inodes_count": 203
+      "reclaimable_inodes_count": 249
     }
   },
   "errors": []

@@ -1,0 +1,76 @@
+{
+  "experiment_a_uv": {
+    "status": "PASS",
+    "package_count": 5,
+    "package_store_alloc_bytes": 3000000,
+    "copy_materialization": {
+      "alloc_bytes": 3000000,
+      "time_seconds": 0.006684303283691406,
+      "additional_physical_bytes": 3000000
+    },
+    "hardlink_materialization": {
+      "alloc_bytes": 3000000,
+      "time_seconds": 0.0006561279296875,
+      "additional_physical_bytes": 0,
+      "speedup_ratio": 10.1875
+    },
+    "isolation_enforcement": {
+      "read_only_protection_effective": true,
+      "store_hash_preserved": true
+    }
+  },
+  "experiment_b_npm": {
+    "status": "PASS",
+    "initial_cache_alloc_bytes": 1200000,
+    "pruned_orphans_count": 2,
+    "pruned_bytes": 240000,
+    "globals_preserved": true,
+    "globals_alloc_bytes": 48
+  },
+  "experiment_c_cargo": {
+    "status": "PASS",
+    "debug_profile_alloc_bytes": 99614720,
+    "release_profile_alloc_bytes": 10485760,
+    "targeted_pdb_incremental_reclaimed": 73400320,
+    "release_binary_preserved": true
+  },
+  "experiment_d_ntfs": {
+    "source_code.json": {
+      "logical_bytes": 400015,
+      "pre_alloc_bytes": 400015,
+      "post_alloc_bytes": 28672,
+      "saved_bytes": 371343,
+      "ratio": 13.951416015625,
+      "compression_time_seconds": 0.03032064437866211,
+      "read_latency_seconds": 0.0001544952392578125,
+      "bitwise_match": true
+    },
+    "audit_log.jsonl": {
+      "logical_bytes": 3400000,
+      "pre_alloc_bytes": 3400000,
+      "post_alloc_bytes": 425984,
+      "saved_bytes": 2974016,
+      "ratio": 7.9815204326923075,
+      "compression_time_seconds": 0.031584739685058594,
+      "read_latency_seconds": 0.0007941722869873047,
+      "bitwise_match": true
+    },
+    "binary_code.dll": {
+      "logical_bytes": 1048576,
+      "pre_alloc_bytes": 1048576,
+      "post_alloc_bytes": 524288,
+      "saved_bytes": 524288,
+      "ratio": 2.0,
+      "compression_time_seconds": 0.018720626831054688,
+      "read_latency_seconds": 0.000152587890625,
+      "bitwise_match": true
+    }
+  },
+  "experiment_e_abi": {
+    "status": "PASS",
+    "key_cuda": "c6565b0b70665a5f",
+    "key_cpu": "0dbd4a056a092926",
+    "abi_collision_detected": false,
+    "isolation_guaranteed": true
+  }
+}

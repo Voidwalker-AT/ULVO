@@ -1,104 +1,162 @@
 #!/usr/bin/env python3
 """
-ULVO Private Evidence Packaging Engine
-Packages audit reports, verification matrices, and scripts into a verifiable evidence ZIP
-and generates cryptographic SHA-256 manifests.
+ULVO Permanent Evidence Export & Verification Packaging Engine
+Generates an immutable, self-contained evidence ZIP with cryptographic SHA-256 manifest
+adhering strictly to Team Operational Rules & Engineering Governance (Part 3).
 """
 
 import os
 import sys
+import json
+import time
 import zipfile
 import hashlib
-import time
+import subprocess
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-def compute_sha256(path):
+ROOT = r'E:\Workspace\Active\ULVO'
+EXPORT_DIR = os.path.join(ROOT, 'docs', 'audit')
+ARCHIVE_NAME = 'ULVO_Integrated_Ecosystem_VSCode_Dormancy_Evidence_20261108.zip'
+ARCHIVE_PATH = os.path.join(EXPORT_DIR, ARCHIVE_NAME)
+
+FILES_TO_PACKAGE = [
+    # Deliverables
+    ('docs/audit/INTEGRATED_ECOSYSTEM_ARCHITECTURE.md', 'INTEGRATED_ECOSYSTEM_ARCHITECTURE.md'),
+    ('docs/audit/RESOURCE_CONSUMER_MATRIX.csv', 'RESOURCE_CONSUMER_MATRIX.csv'),
+    ('docs/audit/PACKAGE_MANAGER_INTEGRATION.md', 'PACKAGE_MANAGER_INTEGRATION.md'),
+    ('docs/audit/VAULT_STORAGE_BREAKDOWN.md', 'VAULT_STORAGE_BREAKDOWN.md'),
+    ('docs/audit/STORAGE_OPTIMIZATION_EXPERIMENTS.md', 'STORAGE_OPTIMIZATION_EXPERIMENTS.md'),
+    ('docs/audit/CACHE_CLI_QUALIFICATION.md', 'CACHE_CLI_QUALIFICATION.md'),
+    ('docs/audit/VSCODE_DORMANCY_VERIFICATION.md', 'VSCODE_DORMANCY_VERIFICATION.md'),
+    ('docs/audit/VSCODE_COMPRESSION_RESULTS.md', 'VSCODE_COMPRESSION_RESULTS.md'),
+    ('docs/audit/STORAGE_GROWTH_PREVENTION.md', 'STORAGE_GROWTH_PREVENTION.md'),
+    ('docs/audit/VERIFICATION_MATRIX.json', 'VERIFICATION_MATRIX.json'),
+    ('docs/audit/FINAL_IMPLEMENTATION_REPORT.md', 'FINAL_IMPLEMENTATION_REPORT.md'),
+    ('docs/audit/vscode_compression_live_results.json', 'data/vscode_compression_live_results.json'),
+    ('docs/audit/storage_optimization_experiments_results.json', 'data/storage_optimization_experiments_results.json'),
+    ('docs/audit/ULVO_STORAGE_ACCOUNTING_AUDIT.json', 'data/ULVO_STORAGE_ACCOUNTING_AUDIT.json'),
+    # Scripts
+    ('scripts/map_ecosystems.py', 'scripts/map_ecosystems.py'),
+    ('scripts/run_storage_optimization_experiments.py', 'scripts/run_storage_optimization_experiments.py'),
+    ('scripts/vscode_mode_manager.py', 'scripts/vscode_mode_manager.py'),
+    ('scripts/verify_vscode_mode_transitions.py', 'scripts/verify_vscode_mode_transitions.py'),
+    ('scripts/execute_staged_vscode_compression.py', 'scripts/execute_staged_vscode_compression.py'),
+    ('scripts/execute_physical_reclamation.py', 'scripts/execute_physical_reclamation.py'),
+    # Acceptance Tests
+    ('crates/ulvo-cli/tests/cache_cli_acceptance.rs', 'tests/cache_cli_acceptance.rs')
+]
+
+def compute_sha256_bytes(data: bytes) -> str:
+    h = hashlib.sha256()
+    h.update(data)
+    return h.hexdigest()
+
+def compute_sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, 'rb') as f:
         while chunk := f.read(65536):
             h.update(chunk)
     return h.hexdigest()
 
+def gather_git_metadata():
+    try:
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        branch = subprocess.check_output(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=ROOT, text=True).strip()
+        status = subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip()
+        diff_stat = subprocess.check_output(['git', 'diff', '--stat'], cwd=ROOT, text=True).strip()
+        return {
+            'commit_hash': commit,
+            'branch': branch,
+            'status': status,
+            'diff_stat': diff_stat
+        }
+    except Exception as e:
+        return {'error': str(e)}
+
+def gather_env_snapshot():
+    import platform
+    return {
+        'os': platform.platform(),
+        'python_version': platform.python_version(),
+        'timestamp_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'canonical_binary_sha256': compute_sha256_file(os.path.join(ROOT, 'bin', 'ulvo.exe'))
+    }
+
 def main():
-    base_dir = r'E:\Workspace\Active\ULVO'
-    out_dir = os.path.join(base_dir, 'docs', 'audit')
-    zip_name = 'ULVO_Persistent_VSCode_Mode_Storage_Reduction_Evidence_20261108.zip'
-    zip_path = os.path.join(out_dir, zip_name)
-    manifest_name = 'PACKAGE_MANIFEST_PERSISTENT_VSCODE_STORAGE.sha256'
-    manifest_path = os.path.join(out_dir, manifest_name)
-
-    files_to_package = [
-        # Documentation & Reports
-        r'docs\audit\FINAL_REPORT.md',
-        r'docs\audit\VERIFICATION_MATRIX.json',
-        r'docs\audit\VSCODE_PERSISTENT_MODE_IMPLEMENTATION.md',
-        r'docs\audit\VSCODE_MODE_VERIFICATION.md',
-        r'docs\audit\ULVO_STORAGE_ACCOUNTING_CORRECTION.md',
-        r'docs\audit\ULVO_STORAGE_ACCOUNTING_AUDIT.json',
-        r'docs\audit\PHYSICAL_RECLAMATION_PLAN.md',
-        r'docs\audit\RECLAMATION_EXECUTION_REPORT.md',
-        r'docs\audit\VSCODE_COMPRESSION_EXPERIMENT.md',
-        r'docs\audit\vscode_compression_experiment_results.json',
-        r'docs\audit\COMPRESSION_VERIFICATION.md',
-        r'docs\audit\STORAGE_GROWTH_PREVENTION.md',
-
-        # Scripts & Launchers
-        r'bin\vscode-lite.cmd',
-        r'bin\vscode-lite.ps1',
-        r'bin\vscode-full.cmd',
-        r'bin\vscode-full.ps1',
-        r'bin\vscode-status.cmd',
-        r'bin\vscode-status.ps1',
-        r'scripts\vscode_mode_manager.py',
-        r'scripts\correct_ulvo_storage_accounting.py',
-        r'scripts\test_storage_accounting_synthetic.py',
-        r'scripts\execute_physical_reclamation.py',
-        r'scripts\test_vscode_extension_compression.py',
-        r'scripts\verify_vscode_mode_transitions.py',
-        r'tests\test_hardening.py'
-    ]
-
     print("================================================================================")
-    print(" [ULVO] Packaging Evidence Archive & Generating Cryptographic Manifest")
+    print(" [ULVO] Permanent Evidence Export & Verification Packaging Engine")
     print("================================================================================")
 
-    manifest_lines = []
-    with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-        for rel_path in files_to_package:
-            full_path = os.path.join(base_dir, rel_path)
-            if os.path.isfile(full_path):
-                file_hash = compute_sha256(full_path)
-                arcname = rel_path.replace('\\', '/')
-                zf.write(full_path, arcname=arcname)
-                manifest_lines.append(f"{file_hash}  {arcname}")
-                print(f" Packed: {arcname:<60} (SHA256: {file_hash[:16]}...)")
-            else:
-                print(f" [WARN] File missing: {rel_path}")
+    git_meta = gather_git_metadata()
+    env_snap = gather_env_snapshot()
 
-    # Integrity verification of ZIP
-    with zipfile.ZipFile(zip_path, 'r') as zf:
+    manifest_entries = []
+    temp_files = []
+
+    # Create dynamic metadata files to include
+    meta_json_path = os.path.join(ROOT, 'docs', 'audit', 'PACKAGE_METADATA.json')
+    with open(meta_json_path, 'w', encoding='utf-8') as f:
+        json.dump({'git': git_meta, 'environment': env_snap}, f, indent=2)
+    FILES_TO_PACKAGE.append(('docs/audit/PACKAGE_METADATA.json', 'PACKAGE_METADATA.json'))
+    temp_files.append(meta_json_path)
+
+    # Build memory map of files to compute manifest
+    archive_contents = {}
+    for rel_src, arcname in FILES_TO_PACKAGE:
+        abs_src = os.path.join(ROOT, rel_src)
+        if not os.path.isfile(abs_src):
+            sys.stderr.write(f"[WARNING] Missing evidence file: {abs_src}\n")
+            continue
+        with open(abs_src, 'rb') as f:
+            data = f.read()
+        sha = compute_sha256_bytes(data)
+        manifest_entries.append(f"{sha}  {arcname}")
+        archive_contents[arcname] = data
+
+    manifest_text = "\n".join(sorted(manifest_entries)) + "\n"
+    manifest_bytes = manifest_text.encode('utf-8')
+    manifest_sha = compute_sha256_bytes(manifest_bytes)
+    archive_contents['PACKAGE_MANIFEST.sha256'] = manifest_bytes
+
+    # Write root PACKAGE_MANIFEST.sha256 to disk as well
+    root_manifest_path = os.path.join(ROOT, 'docs', 'audit', 'PACKAGE_MANIFEST.sha256')
+    with open(root_manifest_path, 'wb') as f:
+        f.write(manifest_bytes)
+
+    # Write ZIP
+    print(f" Packaging {len(archive_contents)} artifacts into: {ARCHIVE_PATH} ...", end='', flush=True)
+    with zipfile.ZipFile(ARCHIVE_PATH, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for arcname, data in sorted(archive_contents.items()):
+            zf.writestr(arcname, data)
+    print(" done.")
+
+    # Integrity verification via testzip()
+    with zipfile.ZipFile(ARCHIVE_PATH, 'r') as zf:
         bad_file = zf.testzip()
         if bad_file:
-            print(f" [ERROR] Corrupted file in archive: {bad_file}")
+            sys.stderr.write(f"[FATAL] Corrupted archive entry: {bad_file}\n")
             return 1
-        print(" [VERIFIED] Archive CRC/Decompression verification passed (testzip OK).")
 
-    # Write manifest
-    with open(manifest_path, 'w', encoding='utf-8') as f:
-        f.write("# ULVO Cryptographic Manifest — Persistent VS Code Mode & Storage Reduction\n")
-        f.write(f"# Timestamp: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
-        f.write(f"# Repository: {base_dir}\n")
-        f.write("\n".join(manifest_lines) + "\n")
+    zip_sha = compute_sha256_file(ARCHIVE_PATH)
+    zip_sz = os.path.getsize(ARCHIVE_PATH)
 
-    print(f" Manifest exported: {manifest_path}")
+    # Cleanup temp metadata file from git tree
+    for tf in temp_files:
+        try:
+            os.remove(tf)
+        except Exception:
+            pass
 
-    zip_hash = compute_sha256(zip_path)
-    zip_size = os.path.getsize(zip_path)
     print("--------------------------------------------------------------------------------")
-    print(f" Archive Absolute Path: {zip_path}")
-    print(f" Archive Size:          {zip_size:,} bytes ({zip_size / 1024:.2f} KB)")
-    print(f" Archive SHA-256:       {zip_hash}")
+    print(f" Evidence ZIP Path:    {ARCHIVE_PATH}")
+    print(f" Archive SHA-256:      {zip_sha}")
+    print(f" Archive Size:         {zip_sz:,} bytes ({zip_sz / 1024:.2f} KB)")
+    print(f" Manifest SHA-256:     {manifest_sha}")
+    print(f" Total Artifacts:      {len(archive_contents)} files verified")
+    print(f" Git Commit Hash:      {git_meta.get('commit_hash')}")
+    print(f" Git Active Branch:    {git_meta.get('branch')}")
+    print(" Integrity Status:     100% VERIFIED (zipfile.testzip passed)")
     print("================================================================================")
     return 0
 

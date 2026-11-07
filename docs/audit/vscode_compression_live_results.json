@@ -1,0 +1,66 @@
+{
+  "timestamp": "2026-11-07T19:41:59Z",
+  "action": "compression",
+  "e_free_pre_bytes": 25430069248,
+  "e_free_post_bytes": 25950834688,
+  "net_e_delta_bytes": 520765440,
+  "total_alloc_saved_bytes": 1278793073,
+  "stages": [
+    {
+      "stage": 1,
+      "extension": "openai.chatgpt-26.1007.21434-win32-x64",
+      "file_count": 19633,
+      "logical_bytes": 1452150427,
+      "alloc_pre_bytes": 1452150427,
+      "alloc_post_bytes": 871504902,
+      "saved_bytes": 580645525,
+      "ratio": 1.6662561778682916,
+      "cmd_duration_seconds": 705.172625541687,
+      "hash_verified": true,
+      "e_free_bytes_after": 26044305408,
+      "active_extensions_loaded": 45
+    },
+    {
+      "stage": 2,
+      "extension": ".da705229-de12-4fdc-b1eb-98881cde47f6",
+      "file_count": 2365,
+      "logical_bytes": 889063926,
+      "alloc_pre_bytes": 889063926,
+      "alloc_post_bytes": 534072782,
+      "saved_bytes": 354991144,
+      "ratio": 1.6646868291445716,
+      "cmd_duration_seconds": 105.04124331474304,
+      "hash_verified": true,
+      "e_free_bytes_after": 26399977472,
+      "active_extensions_loaded": 45
+    },
+    {
+      "stage": 3,
+      "extension": "ms-mssql.mssql-1.45.1",
+      "file_count": 1330,
+      "logical_bytes": 329579623,
+      "alloc_pre_bytes": 329579623,
+      "alloc_post_bytes": 156783687,
+      "saved_bytes": 172795936,
+      "ratio": 2.102129560200992,
+      "cmd_duration_seconds": 79.04718255996704,
+      "hash_verified": true,
+      "e_free_bytes_after": 25791234048,
+      "active_extensions_loaded": 45
+    },
+    {
+      "stage": 4,
+      "extension": "ms-mssql.mssql-1.44.0",
+      "file_count": 1285,
+      "logical_bytes": 324230413,
+      "alloc_pre_bytes": 324230413,
+      "alloc_post_bytes": 153869945,
+      "saved_bytes": 170360468,
+      "ratio": 2.1071718261808696,
+      "cmd_duration_seconds": 78.55132412910461,
+      "hash_verified": true,
+      "e_free_bytes_after": 25956884480,
+      "active_extensions_loaded": 45
+    }
+  ]
+}

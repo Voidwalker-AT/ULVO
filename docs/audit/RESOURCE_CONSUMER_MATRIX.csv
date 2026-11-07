@@ -1,0 +1,25 @@
+Ecosystem,Resource,Version,Physical_Location,Package_Manager,ULVO_Registration,Active_Consumers,Storage_Type,Allocated_MB,Retention_Eligibility
+Python,System Python,Python 3.13.0,C:\Users\hp\AppData\Local\Programs\Python\Python313,pip/uv,External / Host,"Workstation scripts, CLI tools",Host Runtime,125.0,Protected
+Python,Vault CPython 3.11.16,3.11.16,E:\Workspace\Active\ULVO\vault\runtimes\python\cpython-3.11.16-windows-x86_64-none,uv,Registered Runtime,"CrossModalLab, AstraRun, Exp1-5",Vault Runtime,71.14,Protected
+Python,Venv (env_astrarun_anti_1814ec4bfeff),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_astrarun_anti_1814ec4bfeff,uv,Managed Virtualenv,AstraRun,Managed Environment (Hardlinked),728.99,Protected
+Python,Venv (env_astrarun_anti_5e13532fa951),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_astrarun_anti_5e13532fa951,uv,Managed Virtualenv,AstraRun,Managed Environment (Hardlinked),683.39,Protected
+Python,Venv (env_astrarun_anti_936a2ab0d948),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_astrarun_anti_936a2ab0d948,uv,Managed Virtualenv,AstraRun,Managed Environment (Hardlinked),1824.88,Protected
+Python,Venv (env_astrarun_anti_c07fadbcb0d1),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_astrarun_anti_c07fadbcb0d1,uv,Managed Virtualenv,AstraRun,Managed Environment (Hardlinked),686.45,Protected
+Python,Venv (env_astrarun_anti_e65c81f8b247),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_astrarun_anti_e65c81f8b247,uv,Managed Virtualenv,AstraRun,Managed Environment (Hardlinked),714.65,Protected
+Python,Venv (env_crossmodallab_260321b07610),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_crossmodallab_260321b07610,uv,Managed Virtualenv,CrossModalLab (PyTorch/CUDA),Managed Environment (Hardlinked),4851.29,Protected
+Python,Venv (env_crossmodallab_a4872f01b9da),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_crossmodallab_a4872f01b9da,uv,Managed Virtualenv,CrossModalLab (PyTorch/CUDA),Managed Environment (Hardlinked),4731.02,Protected
+Python,Venv (env_exp1_3c4cf256dae1),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_exp1_3c4cf256dae1,uv,Managed Virtualenv,Experiment,Managed Environment (Hardlinked),4620.33,Protected
+Python,Venv (env_exp2_134033f4ed9c),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_exp2_134033f4ed9c,uv,Managed Virtualenv,Experiment,Managed Environment (Hardlinked),4620.33,Protected
+Python,Venv (env_exp3_e71ac6e35ec0),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_exp3_e71ac6e35ec0,uv,Managed Virtualenv,Experiment,Managed Environment (Hardlinked),4620.95,Protected
+Python,Venv (env_exp4_fa4a9ecb77f4),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_exp4_fa4a9ecb77f4,uv,Managed Virtualenv,Experiment,Managed Environment (Hardlinked),4694.21,Protected
+Python,Venv (env_exp5_d1ed494240e1),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_exp5_d1ed494240e1,uv,Managed Virtualenv,Experiment,Managed Environment (Hardlinked),4964.42,Protected
+Python,Venv (env_vgg_resnet_exp_690d032b479f),3.11.16 venv,E:\Workspace\Active\ULVO\vault\environments\python\env_vgg_resnet_exp_690d032b479f,uv,Managed Virtualenv,Experiment,Managed Environment (Hardlinked),4613.90,Protected
+Python,Authoritative Package Store,Multi (wheels/unpacked),E:\Workspace\Active\ULVO\vault\packages,uv,Authoritative Package Store,All managed virtualenvs,Deduplicated Package Store,21428.52,Protected
+Node.js,System Node.js,v24.15.0,C:\Program Files\nodejs,npm/pnpm/yarn,External / Host,"Frontend webviews, desktop apps",Host Runtime,110.0,Protected
+Rust,Vault Rustup & Cargo,1.96.0-gnu,E:\Workspace\Active\ULVO\vault\runtimes\rust,cargo,Managed Toolchain,"ULVO CLI, daemons, native crates",Vault Toolchain,1360.76,Protected
+C/C++ / MSYS2,MSYS2 Toolchain Root,UCRT64 / GCC,E:\Workspace\Active\ULVO\vault\toolchains\msys2,pacman,Managed Toolchain,"Rust GNU target, C extensions",Vault Toolchain,1382.87,Protected
+JVM,Eclipse Temurin JDK 21,21.0.4+7-LTS,C:\Program Files\Eclipse Adoptium\jdk-21.0.4.7-hotspot,Host / Manual,External / Host,"Java tools, Language Server",Host Runtime,320.0,Protected
+Ruby,RubyInstaller UCRT,4.0.1,C:\Ruby40-x64,RubyGems / Bundler,External / Host,"Gems, scripts",Host Runtime,190.0,Protected
+Go,Go Distribution,go1.26.5,C:\Program Files\Go,go modules,External / Host,Go tools,Host Runtime,280.0,Protected
+.NET,.NET SDK,10.0.403,C:\Program Files\dotnet,NuGet,External / Host,"C# / F# projects, OmniSharp",Host Runtime,350.0,Protected
+VS Code,Extensions Root,43845 files across 55 extensions,E:\Migrated_C_Drive\.vscode\extensions,VS Code Marketplace,External (Dormancy Managed),VS Code IDE / Desktop,Migrated Host Storage,4909.75,Eligible for Qualified Lossless Compression
