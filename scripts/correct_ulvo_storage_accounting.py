@@ -227,68 +227,86 @@ def run_accounting(base_dir, categories_config):
         cat_external_inodes = {ino for ino in unique_inodes if ino in external_link_inodes}
         cat_external_alloc = sum(all_inodes_to_alloc[ino] for ino in cat_external_inodes)
 
-        # Semantically reclaimable: non-zero ONLY if category is disposable
-        if is_disposable:
-            semantically_reclaimable_inodes = physically_exclusive_inodes
-            semantically_reclaimable_alloc = physically_exclusive_alloc
-        else:
-            semantically_reclaimable_inodes = set()
-            semantically_reclaimable_alloc = 0
+        # The 8 Formal Storage Metrics:
+        # 1. Logical Length: sum of uncompressed bytes (st_size)
+        # 2. Recursive Length: cluster-allocated sum across all file references
+        # 3. Unique Physical Allocation: cluster allocation for unique inodes
+        # 4. Hardlink Shared Allocation: unique inodes with st_nlink > 1
+        # 5. Physically Exclusive Allocation: unique inodes with nlink == count in category
+        # 6. Regenerable Storage: deterministically regenerable assets (target, packages cache, scratch)
+        # 7. Verified Disposable Storage: safe to remove without breaking workflows (target, scratch)
+        # 8. Approved Reclaimable Storage: authorized for deletion by operator (strictly 0 in this milestone)
+
+        hardlink_shared_inodes = {ino for ino in unique_inodes if all_inodes_to_nlink[ino] > 1}
+        hardlink_shared_alloc = sum(all_inodes_to_alloc[ino] for ino in hardlink_shared_inodes)
+
+        is_regenerable = cat_meta.get("is_regenerable", False)
+        regenerable_alloc = internal_unique_alloc if is_regenerable else 0
+
+        verified_disposable_alloc = physically_exclusive_alloc if is_disposable else 0
+        approved_reclaimable_alloc = 0  # Zero live deletion authorized by operator
 
         results[cat_name] = {
             "role": role,
             "is_disposable": is_disposable,
+            "is_regenerable": is_regenerable,
             "file_count": len(files),
             "unique_inodes_count": len(unique_inodes),
-            "logical_bytes": logical_sum,
-            "recursive_alloc_bytes": recursive_alloc_sum,
-            "internal_unique_alloc_bytes": internal_unique_alloc,
-            "cross_cat_shared_alloc_bytes": shared_alloc,
-            "exclusive_alloc_bytes": exclusive_alloc,
-            "physically_exclusive_alloc_bytes": physically_exclusive_alloc,
+            "logical_length": logical_sum,
+            "recursive_length": recursive_alloc_sum,
+            "unique_physical_allocation": internal_unique_alloc,
+            "hardlink_shared_allocation": hardlink_shared_alloc,
+            "physically_exclusive_allocation": physically_exclusive_alloc,
+            "regenerable_storage": regenerable_alloc,
+            "verified_disposable_storage": verified_disposable_alloc,
+            "approved_reclaimable_storage": approved_reclaimable_alloc,
             "external_link_inodes_count": len(cat_external_inodes),
             "external_link_alloc_bytes": cat_external_alloc,
-            "semantically_reclaimable_alloc_bytes": semantically_reclaimable_alloc,
             "exclusive_inodes_count": len(exclusive_inodes),
             "shared_inodes_count": len(shared_inodes),
             "physically_exclusive_inodes_count": len(physically_exclusive_inodes),
-            "semantically_reclaimable_inodes_count": len(semantically_reclaimable_inodes)
         }
 
     total_unique_inodes = set(all_inodes_to_alloc.keys())
     total_unique_alloc = sum(all_inodes_to_alloc[ino] for ino in total_unique_inodes)
     total_logical = sum(all_inodes_to_logical[ino] for ino in total_unique_inodes)
-    total_recursive_alloc = sum(r["recursive_alloc_bytes"] for r in results.values())
+    total_recursive_alloc = sum(r["recursive_length"] for r in results.values())
     total_files = sum(r["file_count"] for r in results.values())
-    total_semantically_reclaimable = sum(r["semantically_reclaimable_alloc_bytes"] for r in results.values())
+    total_hardlink_shared = sum(all_inodes_to_alloc[ino] for ino in total_unique_inodes if all_inodes_to_nlink[ino] > 1)
+    total_physically_exclusive = sum(all_inodes_to_alloc[ino] for ino in total_unique_inodes if all_inodes_to_nlink[ino] == tree_inode_occurrences.get(ino, 0) and tree_inode_occurrences.get(ino, 0) == 1)
+    total_regenerable = sum(r["regenerable_storage"] for r in results.values())
+    total_verified_disposable = sum(r["verified_disposable_storage"] for r in results.values())
+    total_approved_reclaimable = 0  # No live cleanup authorized
 
     elapsed = time.time() - t0
 
     # Print summary table
-    print("\n-----------------------------------------------------------------------------------------------------------------")
-    print(f"{'Category':<20} | {'Files':<7} | {'Recursive':<12} | {'Internal Uniq':<13} | {'Cross-Shared':<12} | {'Physical Excl':<13} | {'Disposable?':<11} | {'Semantic Recl':<13}")
-    print("-----------------------------------------------------------------------------------------------------------------")
+    print("\n---------------------------------------------------------------------------------------------------------------------------------------------")
+    print(f"{'Category':<20} | {'Files':<7} | {'Recursive':<12} | {'Unique Phys':<12} | {'Hardlink-Shrd':<13} | {'Phys Excl':<11} | {'Regenerable':<12} | {'Disposable':<11} | {'Approved'}")
+    print("---------------------------------------------------------------------------------------------------------------------------------------------")
     for cat_name, r in results.items():
-        rec_str = f"{r['recursive_alloc_bytes'] / (1024**3):6.2f} GiB"
-        int_str = f"{r['internal_unique_alloc_bytes'] / (1024**3):6.2f} GiB"
-        shrd_str = f"{r['cross_cat_shared_alloc_bytes'] / (1024**3):6.2f} GiB"
-        phys_excl_str = f"{r['physically_exclusive_alloc_bytes'] / (1024**3):6.2f} GiB"
-        disp_str = "YES" if r['is_disposable'] else "PROTECTED"
-        sem_recl_str = f"{r['semantically_reclaimable_alloc_bytes'] / (1024**3):6.2f} GiB" if r['is_disposable'] else "0.00 GiB (PROT)"
-        print(f"{cat_name:<20} | {r['file_count']:<7,} | {rec_str:<12} | {int_str:<13} | {shrd_str:<12} | {phys_excl_str:<13} | {disp_str:<11} | {sem_recl_str:<13}")
+        rec_str = f"{r['recursive_length'] / (1024**3):6.2f} GiB"
+        uniq_str = f"{r['unique_physical_allocation'] / (1024**3):6.2f} GiB"
+        shrd_str = f"{r['hardlink_shared_allocation'] / (1024**3):6.2f} GiB"
+        phys_excl_str = f"{r['physically_exclusive_allocation'] / (1024**3):6.2f} GiB"
+        regen_str = f"{r['regenerable_storage'] / (1024**3):6.2f} GiB" if r['is_regenerable'] else "0.00 GiB"
+        disp_str = f"{r['verified_disposable_storage'] / (1024**3):6.2f} GiB" if r['is_disposable'] else "0.00 GiB"
+        appr_str = "0.00 GiB"
+        print(f"{cat_name:<20} | {r['file_count']:<7,} | {rec_str:<12} | {uniq_str:<12} | {shrd_str:<13} | {phys_excl_str:<11} | {regen_str:<12} | {disp_str:<11} | {appr_str}")
 
-    print("-----------------------------------------------------------------------------------------------------------------")
-    print(" ULVO Development Tree Physical Summary (Vault + Repository Tree):")
-    print(f"   * Total Tracked Files:                    {total_files:,}")
-    print(f"   * Total Unique Inodes (Files):            {len(total_unique_inodes):,}")
-    print(f"   * Total Logical Size:                     {format_bytes(total_logical)}")
-    print(f"   * Explorer Recursive Allocated Size:      {format_bytes(total_recursive_alloc)}")
-    print(f"   * True Unique Physical Allocation:        {format_bytes(total_unique_alloc)}")
-    print(f"   * Semantically Reclaimable Allocation:    {format_bytes(total_semantically_reclaimable)} (Build/Scratch only)")
-    print(f"   * Inodes With External Links:             {len(external_link_inodes):,}")
-    print(f"   * Physical Storage Efficiency Ratio:      {total_logical / total_unique_alloc:.2f}x (Logical / Unique Physical)")
-    print(f"   * Traversal Inspection Errors:            {len(error_log)}")
-    print(f"   * Scan Elapsed Time:                      {elapsed:.2f} seconds")
+    print("---------------------------------------------------------------------------------------------------------------------------------------------")
+    print(" ULVO 8-Metric Storage Accounting Summary (Vault + Repository Tree):")
+    print(f"   1. Logical Length (uncompressed st_size):      {format_bytes(total_logical)}")
+    print(f"   2. Recursive Length (Explorer / du sum):       {format_bytes(total_recursive_alloc)}")
+    print(f"   3. Unique Physical Allocation (cluster-dedup): {format_bytes(total_unique_alloc)}")
+    print(f"   4. Hardlink-Shared Allocation (nlink > 1):     {format_bytes(total_hardlink_shared)}")
+    print(f"   5. Physically Exclusive Allocation (nlink==1): {format_bytes(total_physically_exclusive)}")
+    print(f"   6. Regenerable Storage (reproducible assets):  {format_bytes(total_regenerable)}")
+    print(f"   7. Verified Disposable Storage (safe cleanup): {format_bytes(total_verified_disposable)}")
+    print(f"   8. Approved Reclaimable Storage (authorized):  0.000 GiB (0.000 GB) [NO CLEANUP AUTHORIZED]")
+    print(f"   * Physical Storage Efficiency Ratio:           {total_logical / total_unique_alloc:.2f}x (Logical / Unique Physical)")
+    print(f"   * Traversal Inspection Errors:                 {len(error_log)}")
+    print(f"   * Scan Elapsed Time:                           {elapsed:.2f} seconds")
     print("=================================================================================================================")
 
     output_data = {
@@ -299,13 +317,27 @@ def run_accounting(base_dir, categories_config):
             "C:": volume_c,
             "E:": volume_e
         },
+        "eight_formal_metrics": {
+            "1_logical_length_bytes": total_logical,
+            "2_recursive_length_bytes": total_recursive_alloc,
+            "3_unique_physical_allocation_bytes": total_unique_alloc,
+            "4_hardlink_shared_allocation_bytes": total_hardlink_shared,
+            "5_physically_exclusive_allocation_bytes": total_physically_exclusive,
+            "6_regenerable_storage_bytes": total_regenerable,
+            "7_verified_disposable_storage_bytes": total_verified_disposable,
+            "8_approved_reclaimable_storage_bytes": total_approved_reclaimable
+        },
         "summary": {
             "total_files": total_files,
             "total_unique_inodes": len(total_unique_inodes),
             "total_logical_bytes": total_logical,
             "total_recursive_alloc_bytes": total_recursive_alloc,
             "total_unique_alloc_bytes": total_unique_alloc,
-            "total_semantically_reclaimable_bytes": total_semantically_reclaimable,
+            "total_hardlink_shared_bytes": total_hardlink_shared,
+            "total_physically_exclusive_bytes": total_physically_exclusive,
+            "total_regenerable_bytes": total_regenerable,
+            "total_verified_disposable_bytes": total_verified_disposable,
+            "total_approved_reclaimable_bytes": total_approved_reclaimable,
             "external_link_inodes_count": len(external_link_inodes),
             "efficiency_ratio": total_logical / total_unique_alloc if total_unique_alloc > 0 else 1.0,
             "error_count": len(error_log)
@@ -333,61 +365,73 @@ def main():
         "vault_environments": {
             "path": os.path.join(vault_dir, "environments"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "Protected Python/Conda/PyTorch environments (e.g. CrossModalLab)"
         },
         "vault_packages": {
             "path": os.path.join(vault_dir, "packages"),
             "is_disposable": False,
+            "is_regenerable": True,
             "role": "Authoritative consolidated package stores (uv, pip, npm, cargo, gems)"
         },
         "vault_registry": {
             "path": os.path.join(vault_dir, "registry"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "State manifests and system metadata"
         },
         "vault_runtimes": {
             "path": os.path.join(vault_dir, "runtimes"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "Authoritative SDKs and runtimes (Rust toolchain, Node, Python, Ruby, Go)"
         },
         "vault_toolchains": {
             "path": os.path.join(vault_dir, "toolchains"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "Native compilers and build toolchains"
         },
         "vault_scratch": {
             "path": os.path.join(vault_dir, "scratch"),
             "is_disposable": True,
+            "is_regenerable": True,
             "role": "Ephemeral test scratch fixtures and temporary files"
         },
         "vault_bin_config": {
             "path": os.path.join(vault_dir, "bin"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "Authoritative CLI executables and launcher scripts"
         },
         "repo_target": {
             "path": os.path.join(base_dir, "target"),
             "is_disposable": True,
+            "is_regenerable": True,
             "role": "ULVO Cargo build artifacts (disposable only via controlled, safe tooling)"
         },
         "repo_src_docs_bin": {
             "path": os.path.join(base_dir, "src"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "Active Rust source code and crates"
         },
         "repo_scripts": {
             "path": os.path.join(base_dir, "scripts"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "Ecosystem management and verification automation scripts"
         },
         "repo_docs": {
             "path": os.path.join(base_dir, "docs"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "Audit reports, architecture specifications, and documentation"
         },
         "repo_git": {
             "path": os.path.join(base_dir, ".git"),
             "is_disposable": False,
+            "is_regenerable": False,
             "role": "Git version control repository database"
         }
     }

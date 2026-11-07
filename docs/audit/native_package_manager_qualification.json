@@ -1,9 +1,11 @@
 {
   "Python / uv": {
     "status": "VERIFIED READ-ONLY",
+    "matrix_status": "INSTALLED AND VERIFIED",
+    "path_status": "AVAILABLE THROUGH PATH",
     "binary": "C:\\Users\\hp\\.local\\bin\\uv.EXE",
     "version": "uv 0.13.1 (62faed335 2026-10-13 x86_64-pc-windows-msvc)",
-    "cache_root": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
+    "cache_root": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
     "supported_prune_commands": [
       "uv cache prune",
       "uv cache clean"
@@ -11,10 +13,13 @@
     "has_native_dry_run": false,
     "hardlink_semantics": "Supported on NTFS (links archive-v0 into environments)",
     "offline_requirements": "archive-v0 wheel tarballs must be preserved if offline install needed",
+    "ownership": "Managed",
     "notes": "uv lacks native --dry-run; ULVO must not invoke uv prune during dry-run preview."
   },
   "Node.js / npm": {
     "status": "VERIFIED APPLY IN ISOLATED FIXTURE",
+    "matrix_status": "INSTALLED AND VERIFIED",
+    "path_status": "AVAILABLE THROUGH PATH",
     "binary": "C:\\Program Files\\nodejs\\npm.CMD",
     "version": "11.12.1",
     "cache_root": "C:\\Users\\hp\\AppData\\Local\\npm-cache",
@@ -26,10 +31,13 @@
     "garbage_collection_behavior": "npm cache verify validates index and garbage collects unindexed chunks",
     "global_package_preservation": "Global packages reside in prefix, completely disjoint from _cacache",
     "isolated_fixture_verified": true,
+    "ownership": "External",
     "notes": "Never modify live npm cache directly; verify works on isolated fixture."
   },
   "Rust / Cargo": {
     "status": "VERIFIED PREVIEW",
+    "matrix_status": "INSTALLED AND VERIFIED",
+    "path_status": "DISCOVERED OUTSIDE PATH",
     "binary": "E:\\Workspace\\Active\\ULVO\\vault\\runtimes\\rust\\cargo\\bin\\cargo.exe",
     "version": "cargo 1.96.0 (30a34c682 2026-05-25)",
     "cache_root": "E:\\Workspace\\Active\\ULVO\\vault\\runtimes\\rust\\cargo",
@@ -41,10 +49,13 @@
     "has_native_dry_run": true,
     "dry_run_tested_in_fixture": true,
     "live_target_policy": "BLOCKED: cargo clean against live project targets is prohibited during normal audit.",
+    "ownership": "Managed",
     "notes": "Cargo clean supports native -n/--dry-run. Intermediate test binaries are discoverable."
   },
   "Ruby / RubyGems": {
     "status": "VERIFIED PREVIEW",
+    "matrix_status": "INSTALLED AND VERIFIED",
+    "path_status": "AVAILABLE THROUGH PATH",
     "binary": "C:\\Ruby40-x64\\bin\\gem.CMD",
     "version": "RubyGems 4.0.3",
     "cache_root": "C:\\Ruby40-x64\\lib\\ruby\\gems\\4.0.0\\cache",
@@ -53,10 +64,13 @@
       "gem cleanup --dry-run"
     ],
     "has_native_dry_run": true,
+    "ownership": "External",
     "notes": "gem cleanup supports native -d/--dry-run preview."
   },
   "Go": {
     "status": "VERIFIED PREVIEW",
+    "matrix_status": "INSTALLED AND VERIFIED",
+    "path_status": "AVAILABLE THROUGH PATH",
     "binary": "C:\\Program Files\\Go\\bin\\go.EXE",
     "version": "go version go1.26.5 windows/amd64",
     "cache_root": "C:\\Users\\hp/go/pkg/mod/cache",
@@ -66,10 +80,13 @@
       "go clean -testcache"
     ],
     "has_native_dry_run": true,
+    "ownership": "External",
     "notes": "go clean -n prints remove commands without executing them."
   },
   ".NET / NuGet": {
     "status": "VERIFIED READ-ONLY",
+    "matrix_status": "INSTALLED AND VERIFIED",
+    "path_status": "AVAILABLE THROUGH PATH",
     "binary": "C:\\Program Files\\dotnet\\dotnet.EXE",
     "version": ".NET SDK 10.0.403",
     "cache_root": "C:\\Users\\hp/.nuget/packages",
@@ -84,21 +101,50 @@
       "temp: C:\\Users\\hp\\AppData\\Local\\Temp\\NuGetScratch",
       "plugins-cache: C:\\Users\\hp\\AppData\\Local\\NuGet\\plugins-cache"
     ],
+    "ownership": "External",
     "notes": "dotnet nuget locals supports -l for listing but -c lacks native dry-run."
+  },
+  "MSYS2 / pacman": {
+    "status": "VERIFIED READ-ONLY",
+    "matrix_status": "INSTALLED AND VERIFIED",
+    "path_status": "DISCOVERED OUTSIDE PATH",
+    "binary": "C:\\msys64\\usr\\bin\\pacman.exe",
+    "version": ".--.                  Pacman v6.1.0 - libalpm v14.0.0",
+    "cache_root": "C:\\msys64\\var\\cache\\pacman\\pkg",
+    "supported_commands": [
+      "pacman -Sc",
+      "pacman -Scc"
+    ],
+    "has_native_dry_run": false,
+    "ownership": "External",
+    "notes": "pacman package cache resides in /var/cache/pacman/pkg. Clean commands lack native --dry-run."
+  },
+  "Java / Adoptium JDK": {
+    "status": "VERIFIED READ-ONLY",
+    "matrix_status": "INSTALLED AND VERIFIED",
+    "path_status": "AVAILABLE THROUGH PATH",
+    "binary": "C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.4.7-hotspot\\bin\\java.exe",
+    "version": "openjdk version \"21.0.4\" 2024-07-16 LTS",
+    "cache_root": "Delegated to build tools (Maven: ~/.m2/repository, Gradle: ~/.gradle/caches)",
+    "build_tools": {
+      "maven": "NOT INSTALLED",
+      "gradle": "NOT INSTALLED"
+    },
+    "ownership": "External",
+    "notes": "Adoptium JDK 21 installed and registered via HKCU/HKLM JAVA_HOME. Build tools absent."
   },
   "Maven": {
     "status": "UNSUPPORTED",
+    "matrix_status": "NOT INSTALLED",
+    "path_status": "NOT INSTALLED",
     "binary": null,
     "reason": "Maven (mvn) is not installed on this workstation."
   },
   "Gradle": {
     "status": "UNSUPPORTED",
+    "matrix_status": "NOT INSTALLED",
+    "path_status": "NOT INSTALLED",
     "binary": null,
     "reason": "Gradle (gradle) is not installed on this workstation."
-  },
-  "MSYS2 / pacman": {
-    "status": "UNSUPPORTED",
-    "binary": null,
-    "reason": "MSYS2 / pacman (pacman) is not installed on this workstation."
   }
 }

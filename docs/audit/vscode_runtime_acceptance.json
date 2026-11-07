@@ -1,0 +1,62 @@
+{
+  "acceptance_status": "PASSED",
+  "launch_vectors": {
+    "code_executable": {
+      "path": "C:\\Users\\hp\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+      "exists": true,
+      "is_file": true,
+      "hardcoded_extensions_dir": false,
+      "relies_on_user_environment": true
+    },
+    "code_cli_wrapper": {
+      "path": "C:\\Users\\hp\\AppData\\Local\\Programs\\Microsoft VS Code\\bin\\code.cmd",
+      "exists": true,
+      "is_file": true,
+      "hardcoded_extensions_dir": false,
+      "relies_on_user_environment": true
+    },
+    "desktop_shortcut": {
+      "path": "C:\\Users\\hp\\Desktop\\Visual Studio Code.lnk",
+      "exists": false,
+      "is_file": false,
+      "hardcoded_extensions_dir": false,
+      "relies_on_user_environment": true
+    },
+    "start_menu_shortcut": {
+      "path": "C:\\Users\\hp\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Visual Studio Code\\Visual Studio Code.lnk",
+      "exists": true,
+      "is_file": true,
+      "hardcoded_extensions_dir": false,
+      "relies_on_user_environment": true
+    }
+  },
+  "electron_ipc": {
+    "running_code_instances": 0,
+    "pids": [],
+    "electron_single_instance_behavior": "Electron uses single-instance mutex and named pipe IPC. New invocations route to the existing primary process. Mode changes take full effect upon starting a new instance or after closing existing Code.exe processes.",
+    "warning_required_when_running": false
+  },
+  "transitions_verified": [
+    {
+      "transition": "FULL -> LITE",
+      "registry_value": "E:\\Migrated_C_Drive\\.vscode\\extensions-lite",
+      "effective_extensions_count": 0,
+      "verified": true
+    },
+    {
+      "transition": "LITE -> FULL",
+      "registry_value": null,
+      "effective_extensions_count": 45,
+      "verified": true
+    }
+  ],
+  "total_installed_extensions_preserved": 55,
+  "environment_broadcast_verified": true,
+  "invariants_enforced": [
+    "Zero modification of shortcut files (.lnk)",
+    "Zero mutation of SQLite state database (state.vscdb)",
+    "Zero file deletions or alterations in extensions store",
+    "Full restoration of initial registry state on full mode",
+    "Running instance detection and safe operator guidance"
+  ]
+}

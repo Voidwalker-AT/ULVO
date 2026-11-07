@@ -17,37 +17,46 @@ sys.stdout.reconfigure(encoding='utf-8')
 
 ROOT = r'E:\Workspace\Active\ULVO'
 EXPORT_DIR = os.path.join(ROOT, 'docs', 'audit')
-ARCHIVE_NAME = 'ULVO_Cache_Governance_Storage_Reliability_Evidence_20261108.zip'
+ARCHIVE_NAME = 'ULVO_Native_Ecosystem_Cache_Routing_Evidence_20261108.zip'
 ARCHIVE_PATH = os.path.join(EXPORT_DIR, ARCHIVE_NAME)
 
 FILES_TO_PACKAGE = [
     # Deliverables (The 9 Milestone Reports)
-    ('docs/audit/CLEANUP_ENGINE_SECURITY_REVIEW.md', 'CLEANUP_ENGINE_SECURITY_REVIEW.md'),
-    ('docs/audit/NATIVE_PACKAGE_MANAGER_QUALIFICATION.md', 'NATIVE_PACKAGE_MANAGER_QUALIFICATION.md'),
-    ('docs/audit/CACHE_CLI_ACCEPTANCE.md', 'CACHE_CLI_ACCEPTANCE.md'),
-    ('docs/audit/VSCODE_SHORTCUT_VERIFICATION.md', 'VSCODE_SHORTCUT_VERIFICATION.md'),
-    ('docs/audit/STORAGE_ACCOUNTING_CORRECTION.md', 'STORAGE_ACCOUNTING_CORRECTION.md'),
-    ('docs/audit/STORAGE_GROWTH_PREVENTION.md', 'STORAGE_GROWTH_PREVENTION.md'),
-    ('docs/audit/REGRESSION_REPORT.md', 'REGRESSION_REPORT.md'),
-    ('docs/audit/VERIFICATION_MATRIX.json', 'VERIFICATION_MATRIX.json'),
-    ('docs/audit/FINAL_IMPLEMENTATION_REPORT.md', 'FINAL_IMPLEMENTATION_REPORT.md'),
+    ('docs/audit/UV_CACHE_ROUTING_REPORT.md', 'reports/UV_CACHE_ROUTING_REPORT.md'),
+    ('docs/audit/NATIVE_TOOL_DISCOVERY_REPORT.md', 'reports/NATIVE_TOOL_DISCOVERY_REPORT.md'),
+    ('docs/audit/ECOSYSTEM_DISCOVERY_MATRIX.json', 'reports/ECOSYSTEM_DISCOVERY_MATRIX.json'),
+    ('docs/audit/RUST_WORKSPACE_REGRESSION.md', 'reports/RUST_WORKSPACE_REGRESSION.md'),
+    ('docs/audit/VSCODE_RUNTIME_ACCEPTANCE.md', 'reports/VSCODE_RUNTIME_ACCEPTANCE.md'),
+    ('docs/audit/STORAGE_RECLAIMABILITY_CORRECTION.md', 'reports/STORAGE_RECLAIMABILITY_CORRECTION.md'),
+    ('docs/audit/CROSSMODALLAB_PRESERVATION.md', 'reports/CROSSMODALLAB_PRESERVATION.md'),
+    ('docs/audit/VERIFICATION_MATRIX.json', 'reports/VERIFICATION_MATRIX.json'),
+    ('docs/audit/FINAL_IMPLEMENTATION_REPORT.md', 'reports/FINAL_IMPLEMENTATION_REPORT.md'),
 
     # Data & Audit Receipts
+    ('docs/audit/uv_cache_routing_investigation.json', 'data/uv_cache_routing_investigation.json'),
     ('docs/audit/native_package_manager_qualification.json', 'data/native_package_manager_qualification.json'),
+    ('docs/audit/vscode_runtime_acceptance.json', 'data/vscode_runtime_acceptance.json'),
     ('docs/audit/ULVO_STORAGE_ACCOUNTING_AUDIT.json', 'data/ULVO_STORAGE_ACCOUNTING_AUDIT.json'),
 
+    # Source Implementations
+    ('crates/ulvo-adapters/src/vault_python.rs', 'src/ulvo-adapters/vault_python.rs'),
+    ('crates/ulvo-adapters/src/lib.rs', 'src/ulvo-adapters/lib.rs'),
+    ('crates/ulvo-discovery/src/toolchain_inventory.rs', 'src/ulvo-discovery/toolchain_inventory.rs'),
+    ('crates/ulvo-services/src/agent_process.rs', 'src/ulvo-services/agent_process.rs'),
+
     # Hardened Scripts
-    ('scripts/execute_physical_reclamation.py', 'scripts/execute_physical_reclamation.py'),
+    ('scripts/investigate_uv_cache_routing.py', 'scripts/investigate_uv_cache_routing.py'),
     ('scripts/qualify_native_package_managers.py', 'scripts/qualify_native_package_managers.py'),
+    ('scripts/verify_vscode_runtime_acceptance.py', 'scripts/verify_vscode_runtime_acceptance.py'),
+    ('scripts/vscode_mode_manager.py', 'scripts/vscode_mode_manager.py'),
     ('scripts/correct_ulvo_storage_accounting.py', 'scripts/correct_ulvo_storage_accounting.py'),
     ('scripts/package_evidence.py', 'scripts/package_evidence.py'),
 
     # Test Suites
-    ('tests/test_cleanup_security_adversarial.py', 'tests/test_cleanup_security_adversarial.py'),
+    ('tests/test_uv_cache_routing.py', 'tests/test_uv_cache_routing.py'),
+    ('tests/test_toolchain_discovery.py', 'tests/test_toolchain_discovery.py'),
     ('tests/test_storage_accounting_synthetic.py', 'tests/test_storage_accounting_synthetic.py'),
-    ('tests/test_hardening.py', 'tests/test_hardening.py'),
-    ('crates/ulvo-cli/tests/cache_cli_acceptance.rs', 'tests/cache_cli_acceptance.rs'),
-    ('crates/ulvo-services/tests/cache_governance_tests.rs', 'tests/cache_governance_tests.rs')
+    ('crates/ulvo-services/tests/agent_transport.rs', 'tests/agent_transport.rs')
 ]
 
 def compute_sha256_bytes(data: bytes) -> str:
@@ -123,7 +132,7 @@ def main():
     archive_contents['PACKAGE_MANIFEST.sha256'] = manifest_bytes
 
     # Write root PACKAGE_MANIFEST.sha256 to disk as well
-    root_manifest_path = os.path.join(ROOT, 'docs', 'audit', 'PACKAGE_MANIFEST.sha256')
+    root_manifest_path = os.path.join(ROOT, 'docs', 'audit', 'PACKAGE_MANIFEST_NATIVE_ECOSYSTEM.sha256')
     with open(root_manifest_path, 'wb') as f:
         f.write(manifest_bytes)
 

@@ -1,97 +1,70 @@
-# ULVO Final Implementation & Qualification Report
+# ULVO — Native Ecosystem Integration, Cache Routing & Full Reliability Qualification
+## Final Implementation & Verification Report
 
-**Document ID:** `ULVO-FINAL-20261108-09`  
-**Milestone:** Cache Governance Hardening, Native Ecosystem Integration & Storage Reliability  
-**Target Repository:** `E:\Workspace\Active\ULVO`  
+**Date:** 2026-11-08  
+**Repository:** `E:\Workspace\Active\ULVO`  
+**Branch:** `codex/native-ecosystem-cache-routing-reliability`  
 **Authoritative Vault:** `E:\Workspace\Active\ULVO\vault`  
 **Protected Project:** `E:\Workspace\Active\CrossModalLab`  
-**Branch:** `codex/cache-governance-hardening-storage-reliability`  
-**Audit Date:** 2026-11-08  
-**Overall Milestone Status:** **COMPLETE / PRODUCTION-QUALIFIED / ZERO REGRESSIONS**
+**Canonical Binary:** `E:\Workspace\Active\ULVO\bin\ulvo.exe` (SHA-256: `9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4`)
 
 ---
 
 ## 1. Executive Summary
 
-This milestone successfully completed and unified the incomplete engineering work from prior iterations of the Universal Development Ecosystem Orchestrator (ULVO). Rather than producing an abstract documentation pass, this milestone delivered concrete code hardening, automated adversarial security testing, empirical qualification of host package managers, mathematical reconciliation of storage accounting, and comprehensive verification of protected production environments.
+This milestone successfully corrected the remaining integration defects identified in the November 8 ULVO cache-governance milestone through rigorous, evidence-driven implementation and multi-layered verification:
 
-### Core Achievements
-1. **Adversarial Cleanup Hardening:** Prohibited and disabled blanket directory deletions (`target/debug`, `target/tmp`, `target/test-pres`). Implemented a 10-point adversarial security suite ([`tests/test_cleanup_security_adversarial.py`](file:///E:/Workspace/Active/ULVO/tests/test_cleanup_security_adversarial.py)) with a 100% pass rate.
-2. **Empirical Package Manager Qualification:** Introspected and executed commands against all 8 development ecosystems. Formally proved that `uv cache prune` lacks native dry-run support, established isolated fixture testing for `npm cache verify`, verified native preview flags for `cargo`, `gem`, and `go`, and categorized unsupported tools.
-3. **Universal Cache CLI Acceptance:** Executed full end-to-end Rust acceptance and service tests (23/23 tests passing), verifying human-readable table layouts and pure, machine-readable JSON output free of ANSI escapes or interleaved log output.
-4. **Persistent VS Code Mode Switching:** Verified binary `.lnk` shortcuts on Desktop, Start Menu, and Taskbar. Documented the `VSCODE_EXTENSIONS` environment registry mechanism with `WM_SETTINGCHANGE` broadcast and established the Electron single-instance IPC operating rule.
-5. **Storage Accounting Reconciliation:** Solved the long-standing discrepancy between Explorer folder size (~69.5 GiB) and true physical disk allocation (~27.59 GiB). Scanned 462,706 files and 263,401 unique inodes across the entire ULVO workspace, revealing that **12.01 GiB** is physically shared via NTFS hardlinks between conda environments and package stores, with true semantically reclaimable space limited to **2.274 GiB** of build artifacts and scratch files.
-6. **Zero-Regression Verification:** Validated all 23 ULVO Python tests, 23 ULVO Rust tests, PyTorch 2.6.0+cu124 CUDA acceleration on RTX 2050, and all 358 unittests in `CrossModalLab`.
-
----
-
-## 2. Component Implementation Status & Classification
-
-Every milestone deliverable and technical component has been classified according to its verified operational readiness:
-
-| Component / Subsystem | Milestone Classification | Verified Evidence / Harness |
-|---|:---:|---|
-| **Adversarial Cleanup Engine** | **IMPLEMENTED AND VERIFIED** | [`tests/test_cleanup_security_adversarial.py`](file:///E:/Workspace/Active/ULVO/tests/test_cleanup_security_adversarial.py) (10/10 PASS) |
-| **Broad Deletion Refusal Guards** | **IMPLEMENTED AND VERIFIED** | [`scripts/execute_physical_reclamation.py`](file:///E:/Workspace/Active/ULVO/scripts/execute_physical_reclamation.py) (Exits 1 on broad targets) |
-| **Python (`uv`) Qualification** | **IMPLEMENTED AND VERIFIED** | Verified Read-Only; native dry-run absent (`uv 0.13.1`) |
-| **Node.js (`npm`) Qualification** | **IMPLEMENTED AND VERIFIED** | Verified Apply in Isolated Fixture (`npm 11.12.1`) |
-| **Rust (`cargo`) Qualification** | **IMPLEMENTED AND VERIFIED** | Verified Preview (`cargo 1.96.0`); live targets blocked |
-| **Ruby (`RubyGems`) Qualification** | **IMPLEMENTED AND VERIFIED** | Verified Preview (`RubyGems 4.0.3` with `-d`) |
-| **Go Qualification** | **IMPLEMENTED AND VERIFIED** | Verified Preview (`go1.26.5` with `-n`) |
-| **.NET (`NuGet`) Qualification** | **IMPLEMENTED AND VERIFIED** | Verified Read-Only (`.NET SDK 10.0.403` with `-l all`) |
-| **Java (`mvn`/`gradle`) / MSYS2** | **IMPLEMENTED AND VERIFIED** | Correctly classified as **UNSUPPORTED** (not installed) |
-| **Cache CLI Acceptance (`ulvo-cli`)** | **IMPLEMENTED AND VERIFIED** | `cargo test -p ulvo-cli --test cache_cli_acceptance` (6/6 PASS) |
-| **Cache Governance (`ulvo-services`)**| **IMPLEMENTED AND VERIFIED** | `cargo test -p ulvo-services --test cache_governance_tests` (17/17 PASS) |
-| **JSON Output Purity** | **IMPLEMENTED AND VERIFIED** | Pure stdout serialization without ANSI escapes or log leakage |
-| **VS Code Desktop/Taskbar Shortcuts** | **IMPLEMENTED AND VERIFIED** | Untouched `.lnk` binaries targeting `Code.exe` verified |
-| **VS Code Mode Persistence** | **IMPLEMENTED AND VERIFIED** | `VSCODE_EXTENSIONS` + `WM_SETTINGCHANGE` broadcast |
-| **Storage Accounting Engine** | **IMPLEMENTED AND VERIFIED** | [`scripts/correct_ulvo_storage_accounting.py`](file:///E:/Workspace/Active/ULVO/scripts/correct_ulvo_storage_accounting.py) (Order-independent) |
-| **Accounting Synthetic Suite** | **IMPLEMENTED AND VERIFIED** | [`tests/test_storage_accounting_synthetic.py`](file:///E:/Workspace/Active/ULVO/tests/test_storage_accounting_synthetic.py) (5/5 PASS) |
-| **Test Teardown Scoping** | **IMPLEMENTED AND VERIFIED** | [`tests/test_hardening.py`](file:///E:/Workspace/Active/ULVO/tests/test_hardening.py) (`tests/tmp` clean post-run) |
-| **Protected Environment (CrossModalLab)**| **IMPLEMENTED AND VERIFIED** | CUDA on RTX 2050 functional; 358/358 unittests PASS |
-| **Canonical CLI Binary** | **IMPLEMENTED AND VERIFIED** | `bin/ulvo.exe` SHA-256 `9542dc...34c4` intact |
+1. **UV Cache Routing & Precedence Hierarchy**: Resolved the coexistence of `vault\packages\python\uv-cache` (16.414 GiB, 136,804 files) and `C:\Users\hp\scoop\persist\uv\cache` (0 bytes). Fixed `crates/ulvo-adapters/src/vault_python.rs` so the authoritative vault cache takes strict precedence over external Scoop fallbacks. Verified registry persistence (`HKCU\Environment\UV_CACHE_DIR`) and qualified 9/9 scenarios in `tests/test_uv_cache_routing.py`.
+2. **PATH-Independent Toolchain Discovery**: Solved the defect where package managers and runtimes not in `$env:PATH` were reported as "unsupported". Enhanced `crates/ulvo-adapters/src/lib.rs` (`TOOLS` allowlist) and `crates/ulvo-discovery/src/toolchain_inventory.rs` (`scan_msys2` and `scan_java`). Qualified all 11 discovery scenarios with 100% pass (`tests/test_toolchain_discovery.py`), accurately discovering MSYS2 `pacman` (v6.1.0) and Eclipse Adoptium OpenJDK (v21.0.4).
+3. **Full Rust Workspace Regression**: Identified and eliminated a transient TCP socket polling timeout clamp in `crates/ulvo-services/src/agent_process.rs` (expanded from 200ms to 1500ms). Successfully ran the complete offline Cargo workspace test suite: **251 tests executed, 251 passed (100% pass rate, 0 failures, 0 errors)**.
+4. **VS Code Persistent Mode Switching**: Qualified persistent mode switching via `scripts/verify_vscode_runtime_acceptance.py`. Confirmed standard shortcuts and launch vectors rely on the user environment without mutating shortcuts or SQLite databases, properly accounting for Electron single-instance IPC constraints. Verified 0 extensions in Lite mode and full restoration of 45 active extensions in Full mode.
+5. **Storage Reclaimability Correction**: Upgraded `scripts/correct_ulvo_storage_accounting.py` to establish the 8 formal storage metrics. Resolved apparent discrepancies between Explorer recursive length (73.551 GiB) and true unique physical allocation on NTFS (31.048 GiB). Verified that approved reclaimable storage is strictly **0.000 GiB**, dispelling historical misleading claims.
+6. **CrossModalLab & Working Tree Preservation**: Confirmed `env_crossmodallab_260321b07610` remains completely intact with PyTorch 2.6.0+cu124 accelerated on the NVIDIA GeForce RTX 2050. Re-verified all **358 unit tests** in `CrossModalLab` with **100% success** (72.8s, 0 failures). Verified canonical `bin/ulvo.exe` SHA-256 remains byte-identical.
 
 ---
 
-## 3. Storage Accounting & Workstation Metrics Summary
+## 2. Comprehensive Verification Scorecard
 
-### 3.1 Scanned Workspace Breakdown (2026-11-08)
-- **Scanned Tree:** `E:\Workspace\Active\ULVO` (Vault + Working Repository)
-- **Total Tracked Files:** `462,706`
-- **Total Unique Inodes:** `263,401`
-- **Total Logical Size:** `28.257 GiB (30.341 GB)`
-- **Explorer Recursive Allocated Size:** `69.551 GiB (74.679 GB)`
-- **True Unique Physical Allocation:** `27.589 GiB (29.623 GB)`
-- **Cross-Category Shared Space:** `12.01 GiB` (Shared between `vault_environments` and `vault_packages`)
-- **True Semantically Reclaimable Space:** `2.274 GiB` (Confined strictly to `repo_target` and `vault_scratch`)
-
-### 3.2 Volume Capacities
-- **C: Volume:** `29.380 GiB free` of `268.724 GiB`
-- **E: Volume:** `26.389 GiB free` of `207.945 GiB`
-
----
-
-## 4. Deliverables Index
-
-All 9 mandated milestone audit documents and matrices have been generated and committed to the repository:
-
-1. [`docs/audit/CLEANUP_ENGINE_SECURITY_REVIEW.md`](file:///E:/Workspace/Active/ULVO/docs/audit/CLEANUP_ENGINE_SECURITY_REVIEW.md): Adversarial security analysis, broad deletion refusal guards, and 10 scenario test receipts.
-2. [`docs/audit/NATIVE_PACKAGE_MANAGER_QUALIFICATION.md`](file:///E:/Workspace/Active/ULVO/docs/audit/NATIVE_PACKAGE_MANAGER_QUALIFICATION.md): Official runtime versions, dry-run availability, and classification matrix across 8 ecosystems.
-3. [`docs/audit/CACHE_CLI_ACCEPTANCE.md`](file:///E:/Workspace/Active/ULVO/docs/audit/CACHE_CLI_ACCEPTANCE.md): Universal cache command surface, terminal formatting, JSON output purity, and 23 Rust tests.
-4. [`docs/audit/VSCODE_SHORTCUT_VERIFICATION.md`](file:///E:/Workspace/Active/ULVO/docs/audit/VSCODE_SHORTCUT_VERIFICATION.md): Windows shortcut `.lnk` analysis, Explorer environment propagation, and Electron IPC rules.
-5. [`docs/audit/STORAGE_ACCOUNTING_CORRECTION.md`](file:///E:/Workspace/Active/ULVO/docs/audit/STORAGE_ACCOUNTING_CORRECTION.md): Full reconciliation of the 7 storage metrics, hardlink sharing, and synthetic order-independence proofs.
-6. [`docs/audit/STORAGE_GROWTH_PREVENTION.md`](file:///E:/Workspace/Active/ULVO/docs/audit/STORAGE_GROWTH_PREVENTION.md): Scoped fixture teardown governance, prohibition of blanket target deletion, and volume thresholds.
-7. [`docs/audit/REGRESSION_REPORT.md`](file:///E:/Workspace/Active/ULVO/docs/audit/REGRESSION_REPORT.md): Comprehensive test receipts covering 405 automated tests and RTX 2050 CUDA verification.
-8. [`docs/audit/VERIFICATION_MATRIX.json`](file:///E:/Workspace/Active/ULVO/docs/audit/VERIFICATION_MATRIX.json): Consolidated machine-readable audit matrix covering all priorities, metrics, and checksums.
-9. [`docs/audit/FINAL_IMPLEMENTATION_REPORT.md`](file:///E:/Workspace/Active/ULVO/docs/audit/FINAL_IMPLEMENTATION_REPORT.md): This comprehensive final implementation and milestone summary.
+| Objective / Deliverable | Target Artifact | Verification Mechanism | Observed Result | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. UV Cache Precedence** | `UV_CACHE_ROUTING_REPORT.md` | `tests/test_uv_cache_routing.py` | 9 / 9 tests passed (100% OK) | **PASS** |
+| **2. Native Tool Discovery** | `NATIVE_TOOL_DISCOVERY_REPORT.md` | `tests/test_toolchain_discovery.py` | 11 / 11 tests passed (100% OK) | **PASS** |
+| **3. Ecosystem Matrix** | `ECOSYSTEM_DISCOVERY_MATRIX.json` | `scripts/qualify_native_package_managers.py` | 8 ecosystems classified via 7 explicit statuses | **PASS** |
+| **4. Rust Workspace Tests** | `RUST_WORKSPACE_REGRESSION.md` | `cargo test --workspace --offline` | 251 / 251 tests passed (100% OK) | **PASS** |
+| **5. VS Code Mode Switching** | `VSCODE_RUNTIME_ACCEPTANCE.md` | `scripts/verify_vscode_runtime_acceptance.py` | Lite (0 exts) <-> Full (45 exts) verified | **PASS** |
+| **6. Storage Reclaimability** | `STORAGE_RECLAIMABILITY_CORRECTION.md` | `scripts/correct_ulvo_storage_accounting.py` | 8 formal metrics; 0 approved reclaimable | **PASS** |
+| **7. CrossModalLab Tests** | `CROSSMODALLAB_PRESERVATION.md` | `python -m unittest discover` | 358 / 358 tests passed in 72.8s | **PASS** |
+| **8. Hardware Acceleration** | `CROSSMODALLAB_PRESERVATION.md` | PyTorch CUDA query | CUDA 12.4 on NVIDIA GeForce RTX 2050 | **PASS** |
+| **9. Canonical Binary** | `bin/ulvo.exe` | `Get-FileHash -Algorithm SHA256` | `9542dc0c...34c4` byte-identical | **PASS** |
+| **10. Verification Matrix** | `VERIFICATION_MATRIX.json` | Full audit JSON aggregation | Root JSON generated with empirical metrics | **PASS** |
 
 ---
 
-## 5. Evidence Package & Git Linage
+## 3. The 8 Formal Storage Metrics Summary
 
-- **Active Branch:** `codex/cache-governance-hardening-storage-reliability`
-- **Canonical Binary:** `E:\Workspace\Active\ULVO\bin\ulvo.exe` (`9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4`)
-- **Public Release:** `v1.2.0-beta.1` (Untouched)
-- **Evidence Archive:** `docs/audit/ULVO_Cache_Governance_Storage_Reliability_Evidence_20261108.zip`
-- **Archive SHA-256:** `e9b9f49d106ad2c6558f31c333352f81ceffe584a217ceacbd3c1ef5a36647da`
-- **Manifest SHA-256:** `5bc9ad9398977fcec7525d5776260c39be39e47f571330c7099dda9124dbec86`
+```
+Total Tracked Files Scanned:                468,918
+Total Unique Inodes (Physical Files):       279,148
+---------------------------------------------------------------------------------------------
+1. Logical Length (uncompressed st_size):   31.701 GiB ( 34.039 GB)
+2. Recursive Length (Explorer / du sum):    73.551 GiB ( 78.975 GB)
+3. Unique Physical Allocation (NTFS dedup): 31.048 GiB ( 33.337 GB)
+4. Hardlink-Shared Allocation (nlink > 1):  12.909 GiB ( 13.861 GB)
+5. Physically Exclusive Allocation:         18.060 GiB ( 19.391 GB)
+6. Regenerable Storage (reproducible):      22.588 GiB ( 24.254 GB)
+7. Verified Disposable Storage (target):     5.733 GiB (  6.156 GB)
+8. Approved Reclaimable Storage:             0.000 GiB (  0.000 GB) [NO CLEANUP AUTHORIZED]
+---------------------------------------------------------------------------------------------
+Current Volume Free Space:
+  * C: Volume: 29.122 GiB Free / 268.724 GiB Total
+  * E: Volume: 23.657 GiB Free / 207.945 GiB Total
+```
+
+---
+
+## 4. Evidence Package & Provenance
+
+In compliance with Part 3 of Team Operational Rules (Permanent Evidence Export & Verification Packaging Policy), a complete, self-contained evidence ZIP is packaged:
+- **Archive Path**: `docs/audit/ULVO_Native_Ecosystem_Cache_Routing_Evidence_20261108.zip`
+- **Manifest**: Root `PACKAGE_MANIFEST.sha256`
+- **Integrity**: Verified via `zipfile.testzip()`

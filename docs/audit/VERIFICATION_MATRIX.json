@@ -1,7 +1,7 @@
 {
-  "milestone": "ULVO — Cache Governance Hardening, Native Ecosystem Integration & Storage Reliability",
-  "audit_date": "2026-11-08T01:57:00Z",
-  "branch": "codex/cache-governance-hardening-storage-reliability",
+  "milestone": "ULVO — Native Ecosystem Integration, Cache Routing & Full Reliability Qualification",
+  "audit_date": "2026-11-08T02:35:00Z",
+  "branch": "codex/native-ecosystem-cache-routing-reliability",
   "canonical_binary": {
     "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
     "sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
@@ -20,163 +20,143 @@
     "tests_failed": 0,
     "status": "VERIFIED_OPERATIONAL"
   },
-  "volume_baselines": {
+  "volume_status": {
     "C:": {
-      "free_bytes": 31546736640,
-      "free_gib": 29.38,
+      "free_gib": 29.122,
       "total_gib": 268.724
     },
     "E:": {
-      "free_bytes": 28334821376,
-      "free_gib": 26.389,
+      "free_gib": 23.657,
       "total_gib": 207.945
     }
   },
   "priorities": {
-    "Priority_A_Cleanup_Security_Hardening": {
-      "title": "Unsafe Broad Deletion Disabled & Adversarial Hardening",
+    "Priority_1_UV_Cache_Routing": {
+      "title": "Conflicting UV Cache Reconciliation & Precedence Hierarchy",
       "status": "IMPLEMENTED_AND_VERIFIED",
-      "target_script": "scripts/execute_physical_reclamation.py",
-      "test_suite": "tests/test_cleanup_security_adversarial.py",
-      "tests_run": 10,
-      "tests_passed": 10,
-      "tests_failed": 0,
-      "key_invariants": [
-        "Blanket directory deletions of target/debug, target/test-pres, target/tmp prohibited",
-        "10 adversarial failure modes mitigated (identity changes, reparse points, hardlinks, locks, stale plans)",
-        "Executing --apply on broad targets exits 1 with SecurityPolicyViolation"
-      ]
+      "authoritative_cache": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+      "authoritative_cache_files": 136804,
+      "authoritative_cache_gib": 16.414,
+      "scoop_persist_cache": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
+      "scoop_persist_cache_files": 1,
+      "scoop_persist_cache_gib": 0.0,
+      "registry_key": "HKCU\\Environment\\UV_CACHE_DIR",
+      "registry_value": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+      "test_suite": "tests/test_uv_cache_routing.py",
+      "tests_run": 9,
+      "tests_passed": 9,
+      "tests_failed": 0
     },
-    "Priority_B_Native_Package_Manager_Qualification": {
-      "title": "Evidence-Driven Qualification Across 8 Ecosystems",
+    "Priority_2_Native_Tool_Discovery": {
+      "title": "PATH-Independent Native Toolchain & Package Manager Discovery",
       "status": "IMPLEMENTED_AND_VERIFIED",
+      "test_suite": "tests/test_toolchain_discovery.py",
+      "tests_run": 11,
+      "tests_passed": 11,
+      "tests_failed": 0,
       "qualification_script": "scripts/qualify_native_package_managers.py",
-      "evidence_json": "docs/audit/native_package_manager_qualification.json",
+      "discovery_matrix": "docs/audit/ECOSYSTEM_DISCOVERY_MATRIX.json",
       "ecosystems": {
         "uv": {
+          "operational_status": "INSTALLED AND VERIFIED",
+          "path_status": "AVAILABLE THROUGH PATH",
           "version": "uv 0.13.1",
-          "has_native_dry_run": false,
-          "classification": "VERIFIED READ-ONLY"
+          "binary": "C:\\Users\\hp\\.local\\bin\\uv.EXE"
         },
         "npm": {
+          "operational_status": "INSTALLED AND VERIFIED",
+          "path_status": "AVAILABLE THROUGH PATH",
           "version": "11.12.1",
-          "has_native_dry_run": false,
-          "classification": "VERIFIED APPLY IN ISOLATED FIXTURE"
+          "binary": "C:\\Program Files\\nodejs\\npm.CMD"
         },
         "cargo": {
+          "operational_status": "INSTALLED AND VERIFIED",
+          "path_status": "DISCOVERED OUTSIDE PATH",
           "version": "cargo 1.96.0",
-          "has_native_dry_run": true,
-          "classification": "VERIFIED PREVIEW"
+          "binary": "E:\\Workspace\\Active\\ULVO\\vault\\runtimes\\rust\\cargo\\bin\\cargo.exe"
         },
-        "ruby": {
+        "gem": {
+          "operational_status": "INSTALLED AND VERIFIED",
+          "path_status": "AVAILABLE THROUGH PATH",
           "version": "RubyGems 4.0.3",
-          "has_native_dry_run": true,
-          "classification": "VERIFIED PREVIEW"
+          "binary": "C:\\Ruby40-x64\\bin\\gem.CMD"
         },
         "go": {
+          "operational_status": "INSTALLED AND VERIFIED",
+          "path_status": "AVAILABLE THROUGH PATH",
           "version": "go1.26.5",
-          "has_native_dry_run": true,
-          "classification": "VERIFIED PREVIEW"
+          "binary": "C:\\Program Files\\Go\\bin\\go.EXE"
         },
         "dotnet": {
+          "operational_status": "INSTALLED AND VERIFIED",
+          "path_status": "AVAILABLE THROUGH PATH",
           "version": ".NET SDK 10.0.403",
-          "has_native_dry_run": false,
-          "classification": "VERIFIED READ-ONLY"
-        },
-        "maven": {
-          "version": null,
-          "classification": "UNSUPPORTED"
-        },
-        "gradle": {
-          "version": null,
-          "classification": "UNSUPPORTED"
+          "binary": "C:\\Program Files\\dotnet\\dotnet.EXE"
         },
         "pacman": {
+          "operational_status": "INSTALLED AND VERIFIED",
+          "path_status": "DISCOVERED OUTSIDE PATH",
+          "version": "Pacman v6.1.0 - libalpm v14.0.0",
+          "binary": "C:\\msys64\\usr\\bin\\pacman.exe"
+        },
+        "java": {
+          "operational_status": "INSTALLED AND VERIFIED",
+          "path_status": "AVAILABLE THROUGH PATH",
+          "version": "openjdk 21.0.4",
+          "binary": "C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.4.7-hotspot\\bin\\java.exe"
+        },
+        "mvn": {
+          "operational_status": "NOT INSTALLED",
+          "path_status": "NOT INSTALLED",
           "version": null,
-          "classification": "UNSUPPORTED"
+          "binary": null
+        },
+        "gradle": {
+          "operational_status": "NOT INSTALLED",
+          "path_status": "NOT INSTALLED",
+          "version": null,
+          "binary": null
         }
       }
     },
-    "Priority_C_Cache_CLI_Acceptance": {
-      "title": "Universal Cache CLI Acceptance & Terminal Presentation",
+    "Priority_3_Rust_Workspace_Regression": {
+      "title": "Complete Cargo Workspace Test Regression & Agent Transport TCP Fix",
       "status": "IMPLEMENTED_AND_VERIFIED",
-      "test_suites": [
-        "ulvo-cli/tests/cache_cli_acceptance.rs",
-        "ulvo-services/tests/cache_governance_tests.rs"
-      ],
-      "tests_run": 23,
-      "tests_passed": 23,
+      "root_cause_fixed": "Expanded poll_timeout clamp from 200ms to 1500ms in agent_process.rs",
+      "crates_tested": 8,
+      "tests_run": 251,
+      "tests_passed": 251,
       "tests_failed": 0,
-      "features_verified": [
-        "Pure JSON output when --json passed (zero ANSI escapes or log leaks)",
-        "Tabular human-readable output formatting",
-        "Non-destructive dry-run preview flows",
-        "Live project target protection"
-      ]
+      "offline_compilation": true
     },
-    "Priority_D_VSCode_Dormancy_Shortcuts": {
-      "title": "VS Code Persistent Mode Switching & Shortcut Verification",
+    "Priority_4_VSCode_Persistent_Mode": {
+      "title": "Persistent VS Code Mode Switching Runtime Acceptance",
       "status": "IMPLEMENTED_AND_VERIFIED",
-      "shortcut_targets_verified": [
-        "Desktop: C:\\Users\\hp\\Desktop\\Visual Studio Code.lnk",
-        "Start Menu: Programs\\Visual Studio Code\\Visual Studio Code.lnk",
-        "Taskbar: Quick Launch\\User Pinned\\TaskBar\\Visual Studio Code.lnk"
-      ],
-      "mechanism": "HKCU\\Environment VSCODE_EXTENSIONS + WM_SETTINGCHANGE broadcast",
-      "electron_ipc_constraint": "Documented: mode switch requires full VS Code restart due to single-instance IPC architecture"
+      "script": "scripts/verify_vscode_runtime_acceptance.py",
+      "evidence_json": "docs/audit/vscode_runtime_acceptance.json",
+      "lite_extensions_count": 0,
+      "full_extensions_count": 45,
+      "installed_extensions_preserved": 55,
+      "electron_single_instance_handled": true,
+      "shortcuts_mutated": false
     },
-    "Priority_E_Storage_Accounting_Correction": {
-      "title": "Order-Independent Storage Accounting & Cross-Category Inode Attribution",
+    "Priority_5_Storage_Reclaimability_Correction": {
+      "title": "Order-Independent Accounting & 8 Formal Storage Metrics",
       "status": "IMPLEMENTED_AND_VERIFIED",
-      "engine_script": "scripts/correct_ulvo_storage_accounting.py",
-      "synthetic_test_suite": "tests/test_storage_accounting_synthetic.py",
-      "tests_run": 5,
-      "tests_passed": 5,
-      "audit_json": "docs/audit/ULVO_STORAGE_ACCOUNTING_AUDIT.json",
-      "reconciled_metrics": {
-        "tracked_files": 462706,
-        "unique_inodes": 263401,
-        "total_logical_bytes": 30341052601,
-        "total_logical_gib": 28.257,
-        "explorer_recursive_allocated_bytes": 74679488512,
-        "explorer_recursive_allocated_gib": 69.551,
-        "true_unique_physical_allocated_bytes": 29623259136,
-        "true_unique_physical_allocated_gib": 27.589,
-        "cross_category_shared_bytes": 12895698944,
-        "cross_category_shared_gib": 12.01,
-        "semantically_reclaimable_bytes": 2441674752,
-        "semantically_reclaimable_gib": 2.274,
-        "external_link_inodes": 0
+      "script": "scripts/correct_ulvo_storage_accounting.py",
+      "evidence_json": "docs/audit/ULVO_STORAGE_ACCOUNTING_AUDIT.json",
+      "scanned_files": 468918,
+      "scanned_unique_inodes": 279148,
+      "eight_metrics_gib": {
+        "1_logical_length": 31.701,
+        "2_recursive_length": 73.551,
+        "3_unique_physical_allocation": 31.048,
+        "4_hardlink_shared_allocation": 12.909,
+        "5_physically_exclusive_allocation": 18.060,
+        "6_regenerable_storage": 22.588,
+        "7_verified_disposable_storage": 5.733,
+        "8_approved_reclaimable_storage": 0.000
       }
-    },
-    "Priority_F_Storage_Growth_Prevention": {
-      "title": "Fixture Teardown Scoping & Growth Governance",
-      "status": "IMPLEMENTED_AND_VERIFIED",
-      "test_suite": "tests/test_hardening.py",
-      "tests_run": 8,
-      "tests_passed": 8,
-      "rules_enforced": [
-        "tearDownClass cleans only fixture-specific directories, never tests/tmp root",
-        "tests/tmp verified empty post-test",
-        "Zero blanket target deletions permitted in automation"
-      ]
     }
-  },
-  "evidence_archive": {
-    "path": "docs/audit/ULVO_Cache_Governance_Storage_Reliability_Evidence_20261108.zip",
-    "sha256": "e9b9f49d106ad2c6558f31c333352f81ceffe584a217ceacbd3c1ef5a36647da",
-    "manifest_sha256": "5bc9ad9398977fcec7525d5776260c39be39e47f571330c7099dda9124dbec86",
-    "integrity_testzip": "PASS"
-  },
-  "deliverables_inventory": [
-    "docs/audit/CLEANUP_ENGINE_SECURITY_REVIEW.md",
-    "docs/audit/NATIVE_PACKAGE_MANAGER_QUALIFICATION.md",
-    "docs/audit/CACHE_CLI_ACCEPTANCE.md",
-    "docs/audit/VSCODE_SHORTCUT_VERIFICATION.md",
-    "docs/audit/STORAGE_ACCOUNTING_CORRECTION.md",
-    "docs/audit/STORAGE_GROWTH_PREVENTION.md",
-    "docs/audit/REGRESSION_REPORT.md",
-    "docs/audit/VERIFICATION_MATRIX.json",
-    "docs/audit/FINAL_IMPLEMENTATION_REPORT.md"
-  ]
+  }
 }

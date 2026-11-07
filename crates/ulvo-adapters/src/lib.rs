@@ -26,6 +26,7 @@ use ulvo_core::Backend;
 pub const TOOLS: &[(&str, &[&str], &str)] = &[
     ("python", &["--version"], "interpreter"),
     ("python3", &["--version"], "interpreter"),
+    ("uv", &["--version"], "package_manager"),
     ("node", &["--version"], "interpreter"),
     ("java", &["-version"], "runtime"), ("javac", &["-version"], "compiler"),
     ("go", &["version"], "compiler"), ("ruby", &["--version"], "interpreter"),
@@ -35,6 +36,7 @@ pub const TOOLS: &[(&str, &[&str], &str)] = &[
     ("ninja", &["--version"], "build_tool"),
     ("clangd", &["--version"], "language_server"),
     ("nvcc", &["--version"], "compiler"),
+    ("pacman", &["--version"], "package_manager"),
 ];
 
 pub fn classify_path(path: &str, host: Backend) -> Backend {

@@ -1,0 +1,97 @@
+{
+  "timestamp": "2026-11-08T02:20:22.5764285+05:30",
+  "environment": {
+    "hkcu_registry_uv_cache_dir": {
+      "value": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+      "type": 1
+    },
+    "hklm_registry_uv_cache_dir": null,
+    "process_uv_cache_dir": "C:\\Users\\hp\\scoop\\persist\\uv\\cache"
+  },
+  "executables": {
+    "E:\\Workspace\\Active\\ULVO\\vault\\bin\\uv.exe": {
+      "exists": true,
+      "version": "uv 0.13.1 (62faed335 2026-10-13 x86_64-pc-windows-msvc)",
+      "sha256": "4075a09490327d2bedfacc807fa48252fb93647c5bd7ef28f00e579160ea3fb5",
+      "ownership": "ULVO Managed Vault",
+      "effective_cache_in_current_process": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
+      "effective_cache_without_env_var": "C:\\Users\\hp\\AppData\\Local\\uv\\cache",
+      "effective_cache_with_explicit_env": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+      "effective_cache_with_cli_flag": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache"
+    },
+    "C:\\Users\\hp\\.local\\bin\\uv.exe": {
+      "exists": true,
+      "version": "uv 0.13.1 (62faed335 2026-10-13 x86_64-pc-windows-msvc)",
+      "sha256": "4075a09490327d2bedfacc807fa48252fb93647c5bd7ef28f00e579160ea3fb5",
+      "ownership": "User-Local (Astral Installer)",
+      "effective_cache_in_current_process": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
+      "effective_cache_without_env_var": "C:\\Users\\hp\\AppData\\Local\\uv\\cache",
+      "effective_cache_with_explicit_env": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+      "effective_cache_with_cli_flag": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache"
+    },
+    "C:\\Users\\hp\\scoop\\shims\\uv.exe": {
+      "exists": true,
+      "version": "uv 0.12.10 (3c979abda 2026-09-04 x86_64-pc-windows-msvc)",
+      "sha256": "140e3801d8adeda639a21b14e62b93a4c7d26b7a758421f43c82be59753be49b",
+      "ownership": "Scoop Package Manager",
+      "effective_cache_in_current_process": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
+      "effective_cache_without_env_var": "C:\\Users\\hp\\AppData\\Local\\uv\\cache",
+      "effective_cache_with_explicit_env": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+      "effective_cache_with_cli_flag": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache"
+    },
+    "C:\\Users\\hp\\scoop\\apps\\uv\\0.12.10\\uv.exe": {
+      "exists": true,
+      "version": "uv 0.12.10 (3c979abda 2026-09-04 x86_64-pc-windows-msvc)",
+      "sha256": "a8bf95637ba520491de06713d718a55b90f18d127980b9531fd8fc5a8e99dc1d",
+      "ownership": "Scoop Package Manager",
+      "effective_cache_in_current_process": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
+      "effective_cache_without_env_var": "C:\\Users\\hp\\AppData\\Local\\uv\\cache",
+      "effective_cache_with_explicit_env": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+      "effective_cache_with_cli_flag": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache"
+    },
+    "C:\\Users\\hp\\AppData\\Local\\uv\\uv.exe": {
+      "exists": false
+    }
+  },
+  "caches": {
+    "authoritative_vault": {
+      "path": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+      "role": "Authoritative ULVO Vault Cache",
+      "stats": {
+        "exists": true,
+        "files": 136804,
+        "bytes": 17624849046,
+        "gib": 16.41441979072988,
+        "top_subdirectories": [
+          "archive-v0",
+          "builds-v0",
+          "git-v1",
+          "interpreter-v4",
+          "sdists-v10",
+          "simple-v26",
+          "wheels-v7"
+        ]
+      }
+    },
+    "scoop_persist": {
+      "path": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
+      "role": "External Scoop Persist Store",
+      "stats": {
+        "exists": true,
+        "files": 1,
+        "bytes": 0,
+        "gib": 0.0,
+        "top_subdirectories": []
+      }
+    },
+    "default_localappdata": {
+      "path": "C:\\Users\\hp\\AppData\\Local\\uv\\cache",
+      "role": "Default User LocalAppData Store",
+      "stats": {
+        "exists": false,
+        "files": 0,
+        "bytes": 0
+      }
+    }
+  }
+}

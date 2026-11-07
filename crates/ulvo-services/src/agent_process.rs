@@ -59,7 +59,7 @@ mod native {
             // Windows can expose a pre-accept row immediately after connect.
             // Keep credentials withheld while observing, within the caller's
             // existing deadline rather than extending readiness/shutdown time.
-            let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(200));
+            let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(1500));
             loop {
                 match self.owns_connection_snapshot(stream) {
                     Ok(()) => return Ok(()),

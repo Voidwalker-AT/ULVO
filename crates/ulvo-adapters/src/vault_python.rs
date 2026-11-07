@@ -77,13 +77,32 @@ pub fn find_uv_executable() -> Option<PathBuf> {
 }
 
 pub fn find_uv_cache_dir() -> Option<PathBuf> {
+    // 1. Explicit UV_CACHE_DIR environment variable takes highest precedence
+    if let Ok(env_cache) = std::env::var("UV_CACHE_DIR") {
+        let p = PathBuf::from(env_cache.trim());
+        if !p.as_os_str().is_empty() && p.is_dir() {
+            return Some(p);
+        }
+    }
+    // 2. Authoritative ULVO vault package cache directory
+    if let Ok(vault_env) = std::env::var("ULVO_VAULT_ROOT") {
+        let vault_cache = PathBuf::from(vault_env).join("packages").join("python").join("uv-cache");
+        if vault_cache.is_dir() {
+            return Some(vault_cache);
+        }
+    }
+    let canonical_vault_cache = PathBuf::from(r"E:\Workspace\Active\ULVO\vault\packages\python\uv-cache");
+    if canonical_vault_cache.is_dir() {
+        return Some(canonical_vault_cache);
+    }
+    // 3. User profile scoop persist directory fallback
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
-        // Scoop persist directory
         let scoop_cache = PathBuf::from(&userprofile).join("scoop/persist/uv/cache");
         if scoop_cache.is_dir() {
             return Some(scoop_cache);
         }
     }
+    // 4. Default user LocalAppData cache directory
     if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
         let default_cache = PathBuf::from(&localappdata).join("uv/cache");
         if default_cache.is_dir() {
@@ -206,6 +225,13 @@ pub fn discover_python_resources(vault_root: &Path) -> Result<Vec<Resource>, Str
 
         // 3. Discover uv cache store if present
         if let Some(cache_dir) = cache_dir_opt {
+            let is_vault_managed = cache_dir.starts_with(r"E:\Workspace\Active\ULVO\vault")
+                || std::env::var("ULVO_VAULT_ROOT").map(|vr| cache_dir.starts_with(&vr)).unwrap_or(false);
+            let ownership = if is_vault_managed {
+                Ownership::Managed
+            } else {
+                Ownership::External
+            };
             resources.push(Resource::new(
                 ResourceKind::PackageStore,
                 Ecosystem::Python,
@@ -217,9 +243,16 @@ pub fn discover_python_resources(vault_root: &Path) -> Result<Vec<Resource>, Str
                 Abi::None,
                 Some(cache_dir.to_string_lossy().to_string()),
                 Some("uv".into()),
-                Ownership::External,
+                ownership,
                 VerificationStatus::Discovered,
-                None,
+                Some(Provenance {
+                    source_type: if is_vault_managed { "vault_package_store".into() } else { "external_tool".into() },
+                    canonical_url: None,
+                    expected_sha256: None,
+                    actual_sha256: None,
+                    manifest_path: None,
+                    notes: Some(format!("Discovered uv cache store at {}", cache_dir.display())),
+                }),
                 vec!["package_store".into(), "wheel_cache".into()],
             ));
         }

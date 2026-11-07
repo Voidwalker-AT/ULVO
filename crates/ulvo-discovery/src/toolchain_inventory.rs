@@ -118,6 +118,7 @@ impl UniversalToolchainScanner {
         self.scan_known_install_roots(&mut results);
         self.scan_msys2(&mut results);
         self.scan_vault_toolchains(&mut results);
+        self.scan_java(&mut results);
         self.scan_wsl_metadata(&mut results);
         self.scan_vscode_settings(&mut results);
 
@@ -259,42 +260,110 @@ impl UniversalToolchainScanner {
         report
     }
     fn scan_msys2(&self, results: &mut Vec<DiscoveredToolchain>) {
-        let msys_root = std::env::var_os("SystemDrive").map(|drive| PathBuf::from(format!("{}\\msys64", drive.to_string_lossy()))).unwrap_or_default();
-        if ulvo_adapters::reject_links(&msys_root).is_err() { return; }
-        if !msys_root.is_dir() {
-            return;
+        let mut roots = Vec::new();
+        if let Some(drive) = std::env::var_os("SystemDrive") {
+            roots.push(PathBuf::from(format!("{}\\msys64", drive.to_string_lossy())));
         }
+        for d in ["C", "D", "E"] {
+            roots.push(PathBuf::from(format!(r"{d}:\msys64")));
+        }
+        roots.sort();
+        roots.dedup();
 
         let subsystems = ["ucrt64", "mingw64", "clang64", "usr"];
-        for sub in &subsystems {
-            let bin_dir = msys_root.join(sub).join("bin");
-            if !bin_dir.is_dir() {
-                continue;
-            }
+        for msys_root in roots {
+            if ulvo_adapters::reject_links(&msys_root).is_err() { continue; }
+            if !msys_root.is_dir() { continue; }
 
-            let candidates = [
-                ("gcc.exe", "gcc", ResourceKind::Compiler),
-                ("g++.exe", "g++", ResourceKind::Compiler),
-                ("clang.exe", "clang", ResourceKind::Compiler),
-                ("make.exe", "make", ResourceKind::Toolchain),
-                ("ninja.exe", "ninja", ResourceKind::Toolchain),
-            ];
-
-            for (exe_file, tool_name, kind) in &candidates {
-                let exe = bin_dir.join(exe_file);
-                if exe.is_file() {
-                    results.push(DiscoveredToolchain {
-                        name: format!("{tool_name}_{sub}"),
-                        executable_path: exe,
-                        version: None,
-                        backend: Backend::Msys2,
-                        ecosystem: Ecosystem::Cpp,
-                        kind: kind.clone(),
-                        ownership: Ownership::External,
-                        discovery_source: format!("msys2_{sub}"),
-                        capabilities: vec!["compiler".into()],
-                    });
+            for sub in &subsystems {
+                let bin_dir = msys_root.join(sub).join("bin");
+                if !bin_dir.is_dir() {
+                    continue;
                 }
+
+                let candidates = [
+                    ("gcc.exe", "gcc", ResourceKind::Compiler, vec!["compiler".into()]),
+                    ("g++.exe", "g++", ResourceKind::Compiler, vec!["compiler".into()]),
+                    ("clang.exe", "clang", ResourceKind::Compiler, vec!["compiler".into()]),
+                    ("make.exe", "make", ResourceKind::Toolchain, vec!["build_tool".into()]),
+                    ("ninja.exe", "ninja", ResourceKind::Toolchain, vec!["build_tool".into()]),
+                    ("pacman.exe", "pacman", ResourceKind::PackageManager, vec!["package_manager".into()]),
+                ];
+
+                for (exe_file, tool_name, kind, caps) in &candidates {
+                    let exe = bin_dir.join(exe_file);
+                    if exe.is_file() {
+                        results.push(DiscoveredToolchain {
+                            name: format!("{tool_name}_{sub}"),
+                            executable_path: exe,
+                            version: None,
+                            backend: Backend::Msys2,
+                            ecosystem: Ecosystem::Cpp,
+                            kind: kind.clone(),
+                            ownership: Ownership::External,
+                            discovery_source: format!("msys2_{sub}"),
+                            capabilities: caps.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_java(&self, results: &mut Vec<DiscoveredToolchain>) {
+        let mut java_roots = Vec::new();
+        if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+            java_roots.push((PathBuf::from(java_home), "java_home_env"));
+        }
+        if let Some(jdk_home) = std::env::var_os("JDK_HOME") {
+            java_roots.push((PathBuf::from(jdk_home), "jdk_home_env"));
+        }
+        for drive in ["C", "D", "E"] {
+            for vendor in ["Eclipse Adoptium", "Java", "Microsoft", "Zulu"] {
+                let vendor_dir = PathBuf::from(format!(r"{drive}:\Program Files\{vendor}"));
+                if vendor_dir.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(&vendor_dir) {
+                        for entry in entries.flatten() {
+                            if entry.path().is_dir() {
+                                java_roots.push((entry.path(), "known_install_root"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (root, source) in java_roots {
+            if ulvo_adapters::reject_links(&root).is_err() { continue; }
+            let bin = root.join("bin");
+            if !bin.is_dir() { continue; }
+            let java_exe = bin.join("java.exe");
+            let javac_exe = bin.join("javac.exe");
+            if java_exe.is_file() {
+                results.push(DiscoveredToolchain {
+                    name: "java".into(),
+                    executable_path: java_exe,
+                    version: None,
+                    backend: Backend::Windows,
+                    ecosystem: Ecosystem::Java,
+                    kind: ResourceKind::LanguageRuntime,
+                    ownership: Ownership::External,
+                    discovery_source: source.into(),
+                    capabilities: vec!["runtime".into()],
+                });
+            }
+            if javac_exe.is_file() {
+                results.push(DiscoveredToolchain {
+                    name: "javac".into(),
+                    executable_path: javac_exe,
+                    version: None,
+                    backend: Backend::Windows,
+                    ecosystem: Ecosystem::Java,
+                    kind: ResourceKind::Compiler,
+                    ownership: Ownership::External,
+                    discovery_source: source.into(),
+                    capabilities: vec!["compiler".into()],
+                });
             }
         }
     }
