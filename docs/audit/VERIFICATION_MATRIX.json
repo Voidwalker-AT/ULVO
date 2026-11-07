@@ -1,136 +1,150 @@
 {
-  "schema_version": "1.0.0",
-  "audit_name": "ULVO E: Drive Forensic Storage Audit & Safe Space Recovery",
-  "audit_timestamp": "2026-11-07T23:25:00+05:30",
+  "schema_version": "2.0.0",
+  "audit_name": "ULVO VS Code Dormancy, Storage Accounting Reconciliation & Build Retention Safety Audit",
+  "audit_timestamp": "2026-11-08T00:03:00+05:30",
   "git_state": {
-    "branch": "codex/e-drive-forensic-storage-audit",
-    "base_commit": "552f52b7fe2292fc0eb61681033e3cf4abe1db46",
+    "branch": "codex/vscode-dormancy-storage-accounting",
+    "base_commit": "1b95e8f79feae9a22fd02c58d30928d04553aa0e",
     "working_tree_clean": false,
-    "untracked_audit_assets": [
-      "scripts/audit_e_root.py",
-      "scripts/audit_target.py",
-      "scripts/audit_ulvo_breakdown.py",
-      "scripts/find_recent_growth.py",
+    "active_subsystems_modified": [
+      "bin/vscode-lite.cmd",
+      "bin/vscode-lite.ps1",
+      "bin/vscode-full.cmd",
+      "bin/vscode-full.ps1",
+      "scripts/vscode_launcher.py",
       "scripts/reclaim_e_drive.py",
-      "docs/audit/"
+      "scripts/inspect_vscode_extensions.py",
+      "scripts/experiment_vscode_compression.py",
+      "scripts/reconcile_ulvo_storage.py"
     ]
   },
-  "environment": {
-    "os": "Windows 11 (NTFS)",
-    "cluster_size_bytes": 4096,
-    "volume_e": "E:\\",
-    "volume_c": "C:\\"
-  },
-  "storage_baselines": {
-    "c_drive": {
-      "total_bytes": 288539799552,
-      "initial_free_bytes": 29524140032,
-      "final_free_bytes": 29529378816,
-      "delta_bytes": 5238784,
-      "initial_free_gib": 27.496,
-      "final_free_gib": 27.501
-    },
-    "e_drive": {
-      "total_bytes": 223279575040,
-      "initial_free_bytes": 11409907712,
-      "final_free_bytes": 22731108352,
-      "peak_reclaimed_free_bytes": 23178829824,
-      "net_recovered_bytes": 11321200640,
-      "net_recovered_gib": 10.544,
-      "net_recovered_gb_decimal": 11.321,
-      "initial_free_gib": 10.626,
-      "final_free_gib": 21.170,
-      "initial_free_percentage": 5.11,
-      "final_free_percentage": 10.18,
-      "target_10gb_achieved": true
-    }
-  },
-  "binary_integrity": {
-    "canonical_cli_path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
-    "expected_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
-    "actual_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
-    "verified_match": true,
-    "status": "PASS"
-  },
-  "protected_research_qualification": {
-    "project": "CrossModalLab",
-    "project_path": "E:\\Workspace\\Active\\CrossModalLab",
-    "python_environment": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610",
-    "pytorch_version": "2.6.0+cu124",
-    "cuda_available": true,
-    "cuda_device_name": "NVIDIA GeForce RTX 2050",
-    "unittest_summary": {
-      "total_run": 358,
-      "passed": 358,
-      "failed": 0,
-      "errors": 0,
-      "skipped": 0,
-      "duration_seconds": 23.755,
-      "returncode": 0,
+  "vscode_lightweight_mode_qualification": {
+    "vscode_executable_resolved": "C:\\Users\\hp\\AppData\\Local\\Programs\\Microsoft VS Code\\bin\\code.cmd",
+    "resolution_method": "Dynamic PATH & Standard Windows Locations",
+    "vscode_version": "1.141.0",
+    "vscode_lite": {
+      "command": "bin/vscode-lite --dry-run E:\\Workspace\\Active\\CrossModalLab",
+      "flags_emitted": ["--disable-extensions", "--new-window"],
+      "running_instance_detection": true,
+      "mode_isolation": "Verified isolated new window",
+      "exit_code": 0,
       "status": "PASS"
+    },
+    "vscode_full": {
+      "command": "bin/vscode-full --dry-run E:\\Workspace\\Active\\CrossModalLab",
+      "flags_emitted": [],
+      "extension_availability": "Full normal extensions enabled",
+      "exit_code": 0,
+      "status": "PASS"
+    },
+    "preservation_checks": {
+      "extensions_directory_mutated": false,
+      "user_settings_modified": false,
+      "profiles_directory_preserved": true,
+      "profiles_detected": ["-286115e9", "-364b7b89", "-7492eea4", "1c9a7bbd", "793a6be8", "builtin"],
+      "update_metadata_preserved": true
     }
   },
-  "ulvo_cli_test_suite": {
-    "test_command": "cargo test --package ulvo-cli --offline",
-    "compiler": "cargo 1.96.0 (30a34c682 2026-05-25)",
-    "crates_tested": [
-      "ulvo-cli",
-      "ulvo-core",
-      "ulvo-adapters",
-      "ulvo-discovery",
-      "ulvo-services"
+  "vscode_compression_experiment": {
+    "target_directory": "E:\\Migrated_C_Drive\\.vscode\\extensions",
+    "total_extensions": 58,
+    "total_files": 43843,
+    "total_logical_bytes": 5148214506,
+    "total_physical_bytes": 5148214506,
+    "current_compression_ratio": "1.0:1 (0.0% compressed)",
+    "hardlinked_files": 0,
+    "reparse_points": 0,
+    "sample_evaluation": {
+      "architectures_tested": [
+        "Category A: Web/JS/CSS (markdown-preview-enhanced)",
+        "Category B: AST/Type Stubs (vscode-pylance)",
+        "Category C: Large Native PE (codeium)",
+        "Category D: UI Assemblies (mongodb-vscode)"
+      ],
+      "sample_uncompressed_mb": 405.69,
+      "sample_compressed_mb": 209.05,
+      "sample_saved_mb": 196.64,
+      "sample_compression_ratio": "1.94:1",
+      "sample_reduction_percentage": 48.5,
+      "hash_preservation_bit_for_bit": true,
+      "uncompressed_read_latency_ms": 1045.90,
+      "compressed_read_latency_ms": 1033.66,
+      "net_latency_delta_percent": -1.2,
+      "manifest_activation_valid": true,
+      "decompression_reversibility_verified": true
+    },
+    "full_directory_projection": {
+      "projected_physical_mb": 2529.99,
+      "projected_physical_gb": 2.47,
+      "projected_net_savings_mb": 2379.73,
+      "projected_net_savings_gb": 2.32,
+      "approval_plan_prepared": true
+    }
+  },
+  "ulvo_storage_accounting_reconciliation": {
+    "target_root": "E:\\Workspace\\Active\\ULVO",
+    "total_files": 468021,
+    "total_folders": 48849,
+    "unique_inodes": 268725,
+    "hardlinked_files": 278278,
+    "hardlink_percentage": 59.46,
+    "windows_explorer_logical_bytes": 76931985695,
+    "windows_explorer_logical_gib": 71.648,
+    "windows_explorer_size_on_disk_bytes": 75828667504,
+    "windows_explorer_size_on_disk_gib": 70.621,
+    "true_unique_physical_bytes": 31296028330,
+    "true_unique_physical_gib": 29.147,
+    "true_unique_physical_gb_decimal": 31.296,
+    "phantom_hardlink_inflation_bytes": 44532639174,
+    "phantom_hardlink_inflation_gib": 41.474,
+    "phantom_hardlink_inflation_gb_decimal": 44.533,
+    "inflation_ratio_percentage": 142.3,
+    "reconciliation_verdict": "EXPLAINED_AND_VERIFIED"
+  },
+  "cargo_retention_safety_fix": {
+    "script_path": "scripts/reclaim_e_drive.py",
+    "destructive_timestamp_pruning_disabled": true,
+    "mode": "AUDIT_ONLY",
+    "external_automation_references_count": 0,
+    "supported_mechanisms_documented": [
+      "CARGO_TARGET_DIR for isolated disposable qualification runs",
+      "cargo clean --package <name> for targeted crate rebuilds"
     ],
-    "unit_tests_passed": 11,
-    "unit_tests_failed": 0,
-    "integration_acceptance_tests_passed": 6,
-    "integration_acceptance_tests_failed": 0,
-    "total_tests_passed": 17,
-    "returncode": 0,
+    "blind_cargo_clean_prohibited": true,
     "status": "PASS"
   },
-  "reclamation_accounting_by_stage": {
-    "stage_1_disposable_fixtures": {
-      "reclaimed_bytes": 7033503744,
-      "reclaimed_gib": 6.550,
-      "files_removed": 10318,
-      "primary_targets": [
-        "scripts/output/agent-lifecycle-repair-20261105/*",
-        "scripts/output/native-evidence-20261031/isolated-target",
-        "scripts/output/single-root-consolidation-20261105/transaction-fixtures*",
-        "scripts/output/single-root-consolidation-independent-extraction-20261105",
-        "scripts/output/acceptance-harness-repair-20261106/*",
-        "scripts/output/approval-20261031/*",
-        "scripts/output/beta1-remediation-20261024/*",
-        "scripts/output/adoption-repair-20261031/*",
-        "vault/scratch/exp_*"
-      ]
+  "invariants_and_regressions": {
+    "canonical_cli_binary": {
+      "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
+      "expected_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
+      "actual_sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
+      "verified_identical": true,
+      "status": "PASS"
     },
-    "stage_2_cargo_target_pruning": {
-      "reclaimed_bytes": 4531290112,
-      "reclaimed_gib": 4.220,
-      "files_removed": 7921,
-      "primary_targets": [
-        "target/debug/incremental",
-        "target/debug/deps/*.exe (21 superseded test executables)",
-        "target/debug/deps/* (832 superseded rlib/rmeta/d files)",
-        "target/debug/build/* (73 superseded build script directories)",
-        "target/debug/ulvo-desktop.exe",
-        "target/debug/ulvo-agent.exe"
-      ]
+    "crossmodallab_qualification": {
+      "python_environment": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610",
+      "pytorch_version": "2.6.0+cu124",
+      "cuda_available": true,
+      "cuda_device": "NVIDIA GeForce RTX 2050",
+      "unittest_results": {
+        "tests_run": 358,
+        "tests_passed": 358,
+        "tests_failed": 0,
+        "tests_errored": 0,
+        "status": "PASS"
+      }
     },
-    "stage_3_transparent_ntfs_compression": {
-      "files_compressed": 7,
-      "uncompressed_bytes": 1552625171,
-      "compressed_stored_bytes": 451215360,
-      "reclaimed_bytes": 1101409811,
-      "reclaimed_gib": 1.026,
-      "compression_ratio": "3.44:1"
+    "current_volume_headroom": {
+      "c_drive_free_bytes": 31581245440,
+      "c_drive_free_gib": 29.412,
+      "e_drive_free_bytes": 22738509824,
+      "e_drive_free_gib": 21.177,
+      "e_drive_free_gb_decimal": 22.739
     }
   },
   "overall_verdict": {
-    "qualification": "SUCCESS",
-    "headroom_recovered": "> 11 GB physical space",
-    "regression_count": 0,
-    "all_safety_invariants_met": true
+    "mission_qualification": "SUCCESS",
+    "all_safety_invariants_met": true,
+    "regressions_detected": 0
   }
 }

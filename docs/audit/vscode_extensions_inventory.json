@@ -1,0 +1,592 @@
+{
+  "ext_dir": "E:\\Migrated_C_Drive\\.vscode\\extensions",
+  "total_files": 43843,
+  "total_dirs": 3086,
+  "total_logical_bytes": 5148214506,
+  "total_physical_bytes": 5148214506,
+  "compressed_files": 0,
+  "reparse_points": 0,
+  "hardlinked_files": 0,
+  "extensions": [
+    {
+      "name": "openai.chatgpt-26.1007.21434-win32-x64",
+      "logical_mb": 1384.878565788269,
+      "physical_mb": 1384.878565788269,
+      "files": 19633,
+      "dirs": 116,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": ".da705229-de12-4fdc-b1eb-98881cde47f6",
+      "logical_mb": 847.8774318695068,
+      "physical_mb": 847.8774318695068,
+      "files": 2365,
+      "dirs": 15,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-mssql.mssql-1.45.1",
+      "logical_mb": 314.3116216659546,
+      "physical_mb": 314.3116216659546,
+      "files": 1330,
+      "dirs": 83,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-mssql.mssql-1.44.0",
+      "logical_mb": 309.2102174758911,
+      "physical_mb": 309.2102174758911,
+      "files": 1285,
+      "dirs": 80,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-vscode.powershell-2025.4.0",
+      "logical_mb": 300.93446826934814,
+      "physical_mb": 300.93446826934814,
+      "files": 292,
+      "dirs": 33,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "googlecloudtools.cloudcode-2.41.0",
+      "logical_mb": 300.8738441467285,
+      "physical_mb": 300.8738441467285,
+      "files": 570,
+      "dirs": 45,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "google.geminicodeassist-2.104.0",
+      "logical_mb": 238.5517282485962,
+      "physical_mb": 238.5517282485962,
+      "files": 625,
+      "dirs": 28,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "codeium.codeium-1.48.2",
+      "logical_mb": 198.2331485748291,
+      "physical_mb": 198.2331485748291,
+      "files": 21,
+      "dirs": 4,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "redhat.java-1.56.0-win32-x64",
+      "logical_mb": 167.67633819580078,
+      "physical_mb": 167.67633819580078,
+      "files": 595,
+      "dirs": 116,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "vadimcn.vscode-lldb-1.12.3",
+      "logical_mb": 135.10341262817383,
+      "physical_mb": 135.10341262817383,
+      "files": 1016,
+      "dirs": 109,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-python.vscode-pylance-2026.3.1",
+      "logical_mb": 89.84501552581787,
+      "physical_mb": 89.84501552581787,
+      "files": 7830,
+      "dirs": 1252,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "googlecloudtools.datacloud-1.2.0",
+      "logical_mb": 66.28980159759521,
+      "physical_mb": 66.28980159759521,
+      "files": 365,
+      "dirs": 110,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "shd101wyy.markdown-preview-enhanced-0.8.40",
+      "logical_mb": 62.95016956329346,
+      "physical_mb": 62.95016956329346,
+      "files": 249,
+      "dirs": 48,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "mongodb.mongodb-vscode-1.16.1",
+      "logical_mb": 54.659512519836426,
+      "physical_mb": 54.659512519836426,
+      "files": 316,
+      "dirs": 43,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-toolsai.datawrangler-1.24.2",
+      "logical_mb": 54.46341323852539,
+      "physical_mb": 54.46341323852539,
+      "files": 196,
+      "dirs": 38,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "mongodb.mongodb-vscode-1.17.1",
+      "logical_mb": 52.06534385681152,
+      "physical_mb": 52.06534385681152,
+      "files": 314,
+      "dirs": 43,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-toolsai.jupyter-2025.9.1-win32-x64",
+      "logical_mb": 40.17449378967285,
+      "physical_mb": 40.17449378967285,
+      "files": 174,
+      "dirs": 71,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "vscjava.vscode-gradle-3.18.0",
+      "logical_mb": 35.60965442657471,
+      "physical_mb": 35.60965442657471,
+      "files": 90,
+      "dirs": 8,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-python.debugpy-2026.6.0-win32-x64",
+      "logical_mb": 35.17256832122803,
+      "physical_mb": 35.17256832122803,
+      "files": 371,
+      "dirs": 44,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-python.python-2026.4.0-win32-x64",
+      "logical_mb": 30.43473720550537,
+      "physical_mb": 30.43473720550537,
+      "files": 2414,
+      "dirs": 350,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-vsliveshare.vsliveshare-1.1.122",
+      "logical_mb": 25.361870765686035,
+      "physical_mb": 25.361870765686035,
+      "files": 490,
+      "dirs": 74,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-toolsai.jupyter-renderers-1.3.0",
+      "logical_mb": 24.17323875427246,
+      "physical_mb": 24.17323875427246,
+      "files": 41,
+      "dirs": 10,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "eamodio.gitlens-19.3.0",
+      "logical_mb": 18.0541410446167,
+      "physical_mb": 18.0541410446167,
+      "files": 237,
+      "dirs": 11,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "vscjava.vscode-maven-0.46.0",
+      "logical_mb": 17.77334213256836,
+      "physical_mb": 17.77334213256836,
+      "files": 70,
+      "dirs": 17,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "esbenp.prettier-vscode-12.4.0",
+      "logical_mb": 14.009082794189453,
+      "physical_mb": 14.009082794189453,
+      "files": 89,
+      "dirs": 14,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": ".06826d6a-aeaa-470d-b125-d187ebb0a7e3",
+      "logical_mb": 10.585518836975098,
+      "physical_mb": 10.585518836975098,
+      "files": 111,
+      "dirs": 6,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-python.vscode-python-envs-1.36.0-win32-x64",
+      "logical_mb": 10.370321273803711,
+      "physical_mb": 10.370321273803711,
+      "files": 127,
+      "dirs": 36,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-vscode-remote.remote-containers-0.469.0",
+      "logical_mb": 6.742830276489258,
+      "physical_mb": 6.742830276489258,
+      "files": 128,
+      "dirs": 33,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "rangav.vscode-thunder-client-2.41.3",
+      "logical_mb": 6.682878494262695,
+      "physical_mb": 6.682878494262695,
+      "files": 63,
+      "dirs": 4,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "vscjava.vscode-java-pack-0.31.2",
+      "logical_mb": 6.395027160644531,
+      "physical_mb": 6.395027160644531,
+      "files": 48,
+      "dirs": 14,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "vscjava.vscode-java-test-0.47.0",
+      "logical_mb": 5.82597541809082,
+      "physical_mb": 5.82597541809082,
+      "files": 45,
+      "dirs": 3,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-dotnettools.vscode-dotnet-runtime-3.2.0",
+      "logical_mb": 5.783748626708984,
+      "physical_mb": 5.783748626708984,
+      "files": 28,
+      "dirs": 4,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "openai.codex-audio-26.1021.22027",
+      "logical_mb": 4.6304426193237305,
+      "physical_mb": 4.6304426193237305,
+      "files": 23,
+      "dirs": 14,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-azuretools.vscode-containers-2.5.3",
+      "logical_mb": 4.093411445617676,
+      "physical_mb": 4.093411445617676,
+      "files": 40,
+      "dirs": 23,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "vscjava.vscode-java-debug-0.60.0",
+      "logical_mb": 3.824702262878418,
+      "physical_mb": 3.824702262878418,
+      "files": 34,
+      "dirs": 14,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "mtxr.sqltools-0.28.6",
+      "logical_mb": 3.368803024291992,
+      "physical_mb": 3.368803024291992,
+      "files": 69,
+      "dirs": 4,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "mechatroner.rainbow-csv-3.24.1",
+      "logical_mb": 2.871379852294922,
+      "physical_mb": 2.871379852294922,
+      "files": 58,
+      "dirs": 12,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "alefragnani.project-manager-13.1.0",
+      "logical_mb": 2.819615364074707,
+      "physical_mb": 2.819615364074707,
+      "files": 100,
+      "dirs": 7,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "humao.rest-client-0.25.1",
+      "logical_mb": 2.691732406616211,
+      "physical_mb": 2.691732406616211,
+      "files": 26,
+      "dirs": 6,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "yzhang.markdown-all-in-one-3.6.3",
+      "logical_mb": 2.3729143142700195,
+      "physical_mb": 2.3729143142700195,
+      "files": 45,
+      "dirs": 12,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "pkief.material-icon-theme-5.40.0",
+      "logical_mb": 1.8198471069335938,
+      "physical_mb": 1.8198471069335938,
+      "files": 1282,
+      "dirs": 5,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-vscode.hexeditor-1.11.1",
+      "logical_mb": 1.7263317108154297,
+      "physical_mb": 1.7263317108154297,
+      "files": 52,
+      "dirs": 7,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "janisdd.vscode-edit-csv-0.11.9",
+      "logical_mb": 1.4585237503051758,
+      "physical_mb": 1.4585237503051758,
+      "files": 51,
+      "dirs": 23,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "formulahendry.code-runner-0.12.2",
+      "logical_mb": 1.4074020385742188,
+      "physical_mb": 1.4074020385742188,
+      "files": 165,
+      "dirs": 36,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "llvm-vs-code-extensions.vscode-clangd-0.6.0",
+      "logical_mb": 1.37200927734375,
+      "physical_mb": 1.37200927734375,
+      "files": 16,
+      "dirs": 2,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "mhutchie.git-graph-1.30.0",
+      "logical_mb": 0.9534025192260742,
+      "physical_mb": 0.9534025192260742,
+      "files": 71,
+      "dirs": 14,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "vscjava.vscode-java-dependency-0.27.7",
+      "logical_mb": 0.9430313110351562,
+      "physical_mb": 0.9430313110351562,
+      "files": 25,
+      "dirs": 13,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": ".f8e0e03c-d755-431d-8432-69fd9b214314",
+      "logical_mb": 0.7091512680053711,
+      "physical_mb": 0.7091512680053711,
+      "files": 112,
+      "dirs": 2,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-toolsai.vscode-jupyter-cell-tags-0.1.9",
+      "logical_mb": 0.4452648162841797,
+      "physical_mb": 0.4452648162841797,
+      "files": 29,
+      "dirs": 6,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-toolsai.vscode-jupyter-slideshow-0.1.6",
+      "logical_mb": 0.41768741607666016,
+      "physical_mb": 0.41768741607666016,
+      "files": 23,
+      "dirs": 4,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "usernamehw.errorlens-3.28.0",
+      "logical_mb": 0.18465900421142578,
+      "physical_mb": 0.18465900421142578,
+      "files": 31,
+      "dirs": 5,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "xaver.clang-format-1.9.0",
+      "logical_mb": 0.18094253540039062,
+      "physical_mb": 0.18094253540039062,
+      "files": 18,
+      "dirs": 5,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "adamhartford.vscode-base64-0.1.0",
+      "logical_mb": 0.1108102798461914,
+      "physical_mb": 0.1108102798461914,
+      "files": 7,
+      "dirs": 2,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "13xforever.language-x86-64-assembly-3.1.5",
+      "logical_mb": 0.09098052978515625,
+      "physical_mb": 0.09098052978515625,
+      "files": 9,
+      "dirs": 2,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "ms-toolsai.jupyter-keymap-1.1.2",
+      "logical_mb": 0.08610248565673828,
+      "physical_mb": 0.08610248565673828,
+      "files": 9,
+      "dirs": 1,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "codezombiech.gitignore-0.10.0",
+      "logical_mb": 0.042369842529296875,
+      "physical_mb": 0.042369842529296875,
+      "files": 9,
+      "dirs": 2,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "local.omniroute-lm-provider-1.0.0",
+      "logical_mb": 0.012885093688964844,
+      "physical_mb": 0.012885093688964844,
+      "files": 4,
+      "dirs": 0,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    },
+    {
+      "name": "mccarter.start-git-bash-1.2.1",
+      "logical_mb": 0.0120849609375,
+      "physical_mb": 0.0120849609375,
+      "files": 7,
+      "dirs": 3,
+      "compressed_files": 0,
+      "reparse_points": 0,
+      "hardlinked_files": 0
+    }
+  ]
+}

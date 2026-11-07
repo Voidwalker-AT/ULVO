@@ -1,0 +1,84 @@
+{
+  "timestamp": "2026-11-08 00:00:31",
+  "elapsed_seconds": 47.93,
+  "total_files": 468021,
+  "total_folders": 48849,
+  "unique_inodes": 268725,
+  "hardlinked_files": 278278,
+  "compressed_files": 238,
+  "sparse_files": 0,
+  "reparse_points": 1,
+  "total_logical_bytes": 76931985695,
+  "total_logical_gib": 71.648,
+  "explorer_size_on_disk_bytes": 75828667504,
+  "explorer_size_on_disk_gib": 70.621,
+  "unique_physical_bytes": 31296028330,
+  "unique_physical_gib": 29.147,
+  "phantom_inflation_bytes": 44532639174,
+  "phantom_inflation_gib": 41.474,
+  "categories": {
+    "Git Metadata (.git)": {
+      "files": 175,
+      "logical_bytes": 3022056,
+      "explorer_bytes": 3022056,
+      "unique_physical_bytes": 3022056,
+      "hardlink_files": 0
+    },
+    "Source Code, Crates & Documentation": {
+      "files": 139415,
+      "logical_bytes": 18147849375,
+      "explorer_bytes": 18145940995,
+      "unique_physical_bytes": 5547631811,
+      "hardlink_files": 80593
+    },
+    "Historical Experiment Outputs": {
+      "files": 10674,
+      "logical_bytes": 2140777170,
+      "explorer_bytes": 1039367359,
+      "unique_physical_bytes": 1039267339,
+      "hardlink_files": 40
+    },
+    "Cargo Target Build Artifacts": {
+      "files": 9425,
+      "logical_bytes": 4357267601,
+      "explorer_bytes": 4357267601,
+      "unique_physical_bytes": 4010111494,
+      "hardlink_files": 118
+    },
+    "Managed Virtual Environments": {
+      "files": 217456,
+      "logical_bytes": 44412249606,
+      "explorer_bytes": 44412249606,
+      "unique_physical_bytes": 17891889345,
+      "hardlink_files": 181457
+    },
+    "Shared Packages Pool (shared)": {
+      "files": 17714,
+      "logical_bytes": 4844578772,
+      "explorer_bytes": 4844578772,
+      "unique_physical_bytes": 39884929,
+      "hardlink_files": 16056
+    },
+    "Language Runtimes (Python/Rust)": {
+      "files": 20589,
+      "logical_bytes": 1576054692,
+      "explorer_bytes": 1576054692,
+      "unique_physical_bytes": 1314034933,
+      "hardlink_files": 14
+    },
+    "Vault Scratch Sandboxes": {
+      "files": 11,
+      "logical_bytes": 146156,
+      "explorer_bytes": 146156,
+      "unique_physical_bytes": 146156,
+      "hardlink_files": 0
+    },
+    "Native Toolchains (MSYS2/GCC)": {
+      "files": 52562,
+      "logical_bytes": 1450040267,
+      "explorer_bytes": 1450040267,
+      "unique_physical_bytes": 1450040267,
+      "hardlink_files": 0
+    }
+  }
+}
