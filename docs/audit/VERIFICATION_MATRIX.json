@@ -1,90 +1,122 @@
 {
-  "schema_version": "1.4.0",
-  "audit_name": "ULVO Universal Development Ecosystem Consolidation & C: Drive Recovery",
-  "timestamp": "2026-11-07T20:34:00Z",
-  "repository": "E:\\Workspace\\Active\\ULVO",
+  "timestamp": "2026-11-07T15:22:00Z",
+  "platform": {
+    "os": "Microsoft Windows 10.0.26300",
+    "architecture": "x86_64",
+    "host": "DESKTOP-ULVO"
+  },
   "branch": "codex/cache-governance-hardening-qualification",
-  "commit_sha": "6402b72",
-  "preflight_volume_c_free_bytes": 22926155776,
-  "preflight_volume_e_free_bytes": 13117046784,
-  "canonical_global_cli": {
-    "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
-    "size_bytes": 7885650,
-    "sha256": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
-    "status": "UNTOUCHED_CANONICAL_V1_2_0_BETA_1"
+  "baseline_commit": "29e997e8af8a330768956b5f4b32b0f5a353fa10",
+  "disk_reclamation": {
+    "c_drive": {
+      "preflight_free_bytes": 22929784832,
+      "postflight_free_bytes": 29685329920,
+      "net_reclaimed_bytes": 6755545088,
+      "net_reclaimed_gib": 6.291590452194214,
+      "net_reclaimed_gb": 6.755545088,
+      "status": "PASS"
+    },
+    "e_drive": {
+      "preflight_free_bytes": 13122375680,
+      "postflight_free_bytes": 14018842624,
+      "net_reclaimed_bytes": 896466944,
+      "net_reclaimed_gib": 0.8348989486694336,
+      "net_reclaimed_gb": 0.896466944,
+      "gross_pruned_bytes": 1022096130,
+      "status": "PASS"
+    },
+    "total_workstation_reclaimed_bytes": 7652012032,
+    "total_workstation_reclaimed_gib": 7.1264894008636475
   },
-  "protected_resource": {
-    "name": "CrossModalLab",
-    "environment": "env_crossmodallab_260321b07610",
-    "python_version": "3.11.16",
-    "torch_version": "2.6.0+cu124",
-    "cuda_available": true,
-    "device_name": "NVIDIA GeForce RTX 2050",
-    "tensor_smoke_test": "PASSED",
-    "status": "VERIFIED_OPERATIONAL"
-  },
-  "ecosystem_inspections": [
+  "verifications": [
     {
-      "ecosystem": "Java",
-      "target": "C:\\Program Files\\Java\\jre1.8.0_451",
-      "type": "JRE_ONLY",
-      "version": "1.8.0_451-b10",
-      "license": "Oracle OTN (Proprietary, commercial restrictions)",
-      "portable_bundle_eligible": false,
-      "recommended_action": "RETAIN_IN_PLACE",
-      "verification_exit_code": 0
+      "id": "V-01",
+      "target": "CrossModalLab ML Environment",
+      "command": "& \"E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610\\Scripts\\python.exe\" -c \"import sys, torch; ...\"",
+      "exit_code": 0,
+      "observed": {
+        "python": "3.11.16",
+        "pytorch": "2.6.0+cu124",
+        "cuda_available": true,
+        "cuda_device": "NVIDIA GeForce RTX 2050",
+        "cuda_capability": [8, 6],
+        "tensor_check": "PASS"
+      },
+      "verdict": "APPROVE"
     },
     {
-      "ecosystem": "Java",
-      "target": "C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.4.7-hotspot",
-      "type": "FULL_JDK",
-      "version": "21.0.4+7",
-      "license": "GPLv2 + Classpath Exception",
-      "portable_execution_test": "PASSED",
-      "compiler_test": "javac 21.0.4 PASSED",
-      "recommended_action": "ADOPT_AS_AUTHORITATIVE_HOST_JDK",
-      "verification_exit_code": 0
+      "id": "V-02",
+      "target": "Canonical Published CLI bin/ulvo.exe",
+      "command": "Get-FileHash -Path 'E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe' -Algorithm SHA256",
+      "exit_code": 0,
+      "observed": {
+        "expected_sha256": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
+        "actual_sha256": "9542DC0CEC3E4A7B6B928EE7525F4FB8F3FEB88EF77ACFCEC71D230E7DAF34C4",
+        "version": "ulvo 1.2.0"
+      },
+      "verdict": "APPROVE"
     },
     {
-      "ecosystem": "Ruby",
-      "target": "C:\\Ruby40-x64",
-      "version": "4.0.1",
-      "embedded_msys2_path": "C:\\Ruby40-x64\\msys64",
-      "embedded_msys2_bytes": 999641088,
-      "isolated_portability_test": "FAILED_MISSING_UCRT_DLLS",
-      "recommended_action": "RETAIN_RUBY_DEDUPLICATE_MSYS2",
-      "verification_exit_code": 0
+      "id": "V-03",
+      "target": "ULVO Workspace Build Integrity",
+      "command": "cargo check --workspace",
+      "exit_code": 0,
+      "observed": {
+        "build_profile": "dev",
+        "elapsed_seconds": 0.48,
+        "diagnostics": "Zero errors, zero warnings"
+      },
+      "verdict": "APPROVE"
     },
     {
-      "ecosystem": "Python",
-      "target": "C:\\Users\\hp\\scoop\\persist\\uv\\cache\\archive-v0",
-      "physical_alloc_bytes": 5356781568,
-      "recommended_action": "REDIRECT_TO_VAULT_AND_PRUNE",
-      "expected_c_recovery_bytes": 5356781568
+      "id": "V-04",
+      "target": "Toolchain Inventory Discovery Engine",
+      "command": "cargo test --package ulvo-discovery test_scanner_discovers_without_crashing -- --nocapture",
+      "exit_code": 0,
+      "observed": {
+        "passed": 1,
+        "failed": 0,
+        "ownership_retained": "External"
+      },
+      "verdict": "APPROVE"
     },
     {
-      "ecosystem": "NodeJs",
-      "target": "C:\\Program Files\\nodejs",
-      "type": "NTFS_SYMLINK",
-      "physical_alloc_bytes": 0,
-      "real_target": "C:\\Users\\hp\\AppData\\Roaming\\nvm\\v24.15.0",
-      "recommended_action": "ADOPT_EXTERNAL_NVM_REFERENCE",
-      "verification_exit_code": 0
+      "id": "V-05",
+      "target": "uv Cache Redirection",
+      "command": "uv cache dir",
+      "exit_code": 0,
+      "observed": {
+        "expected": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+        "actual": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
+        "pruned_c_files": 38336,
+        "pruned_c_gib": 5.0
+      },
+      "verdict": "APPROVE"
     },
     {
-      "ecosystem": "Cpp",
-      "target": "C:\\msys64",
-      "physical_alloc_bytes": 5472382976,
-      "pacman_cache_bytes": 730497024,
-      "recommended_action": "PRUNE_PACMAN_CACHE_UNIFY_UCRT64",
-      "verification_exit_code": 0
+      "id": "V-06",
+      "target": "Ruby 4.0 Standalone MSYS2 Compatibility",
+      "command": "mkmf and ridk exec make in isolated fixture with MSYS2_PATH=C:\\msys64",
+      "exit_code": 0,
+      "observed": {
+        "ruby_version": "4.0.1",
+        "compiler": "gcc (Rev3, Built by MSYS2 project) 14.2.0",
+        "test_ext_so_built": true,
+        "action": "Retained intact pending operator approval"
+      },
+      "verdict": "APPROVE"
+    },
+    {
+      "id": "V-07",
+      "target": "Build Artifact Link Count Invariant",
+      "command": "GetFileInformationByHandle nNumberOfLinks across 46 superseded files",
+      "exit_code": 0,
+      "observed": {
+        "candidate_count": 46,
+        "all_single_link": true,
+        "unlinked_bytes": 1022096130
+      },
+      "verdict": "APPROVE"
     }
-  ],
-  "potential_recovery_summary": {
-    "volume_c_recoverable_bytes": 7937392640,
-    "volume_c_recoverable_gb": 7.57,
-    "volume_e_recoverable_bytes": 11181514752,
-    "volume_e_recoverable_gb": 10.66,
-    "total_workstation_recoverable_gb": 18.23
-  }
+  ]
 }
