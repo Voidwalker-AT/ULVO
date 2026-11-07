@@ -6,7 +6,7 @@ pub fn is_inspection(command: Option<&Commands>) -> bool {
     matches!(command, None | Some(Commands::Status | Commands::Ls | Commands::Info { .. }
         | Commands::Ps | Commands::Inventory { .. } | Commands::Inspect { .. }
         | Commands::Doctor { .. } | Commands::Logs { command: None | Some(LogCommands::List | LogCommands::Show { .. }) }
-        | Commands::Cache { subcommand: None | Some(CacheCommands::Ls | CacheCommands::Status) }
+        | Commands::Cache { subcommand: None | Some(CacheCommands::Ls { .. } | CacheCommands::Status | CacheCommands::History) }
         | Commands::Env { subcommand: None | Some(EnvCommands::Status { .. } | EnvCommands::Audit) }
         | Commands::Project { subcommand: ProjectCommands::Inspect { .. } | ProjectCommands::Status { .. }
             | ProjectCommands::Resolve { .. } | ProjectCommands::Connector { .. } | ProjectCommands::Doctor { .. } }))

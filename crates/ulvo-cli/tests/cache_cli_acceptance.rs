@@ -129,3 +129,109 @@ fn test_cli_cache_clear_human_presentation() {
     assert!(stdout.contains("This is a preview dry run. No files have been deleted."));
     assert!(stdout.contains("ulvo cache clear --apply --plan"));
 }
+
+#[test]
+fn test_cli_cache_history() {
+    let fix = CliTestFixture::new("history");
+
+    // 1. Initially empty
+    let out = fix.cmd().arg("cache").arg("history").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ULVO Cache Cleanup History"));
+
+    // 2. Perform a clear --apply to produce a receipt
+    let cand_dir = fix.vault_root.join("packages/python/uv-cache/archive-v0/hist_cand");
+    fs::create_dir_all(&cand_dir).unwrap();
+    fs::write(cand_dir.join("hist.bin"), b"history data").unwrap();
+
+    let plan_out = fix.cmd().arg("cache").arg("clear").arg("--json").output().unwrap();
+    let plan_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&plan_out.stdout).trim()).unwrap();
+    let plan_id = plan_json["plan_id"].as_str().unwrap();
+
+    let apply_out = fix.cmd().arg("cache").arg("clear").arg("--apply").arg("--plan").arg(plan_id).arg("--json").output().unwrap();
+    assert!(apply_out.status.success());
+
+    // 3. Inspect history JSON
+    let hist_json_out = fix.cmd().arg("cache").arg("history").arg("--json").output().unwrap();
+    assert!(hist_json_out.status.success());
+    let hist_array: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&hist_json_out.stdout).trim()).unwrap();
+    assert!(hist_array.is_array());
+    assert_eq!(hist_array.as_array().unwrap().len(), 1);
+    assert_eq!(hist_array[0]["plan_id"], plan_id);
+
+    // 4. Inspect human presentation table
+    let hist_table = fix.cmd().arg("cache").arg("history").arg("--no-color").output().unwrap();
+    assert!(hist_table.status.success());
+    let table_stdout = String::from_utf8_lossy(&hist_table.stdout);
+    assert!(table_stdout.contains("Operation ID"));
+    assert!(table_stdout.contains("Plan ID"));
+    assert!(table_stdout.contains(plan_id));
+}
+
+#[test]
+fn test_cli_cache_clear_ecosystem_flags() {
+    let fix = CliTestFixture::new("ecosystems");
+
+    // Test --python
+    let py_out = fix.cmd().arg("cache").arg("clear").arg("--python").arg("--json").output().unwrap();
+    assert!(py_out.status.success());
+    let py_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&py_out.stdout).trim()).unwrap();
+    assert_eq!(py_json["target_scope"], "Python");
+
+    // Test --rust
+    let rust_out = fix.cmd().arg("cache").arg("clear").arg("--rust").arg("--json").output().unwrap();
+    assert!(rust_out.status.success());
+    let rust_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&rust_out.stdout).trim()).unwrap();
+    assert_eq!(rust_json["target_scope"], "Rust");
+
+    // Test --node
+    let node_out = fix.cmd().arg("cache").arg("clear").arg("--node").arg("--json").output().unwrap();
+    assert!(node_out.status.success());
+    let node_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&node_out.stdout).trim()).unwrap();
+    assert_eq!(node_json["target_scope"], "Node.js");
+
+    // Test --cpp
+    let cpp_out = fix.cmd().arg("cache").arg("clear").arg("--cpp").arg("--json").output().unwrap();
+    assert!(cpp_out.status.success());
+    let cpp_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&cpp_out.stdout).trim()).unwrap();
+    assert_eq!(cpp_json["target_scope"], "C/C++");
+
+    // Test --ruby
+    let ruby_out = fix.cmd().arg("cache").arg("clear").arg("--ruby").arg("--json").output().unwrap();
+    assert!(ruby_out.status.success());
+    let ruby_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&ruby_out.stdout).trim()).unwrap();
+    assert_eq!(ruby_json["target_scope"], "Ruby");
+
+    // Test --java
+    let java_out = fix.cmd().arg("cache").arg("clear").arg("--java").arg("--json").output().unwrap();
+    assert!(java_out.status.success());
+    let java_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&java_out.stdout).trim()).unwrap();
+    assert_eq!(java_json["target_scope"], "Java");
+
+    // Test --go
+    let go_out = fix.cmd().arg("cache").arg("clear").arg("--go").arg("--json").output().unwrap();
+    assert!(go_out.status.success());
+    let go_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&go_out.stdout).trim()).unwrap();
+    assert_eq!(go_json["target_scope"], "Go");
+    assert_eq!(go_json["total_candidates"], 0);
+
+    // Test --dotnet
+    let dotnet_out = fix.cmd().arg("cache").arg("clear").arg("--dotnet").arg("--json").output().unwrap();
+    assert!(dotnet_out.status.success());
+    let dotnet_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&dotnet_out.stdout).trim()).unwrap();
+    assert_eq!(dotnet_json["target_scope"], ".NET");
+    assert_eq!(dotnet_json["total_candidates"], 0);
+
+    // Test --all
+    let all_out = fix.cmd().arg("cache").arg("clear").arg("--all").arg("--json").output().unwrap();
+    assert!(all_out.status.success());
+    let all_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&all_out.stdout).trim()).unwrap();
+    assert_eq!(all_json["target_scope"], "All");
+
+    // Test --ecosystem python alias
+    let eco_out = fix.cmd().arg("cache").arg("clear").arg("--ecosystem").arg("python").arg("--json").output().unwrap();
+    assert!(eco_out.status.success());
+    let eco_json: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&eco_out.stdout).trim()).unwrap();
+    assert_eq!(eco_json["target_scope"], "Python");
+}

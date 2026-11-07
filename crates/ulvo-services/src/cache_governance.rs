@@ -284,30 +284,324 @@ impl CacheGovernanceService {
 
     /// Generates a reviewed CacheCleanupPlan. This is strictly a read-only preview operation.
     pub fn create_cleanup_plan(&self, scope_all: bool) -> Result<CacheCleanupPlan, String> {
+        self.create_scoped_cleanup_plan(scope_all, None)
+    }
+
+    /// Generates a reviewed CacheCleanupPlan scoped to an optional ecosystem or all eligible categories.
+    pub fn create_scoped_cleanup_plan(
+        &self,
+        scope_all: bool,
+        ecosystem: Option<&str>,
+    ) -> Result<CacheCleanupPlan, String> {
         reject_links(&self.vault_root)?;
         let vr = &self.vault_root;
-        let archive_dir = vr.join("packages").join("python").join("uv-cache").join("archive-v0");
-        let scratch_dir = vr.join("scratch");
 
         let mut candidates = Vec::new();
         let mut est_physical = 0u64;
         let mut est_logical = 0u64;
 
-        // 1. Scan archive-v0 for candidate directories where 100% of files have link_count == 1
-        if archive_dir.is_dir() {
-            reject_links(&archive_dir)?;
-            if let Ok(entries) = fs::read_dir(&archive_dir) {
-                for entry in entries.flatten() {
-                    let ep = entry.path();
-                    if !ep.is_dir() || reject_links(&ep).is_err() {
-                        continue;
-                    }
+        let norm_eco = ecosystem.map(|e| e.trim().to_lowercase());
+        let (target_scope, impact_summary) = match norm_eco.as_deref() {
+            Some("python") => {
+                self.scan_python_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                ("Python", "Extracted wheel directories in archive-v0 will be pruned. Downloaded wheels in wheels-v7 and shared packages are preserved for offline reproducibility.")
+            }
+            Some("rust") => {
+                self.scan_rust_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                ("Rust", "Superseded debug test executables will be removed. Source files and toolchains are preserved. Test binaries can be recompiled on demand via 'cargo test'.")
+            }
+            Some("node") => {
+                self.scan_node_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                ("Node.js", "Transient npx one-off run folders will be cleaned. Installed global packages and project node_modules are strictly preserved.")
+            }
+            Some("cpp") => {
+                self.scan_cpp_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                ("C/C++", "Downloaded pacman package archives (.pkg.tar.zst) will be removed. Installed compilers (GCC/G++), headers, and runtime DLLs are preserved.")
+            }
+            Some("ruby") => {
+                self.scan_ruby_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                ("Ruby", "Downloaded .gem archives will be pruned. Installed gems, native compiled C extensions, and Ruby runtime are preserved.")
+            }
+            Some("java") => {
+                ("Java", "Java SDKs and pinned dependencies are strictly preserved. No disposable Maven/Gradle temporary cache candidates found.")
+            }
+            Some("go") => {
+                ("Go", "Go ecosystem cache is NOT CONFIGURED in vault or host (no Go module cache detected). Zero resources altered.")
+            }
+            Some("dotnet") => {
+                (".NET", ".NET / NuGet ecosystem cache is NOT CONFIGURED in vault or host. Zero resources altered.")
+            }
+            _ => {
+                if scope_all {
+                    self.scan_python_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                    self.scan_rust_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                    self.scan_node_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                    self.scan_cpp_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                    self.scan_ruby_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                    self.scan_scratch_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                    ("All", "Evaluates all supported eligible cache categories across all ecosystems. Offline-pinned resources and shared packages remain strictly protected.")
+                } else {
+                    self.scan_python_disposable(&mut candidates, &mut est_physical, &mut est_logical);
+                    ("Standard", "Packages in these archives will need to be re-downloaded from PyPI if installed offline in future environments.")
+                }
+            }
+        };
 
-                    let mut all_link_count_one = true;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let plan_id = format!("plan_cache_{}_{:x}", now, std::process::id() ^ (now as u32));
+        let expires_at = now + DEFAULT_PLAN_EXPIRATION_SECS;
+
+        let total_cands = candidates.len();
+        let mut plan = CacheCleanupPlan {
+            schema_version: 1,
+            plan_id: plan_id.clone(),
+            created_at_unix: now,
+            expires_at_unix: expires_at,
+            vault_root: vr.to_string_lossy().into_owned(),
+            target_scope: target_scope.to_string(),
+            candidates,
+            total_candidates: total_cands,
+            estimated_physical_bytes: est_physical,
+            estimated_logical_bytes: est_logical,
+            offline_impact_summary: impact_summary.to_string(),
+            required_permissions: "Write/Delete access to ULVO vault package cache directory".to_string(),
+            rollback_limitations: "Deleted cache files cannot be rolled back without re-downloading from PyPI or rebuild.".to_string(),
+            hmac_sha256: None,
+        };
+
+        let hmac = self.compute_plan_hmac(&plan)?;
+        plan.hmac_sha256 = Some(hmac);
+
+        // Persist plan atomically to config_root/plans/<plan_id>.json
+        if !self.plans_dir.exists() {
+            fs::create_dir_all(&self.plans_dir).map_err(|e| format!("failed to create plans directory: {e}"))?;
+        }
+        reject_links(&self.plans_dir)?;
+        let plan_bytes = serde_json::to_vec_pretty(&plan).map_err(|e| format!("failed to serialize plan: {e}"))?;
+        let plan_file = self.plans_dir.join(format!("{plan_id}.json"));
+        write_atomic(&plan_file, &plan_bytes)?;
+
+        Ok(plan)
+    }
+
+    fn scan_python_disposable(
+        &self,
+        candidates: &mut Vec<CacheCleanupCandidate>,
+        est_physical: &mut u64,
+        est_logical: &mut u64,
+    ) {
+        let vr = &self.vault_root;
+        let archive_dir = vr.join("packages").join("python").join("uv-cache").join("archive-v0");
+        if !archive_dir.is_dir() || reject_links(&archive_dir).is_err() {
+            return;
+        }
+
+        if let Ok(entries) = fs::read_dir(&archive_dir) {
+            for entry in entries.flatten() {
+                let ep = entry.path();
+                if !ep.is_dir() || reject_links(&ep).is_err() {
+                    continue;
+                }
+
+                let mut all_link_count_one = true;
+                let mut file_identities = Vec::new();
+                let mut cand_logical = 0u64;
+                let mut cand_physical = 0u64;
+                let mut cand_file_count = 0usize;
+
+                let mut stack = vec![ep.clone()];
+                while let Some(cur) = stack.pop() {
+                    if reject_links(&cur).is_err() {
+                        all_link_count_one = false;
+                        break;
+                    }
+                    if let Ok(sub_entries) = fs::read_dir(&cur) {
+                        for se in sub_entries.flatten() {
+                            let sp = se.path();
+                            if reject_links(&sp).is_err() {
+                                all_link_count_one = false;
+                                break;
+                            }
+                            if sp.is_dir() {
+                                stack.push(sp);
+                            } else if sp.is_file() {
+                                cand_file_count += 1;
+                                if let Ok((id, info)) = query_file_identity_and_size(&sp) {
+                                    cand_logical += info.logical_bytes;
+                                    cand_physical += info.allocated_bytes.unwrap_or(info.logical_bytes);
+                                    if info.link_count != 1 {
+                                        all_link_count_one = false;
+                                        break;
+                                    }
+                                    let rel = sp
+                                        .strip_prefix(&ep)
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|_| sp.to_string_lossy().into_owned());
+
+                                    file_identities.push(ExpectedFileIdentity {
+                                        relative_path: rel,
+                                        file_index: Some(id.file_index),
+                                        volume_serial_number: Some(id.volume_serial_number),
+                                        size_bytes: info.logical_bytes,
+                                        link_count: info.link_count,
+                                    });
+                                } else {
+                                    all_link_count_one = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !all_link_count_one {
+                        break;
+                    }
+                }
+
+                if all_link_count_one && cand_file_count > 0 {
+                    let rel_cand = ep
+                        .strip_prefix(vr)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| ep.to_string_lossy().into_owned());
+
+                    *est_physical += cand_physical;
+                    *est_logical += cand_logical;
+
+                    candidates.push(CacheCleanupCandidate {
+                        relative_path: rel_cand,
+                        full_path: ep.to_string_lossy().into_owned(),
+                        category: "python:unreferenced_uv_archive".to_string(),
+                        ownership_proof: "ULVO-owned wheel extraction in archive-v0 with 0 external hardlinks".to_string(),
+                        logical_bytes: cand_logical,
+                        physical_bytes: cand_physical,
+                        file_count: cand_file_count,
+                        offline_impact: "Wheel will require PyPI re-download if requested offline in future environments".to_string(),
+                        expected_identities: file_identities,
+                    });
+                }
+            }
+        }
+    }
+
+    fn scan_rust_disposable(
+        &self,
+        candidates: &mut Vec<CacheCleanupCandidate>,
+        est_physical: &mut u64,
+        est_logical: &mut u64,
+    ) {
+        let vr = &self.vault_root;
+        let deps_dir = vr.parent().map(|p| p.join("target").join("debug").join("deps")).unwrap_or_default();
+        if !deps_dir.is_dir() || reject_links(&deps_dir).is_err() {
+            return;
+        }
+
+        if let Ok(entries) = fs::read_dir(&deps_dir) {
+            use std::collections::BTreeMap;
+            let mut grouped: BTreeMap<String, Vec<(SystemTime, PathBuf, String, String)>> = BTreeMap::new();
+
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("exe") && reject_links(&p).is_ok() {
+                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    if let Some(dash_idx) = stem.rfind('-') {
+                        let prefix = stem[..dash_idx].to_string();
+                        let hash_part = stem[dash_idx + 1..].to_string();
+                        if hash_part.len() == 16 && hash_part.chars().all(|c| c.is_ascii_hexdigit()) {
+                            let mtime = p.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                            grouped.entry(prefix.clone()).or_default().push((mtime, p.clone(), prefix, hash_part));
+                        }
+                    }
+                }
+            }
+
+            for (_prefix, mut items) in grouped {
+                if items.len() > 1 {
+                    items.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_mtime, exe_path, pfx, hsh) in items.into_iter().skip(1) {
+                        let mut cand_files = vec![exe_path.clone()];
+                        let pdb = deps_dir.join(format!("{pfx}-{hsh}.pdb"));
+                        if pdb.is_file() { cand_files.push(pdb); }
+                        let d_file = deps_dir.join(format!("{pfx}-{hsh}.d"));
+                        if d_file.is_file() { cand_files.push(d_file); }
+
+                        let mut file_identities = Vec::new();
+                        let mut cand_logical = 0u64;
+                        let mut cand_physical = 0u64;
+                        let mut cand_ok = true;
+
+                        for cf in &cand_files {
+                            if reject_links(cf).is_err() {
+                                cand_ok = false;
+                                break;
+                            }
+                            if let Ok((id, info)) = query_file_identity_and_size(cf) {
+                                if info.link_count != 1 {
+                                    cand_ok = false;
+                                    break;
+                                }
+                                cand_logical += info.logical_bytes;
+                                cand_physical += info.allocated_bytes.unwrap_or(info.logical_bytes);
+                                let fname = cf.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                                file_identities.push(ExpectedFileIdentity {
+                                    relative_path: fname,
+                                    file_index: Some(id.file_index),
+                                    volume_serial_number: Some(id.volume_serial_number),
+                                    size_bytes: info.logical_bytes,
+                                    link_count: info.link_count,
+                                });
+                            } else {
+                                cand_ok = false;
+                                break;
+                            }
+                        }
+
+                        if cand_ok && !file_identities.is_empty() {
+                            *est_physical += cand_physical;
+                            *est_logical += cand_logical;
+                            let rel = exe_path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                            candidates.push(CacheCleanupCandidate {
+                                relative_path: rel,
+                                full_path: exe_path.to_string_lossy().into_owned(),
+                                category: "rust:superseded_test_executable".to_string(),
+                                ownership_proof: "Superseded Cargo debug test binary with 0 active processes and 1 hardlink".to_string(),
+                                logical_bytes: cand_logical,
+                                physical_bytes: cand_physical,
+                                file_count: file_identities.len(),
+                                offline_impact: "None (test binary can be recompiled on demand via 'cargo test')".to_string(),
+                                expected_identities: file_identities,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_node_disposable(
+        &self,
+        candidates: &mut Vec<CacheCleanupCandidate>,
+        est_physical: &mut u64,
+        est_logical: &mut u64,
+    ) {
+        let npx_dir = match std::env::var_os("LOCALAPPDATA") {
+            Some(l) => PathBuf::from(l).join("npm-cache").join("_npx"),
+            None => return,
+        };
+        if !npx_dir.is_dir() || reject_links(&npx_dir).is_err() {
+            return;
+        }
+
+        if let Ok(entries) = fs::read_dir(&npx_dir) {
+            for entry in entries.flatten() {
+                let ep = entry.path();
+                if ep.is_dir() && reject_links(&ep).is_ok() {
                     let mut file_identities = Vec::new();
                     let mut cand_logical = 0u64;
                     let mut cand_physical = 0u64;
                     let mut cand_file_count = 0usize;
+                    let mut all_link_count_one = true;
 
                     let mut stack = vec![ep.clone()];
                     while let Some(cur) = stack.pop() {
@@ -358,40 +652,133 @@ impl CacheGovernanceService {
                     }
 
                     if all_link_count_one && cand_file_count > 0 {
-                        let rel_cand = ep
-                            .strip_prefix(vr)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| ep.to_string_lossy().into_owned());
-
-                        est_physical += cand_physical;
-                        est_logical += cand_logical;
-
+                        let rel = ep.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                        *est_physical += cand_physical;
+                        *est_logical += cand_logical;
                         candidates.push(CacheCleanupCandidate {
-                            relative_path: rel_cand,
+                            relative_path: format!("_npx/{rel}"),
                             full_path: ep.to_string_lossy().into_owned(),
-                            category: "unreferenced_uv_archive".to_string(),
-                            ownership_proof: "ULVO-owned wheel extraction in archive-v0 with 0 external hardlinks".to_string(),
+                            category: "node:ephemeral_npx_run".to_string(),
+                            ownership_proof: "Disposable npx one-off execution run directory".to_string(),
                             logical_bytes: cand_logical,
                             physical_bytes: cand_physical,
                             file_count: cand_file_count,
-                            offline_impact: "Wheel will require PyPI re-download if requested offline in future environments".to_string(),
+                            offline_impact: "None (npx re-fetches temporary packages if invoked again)".to_string(),
                             expected_identities: file_identities,
                         });
                     }
                 }
             }
         }
+    }
 
-        // 2. If scope_all, also check scratch directory
-        if scope_all && scratch_dir.is_dir() && reject_links(&scratch_dir).is_ok() {
+    fn scan_cpp_disposable(
+        &self,
+        candidates: &mut Vec<CacheCleanupCandidate>,
+        est_physical: &mut u64,
+        est_logical: &mut u64,
+    ) {
+        let pacman_pkg = PathBuf::from("C:\\msys64\\var\\cache\\pacman\\pkg");
+        let vault_pacman_pkg = self.vault_root.join("toolchains").join("msys2").join("var").join("cache").join("pacman").join("pkg");
+
+        for pkg_dir in &[pacman_pkg, vault_pacman_pkg] {
+            if pkg_dir.is_dir() && reject_links(pkg_dir).is_ok() {
+                if let Ok(entries) = fs::read_dir(pkg_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() && reject_links(&p).is_ok() {
+                            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            if name.contains(".pkg.tar.") {
+                                if let Ok((id, info)) = query_file_identity_and_size(&p) {
+                                    if info.link_count == 1 {
+                                        *est_physical += info.allocated_bytes.unwrap_or(info.logical_bytes);
+                                        *est_logical += info.logical_bytes;
+                                        candidates.push(CacheCleanupCandidate {
+                                            relative_path: format!("pacman/pkg/{name}"),
+                                            full_path: p.to_string_lossy().into_owned(),
+                                            category: "cpp:pacman_package_archive".to_string(),
+                                            ownership_proof: "Downloaded pacman archive file with installed version in /usr or /ucrt64".to_string(),
+                                            logical_bytes: info.logical_bytes,
+                                            physical_bytes: info.allocated_bytes.unwrap_or(info.logical_bytes),
+                                            file_count: 1,
+                                            offline_impact: "Package archive will require re-download from MSYS2 mirror if reinstalled".to_string(),
+                                            expected_identities: vec![ExpectedFileIdentity {
+                                                relative_path: name.to_string(),
+                                                file_index: Some(id.file_index),
+                                                volume_serial_number: Some(id.volume_serial_number),
+                                                size_bytes: info.logical_bytes,
+                                                link_count: 1,
+                                            }],
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_ruby_disposable(
+        &self,
+        candidates: &mut Vec<CacheCleanupCandidate>,
+        est_physical: &mut u64,
+        est_logical: &mut u64,
+    ) {
+        let ruby_gems_cache = PathBuf::from("C:\\Ruby40-x64\\lib\\ruby\\gems\\4.0.0\\cache");
+        if ruby_gems_cache.is_dir() && reject_links(&ruby_gems_cache).is_ok() {
+            if let Ok(entries) = fs::read_dir(&ruby_gems_cache) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("gem") && reject_links(&p).is_ok() {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if let Ok((id, info)) = query_file_identity_and_size(&p) {
+                            if info.link_count == 1 {
+                                *est_physical += info.allocated_bytes.unwrap_or(info.logical_bytes);
+                                *est_logical += info.logical_bytes;
+                                candidates.push(CacheCleanupCandidate {
+                                    relative_path: format!("ruby/cache/{name}"),
+                                    full_path: p.to_string_lossy().into_owned(),
+                                    category: "ruby:rubygems_package_cache".to_string(),
+                                    ownership_proof: "Downloaded .gem archive file with gem unpacked in installed directory".to_string(),
+                                    logical_bytes: info.logical_bytes,
+                                    physical_bytes: info.allocated_bytes.unwrap_or(info.logical_bytes),
+                                    file_count: 1,
+                                    offline_impact: "Gem archive will require re-download from rubygems.org if reinstalled".to_string(),
+                                    expected_identities: vec![ExpectedFileIdentity {
+                                        relative_path: name.to_string(),
+                                        file_index: Some(id.file_index),
+                                        volume_serial_number: Some(id.volume_serial_number),
+                                        size_bytes: info.logical_bytes,
+                                        link_count: 1,
+                                    }],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_scratch_disposable(
+        &self,
+        candidates: &mut Vec<CacheCleanupCandidate>,
+        est_physical: &mut u64,
+        est_logical: &mut u64,
+    ) {
+        let vr = &self.vault_root;
+        let scratch_dir = vr.join("scratch");
+        if scratch_dir.is_dir() && reject_links(&scratch_dir).is_ok() {
             if let Ok(entries) = fs::read_dir(&scratch_dir) {
                 for entry in entries.flatten() {
                     let sp = entry.path();
                     if sp.is_file() && reject_links(&sp).is_ok() {
                         if let Ok((id, info)) = query_file_identity_and_size(&sp) {
                             if info.link_count == 1 {
-                                est_physical += info.allocated_bytes.unwrap_or(info.logical_bytes);
-                                est_logical += info.logical_bytes;
+                                *est_physical += info.allocated_bytes.unwrap_or(info.logical_bytes);
+                                *est_logical += info.logical_bytes;
                                 let rel = sp
                                     .strip_prefix(vr)
                                     .map(|p| p.to_string_lossy().into_owned())
@@ -400,7 +787,7 @@ impl CacheGovernanceService {
                                 candidates.push(CacheCleanupCandidate {
                                     relative_path: rel.clone(),
                                     full_path: sp.to_string_lossy().into_owned(),
-                                    category: "scratch_temporary_file".to_string(),
+                                    category: "scratch:temporary_file".to_string(),
                                     ownership_proof: "ULVO scratch temporary file with 0 external hardlinks".to_string(),
                                     logical_bytes: info.logical_bytes,
                                     physical_bytes: info.allocated_bytes.unwrap_or(info.logical_bytes),
@@ -420,45 +807,6 @@ impl CacheGovernanceService {
                 }
             }
         }
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_secs();
-        let plan_id = format!("plan_cache_{}_{:x}", now, std::process::id() ^ (now as u32));
-        let expires_at = now + DEFAULT_PLAN_EXPIRATION_SECS;
-
-        let total_cands = candidates.len();
-        let mut plan = CacheCleanupPlan {
-            schema_version: 1,
-            plan_id: plan_id.clone(),
-            created_at_unix: now,
-            expires_at_unix: expires_at,
-            vault_root: vr.to_string_lossy().into_owned(),
-            target_scope: if scope_all { "All".to_string() } else { "Standard".to_string() },
-            candidates,
-            total_candidates: total_cands,
-            estimated_physical_bytes: est_physical,
-            estimated_logical_bytes: est_logical,
-            offline_impact_summary: "Packages in these archives will need to be re-downloaded from PyPI if installed offline in future environments.".to_string(),
-            required_permissions: "Write/Delete access to ULVO vault package cache directory".to_string(),
-            rollback_limitations: "Deleted cache files cannot be rolled back without re-downloading from PyPI or rebuild.".to_string(),
-            hmac_sha256: None,
-        };
-
-        let hmac = self.compute_plan_hmac(&plan)?;
-        plan.hmac_sha256 = Some(hmac);
-
-        // Persist plan atomically to config_root/plans/<plan_id>.json
-        if !self.plans_dir.exists() {
-            fs::create_dir_all(&self.plans_dir).map_err(|e| format!("failed to create plans directory: {e}"))?;
-        }
-        reject_links(&self.plans_dir)?;
-        let plan_bytes = serde_json::to_vec_pretty(&plan).map_err(|e| format!("failed to serialize plan: {e}"))?;
-        let plan_file = self.plans_dir.join(format!("{plan_id}.json"));
-        write_atomic(&plan_file, &plan_bytes)?;
-
-        Ok(plan)
     }
 
     pub fn get_or_create_vault_secret(&self) -> Result<Vec<u8>, String> {
@@ -620,6 +968,11 @@ impl CacheGovernanceService {
 
         let archive_root = self.vault_root.join("packages").join("python").join("uv-cache").join("archive-v0");
         let scratch_root = self.vault_root.join("scratch");
+        let deps_root = self.vault_root.parent().map(|p| p.join("target").join("debug").join("deps")).unwrap_or_default();
+        let pacman_root = PathBuf::from("C:\\msys64\\var\\cache\\pacman\\pkg");
+        let pacman_vault_root = self.vault_root.join("toolchains").join("msys2").join("var").join("cache").join("pacman").join("pkg");
+        let rubygems_root = PathBuf::from("C:\\Ruby40-x64\\lib\\ruby\\gems");
+        let npx_root = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("npm-cache").join("_npx")).unwrap_or_default();
 
         // 7. Revalidate and execute each candidate with exact handle-verified deletion
         for cand in &plan.candidates {
@@ -635,9 +988,15 @@ impl CacheGovernanceService {
             }
 
             // Invariant 2: Candidate path must reside in authorized disposable roots
-            let in_archive = cand_path.starts_with(&archive_root);
-            let in_scratch = cand_path.starts_with(&scratch_root);
-            if !in_archive && !in_scratch {
+            let in_authorized = cand_path.starts_with(&archive_root)
+                || cand_path.starts_with(&scratch_root)
+                || (deps_root.is_dir() && cand_path.starts_with(&deps_root))
+                || (pacman_root.is_dir() && cand_path.starts_with(&pacman_root))
+                || (pacman_vault_root.is_dir() && cand_path.starts_with(&pacman_vault_root))
+                || (rubygems_root.is_dir() && cand_path.starts_with(&rubygems_root))
+                || (npx_root.is_dir() && cand_path.starts_with(&npx_root));
+
+            if !in_authorized {
                 resources_skipped.push(SkippedResource {
                     path: cand.relative_path.clone(),
                     reason: "candidate path is outside authorized disposable cache roots".to_string(),

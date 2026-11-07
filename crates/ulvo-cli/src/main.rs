@@ -215,14 +215,47 @@ enum AgentCommands {
 #[derive(Subcommand)]
 enum CacheCommands {
     /// List cache entries, allocations, and classifications
-    Ls,
+    Ls {
+        /// Output in machine-readable JSON format
+        #[arg(long)]
+        json: bool,
+    },
     /// Show exact physical allocation per package manager (uv, cargo, npm, etc.)
     Status,
-    /// Plan or apply safe cache cleanup (preview dry run by default; apply requires --plan <id>)
+    /// View historical cache cleanup receipts and audit log
+    History,
+    /// Plan or apply safe cache cleanup (preview dry run by default; apply requires --apply --plan <id>)
     Clear {
         /// Expand cleanup scope to all disposable cache categories (dry run unless --apply --plan <id> is given)
         #[arg(long)]
         all: bool,
+        /// Filter cleanup scope to Python / uv caches
+        #[arg(long)]
+        python: bool,
+        /// Filter cleanup scope to Rust / Cargo build artifacts
+        #[arg(long)]
+        rust: bool,
+        /// Filter cleanup scope to Node.js / npm / npx caches
+        #[arg(long)]
+        node: bool,
+        /// Filter cleanup scope to Java / Maven / Gradle caches
+        #[arg(long)]
+        java: bool,
+        /// Filter cleanup scope to Ruby / RubyGems caches
+        #[arg(long)]
+        ruby: bool,
+        /// Filter cleanup scope to Go module/build caches
+        #[arg(long)]
+        go: bool,
+        /// Filter cleanup scope to C/C++ / MSYS2 pacman caches
+        #[arg(long)]
+        cpp: bool,
+        /// Filter cleanup scope to .NET / NuGet caches
+        #[arg(long)]
+        dotnet: bool,
+        /// Explicit target ecosystem (python, rust, node, java, ruby, go, cpp, dotnet)
+        #[arg(long)]
+        ecosystem: Option<String>,
         /// Apply a previously reviewed and approved cleanup plan
         #[arg(long)]
         apply: bool,
@@ -1309,10 +1342,10 @@ fn run(cli: Cli) -> Result<i32, String> {
             let gov = ulvo_services::CacheGovernanceService::new(&vault_path, &config_path)?;
             let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path.clone())?;
 
-            match subcommand.unwrap_or(CacheCommands::Ls) {
-                CacheCommands::Ls => {
+            match subcommand.unwrap_or(CacheCommands::Ls { json: false }) {
+                CacheCommands::Ls { json: sub_json } => {
                     let rep = gov.list_caches()?;
-                    if cli.json {
+                    if cli.json || sub_json {
                         ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
                     } else {
                         ui::heading("ULVO Cache Inventory & Governance");
@@ -1334,7 +1367,47 @@ fn run(cli: Cli) -> Result<i32, String> {
                     }
                     Ok(0)
                 }
-                CacheCommands::Clear { all, apply, plan } => {
+                CacheCommands::History => {
+                    let receipts = gov.list_receipts().unwrap_or_default();
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&receipts).map_err(|e| e.to_string())?);
+                    } else {
+                        ui::heading("ULVO Cache Cleanup History");
+                        if receipts.is_empty() {
+                            ui::note("No cache cleanup operations recorded yet. Run 'ulvo cache clear' to generate a cleanup plan.");
+                        } else {
+                            let mut rows = Vec::new();
+                            for r in &receipts {
+                                rows.push(vec![
+                                    r.operation_id.clone(),
+                                    r.plan_id.clone(),
+                                    r.exit_status.clone(),
+                                    format!("{} / {}", r.resources_removed, r.resources_selected),
+                                    format!("{:.2} MB", r.actual_physical_bytes_reclaimed as f64 / 1_048_576.0),
+                                    format!("{} ms", r.duration_ms),
+                                ]);
+                            }
+                            ui::table(&["Operation ID", "Plan ID", "Status", "Removed", "Reclaimed", "Duration"], rows);
+                            ui::line("");
+                            ui::note("Inspect detailed operation receipts with: ulvo logs show <operation-id>");
+                        }
+                    }
+                    Ok(0)
+                }
+                CacheCommands::Clear {
+                    all,
+                    python,
+                    rust,
+                    node,
+                    java,
+                    ruby,
+                    go,
+                    cpp,
+                    dotnet,
+                    ecosystem,
+                    apply,
+                    plan,
+                } => {
                     if apply {
                         let plan_id = match plan {
                             Some(id) if !id.trim().is_empty() => id,
@@ -1380,12 +1453,35 @@ fn run(cli: Cli) -> Result<i32, String> {
                         }
                         Ok(0)
                     } else {
-                        let plan = gov.create_cleanup_plan(all)?;
+                        let selected_ecosystem = if python {
+                            Some("python")
+                        } else if rust {
+                            Some("rust")
+                        } else if node {
+                            Some("node")
+                        } else if java {
+                            Some("java")
+                        } else if ruby {
+                            Some("ruby")
+                        } else if go {
+                            Some("go")
+                        } else if cpp {
+                            Some("cpp")
+                        } else if dotnet {
+                            Some("dotnet")
+                        } else {
+                            ecosystem.as_deref()
+                        };
+
+                        let plan = gov.create_scoped_cleanup_plan(all, selected_ecosystem)?;
                         if cli.json {
                             ui::json(serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
                         } else {
                             ui::heading(format!("ULVO Cache Cleanup Plan Preview ({})", plan.plan_id));
                             ui::field("Target Scope", &plan.target_scope);
+                            if let Some(eco) = selected_ecosystem {
+                                ui::field("Ecosystem Filter", eco);
+                            }
                             ui::field("Eligible Candidates", format!("{}", plan.total_candidates));
                             ui::field("Estimated Physical Savings", format!("{} bytes ({:.2} MB)", plan.estimated_physical_bytes, plan.estimated_physical_bytes as f64 / 1_048_576.0));
                             ui::field("Estimated Logical Bytes", format!("{} bytes ({:.2} MB)", plan.estimated_logical_bytes, plan.estimated_logical_bytes as f64 / 1_048_576.0));
@@ -1406,7 +1502,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                                 ui::line(format!("To execute this cleanup plan, run:
   ulvo cache clear --apply --plan {}", plan.plan_id));
                             } else {
-                                ui::check("Cache Clean", true, "Zero unreferenced disposable cache files found in vault.");
+                                if plan.target_scope.eq_ignore_ascii_case("go") || plan.target_scope.eq_ignore_ascii_case(".net") {
+                                    ui::note(format!("{}: {}", plan.target_scope, plan.offline_impact_summary));
+                                } else {
+                                    ui::check("Cache Clean", true, format!("Zero unreferenced disposable cache files found for scope '{}'.", plan.target_scope));
+                                }
                             }
                         }
                         Ok(0)

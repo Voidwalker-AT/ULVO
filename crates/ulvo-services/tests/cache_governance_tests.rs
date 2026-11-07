@@ -470,3 +470,36 @@ fn test_retention_and_rotation_under_budget() {
     let list = store.list().unwrap();
     assert!(list.len() <= 100, "DiagnosticStore must enforce MAX_OPERATIONS budget: got {}", list.len());
 }
+
+#[test]
+fn test_scoped_cleanup_plan_ecosystems() {
+    let fix = TestFixture::new("scoped_ecosystems");
+    let svc = fix.service();
+
+    // 1. Python unreferenced archive
+    let py_dir = fix.vault_root.join("packages/python/uv-cache/archive-v0/py_pkg");
+    fs::create_dir_all(&py_dir).unwrap();
+    fs::write(py_dir.join("pkg.py"), b"print(1)").unwrap();
+
+    // Test Python scope
+    let py_plan = svc.create_scoped_cleanup_plan(false, Some("python")).unwrap();
+    assert_eq!(py_plan.target_scope, "Python");
+    assert_eq!(py_plan.total_candidates, 1);
+    assert_eq!(py_plan.candidates[0].category, "python:unreferenced_uv_archive");
+
+    // Test Go scope (not configured)
+    let go_plan = svc.create_scoped_cleanup_plan(false, Some("go")).unwrap();
+    assert_eq!(go_plan.target_scope, "Go");
+    assert_eq!(go_plan.total_candidates, 0);
+    assert!(go_plan.offline_impact_summary.contains("NOT CONFIGURED"));
+
+    // Test .NET scope (not configured)
+    let dotnet_plan = svc.create_scoped_cleanup_plan(false, Some("dotnet")).unwrap();
+    assert_eq!(dotnet_plan.target_scope, ".NET");
+    assert_eq!(dotnet_plan.total_candidates, 0);
+
+    // Test All scope
+    let all_plan = svc.create_scoped_cleanup_plan(true, None).unwrap();
+    assert_eq!(all_plan.target_scope, "All");
+    assert!(all_plan.total_candidates >= 1);
+}
