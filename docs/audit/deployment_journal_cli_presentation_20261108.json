@@ -1,10 +1,10 @@
 {
     "schema_version":  2,
-    "transaction_id":  "tx_20261108_e9bc0a99",
+    "transaction_id":  "tx_20261108_1eedc948",
     "action":  "ATOMIC_CLI_PRESENTATION_DEPLOYMENT",
     "mode":  "PLAN",
-    "created_utc":  "2026-11-08T10:35:08.6994006Z",
-    "last_updated_utc":  "2026-11-08T10:35:08.7004955Z",
+    "created_utc":  "2026-11-08T10:51:06.6061208Z",
+    "last_updated_utc":  "2026-11-08T10:51:06.6081250Z",
     "git_commit":  "ec3765f1e8ad283f0cb45e672cf16bf47ec66615",
     "scope":  "CLI_ONLY (bin\\ulvo.exe; bin\\ulvo-agent.exe and vault\\bin untouched)",
     "candidate":  {
@@ -57,8 +57,8 @@
                                               "Length":  7440442
                                           }
                   },
-    "staging_path":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe.staging_tx_20261108_e9bc0a99_310153",
-    "backup_path":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe.bak_tx_20261108_e9bc0a99_ae113bb2",
+    "staging_path":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe.staging_tx_20261108_1eedc948_310153",
+    "backup_path":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe.bak_tx_20261108_1eedc948_ae113bb2",
     "stage":  "PLANNED",
     "quiescence_verified":  true,
     "status":  "READY_FOR_OPERATOR_APPROVAL"
