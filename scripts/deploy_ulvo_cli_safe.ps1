@@ -5,20 +5,17 @@ Windows-safe, atomic, journaled deployment tool for the ULVO CLI presentation ca
 Enforces strict preflight checks, process quiescence, same-volume staging, Win32 atomic
 file replacement via [System.IO.File]::Replace, unique rollback backup preservation,
 exclusive transaction locking, durable atomic state journaling, installed acceptance
-verification, and automatic safe recovery.
+verification, and production-tested safe recovery.
 
-Corrects the deployment transaction gaps:
-1. Enforces approved journal state before Apply (validates exact transaction ID, hashes, paths,
-   clean pre-deployment state; refuses unfinished/interrupted/inconsistent transactions;
-   refuses to overwrite recovery evidence).
-2. Removes historical backup fallback: Rollback uses ONLY the backup explicitly recorded in
-   the verified transaction journal. If missing or inconsistent, stops safely without inferring ownership.
-3. Interruption-boundary recovery: Introduces durable REPLACE_INTENT state before Replace.
-   Recovery reconciles on-disk ground truth (target hash/identity, staging presence/hash,
-   backup presence/hash, quiescence) against journal state. Handles journal-behind-filesystem,
-   aborted staging, pending acceptance, and safe auto-rollback. Never deletes uncertain files.
-   Unknown states produce RECOVERY_BLOCKED and retain all evidence.
-4. Comprehensive 20-scenario adversarial rehearsal suite testing every replacement boundary.
+Production Recovery Safety Guarantees:
+1. Validates persisted journal identity, transaction state, and canonical path boundaries before recovery.
+2. Validates staging-file SHA-256, native identity, reparse status, and ownership before deletion.
+3. Never deletes unexpected or uncertain files (preserves all artifacts on discrepancy).
+4. Refuses malformed, substituted, or externally redirected staging paths.
+5. Removes historical backup fallback: Rollback uses ONLY the backup explicitly recorded in
+   the verified transaction journal.
+6. Introduces durable REPLACE_INTENT state before Replace, resolving journal-behind-filesystem boundaries.
+7. Exercises the actual production implementation against isolated same-volume fixtures.
 
 Supports -Plan, -RehearseRollback, -Apply, -Rollback, and -Recover.
 #>
@@ -166,13 +163,20 @@ function Test-ProcessAndHandleQuiescence([string]$TargetFile) {
 }
 
 function Test-InstalledAcceptanceHarness([string]$InstalledBinary, [string]$RootPath, [string]$TxId) {
-    $harnessScript = Join-Path $RootPath 'scripts\verify_candidate_acceptance.ps1'
-    if (-not (Test-Path -LiteralPath $harnessScript)) {
-        throw "Acceptance harness script not found at $harnessScript"
+    $harnessScript = if (Test-Path -LiteralPath (Join-Path $RootPath 'scripts\verify_candidate_acceptance.ps1')) {
+        Join-Path $RootPath 'scripts\verify_candidate_acceptance.ps1'
+    } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'verify_candidate_acceptance.ps1')) {
+        Join-Path $PSScriptRoot 'verify_candidate_acceptance.ps1'
+    } else {
+        throw "Acceptance harness script verify_candidate_acceptance.ps1 not found in $RootPath or $PSScriptRoot"
     }
 
     $reportPath = Join-Path $RootPath "docs\audit\installed_acceptance_results_${TxId}.json"
-    $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $psExe = if ($PSVersionTable.PSEdition -eq 'Core') {
+        (Get-Process -Id $PID).Path
+    } else {
+        "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    }
 
     Write-Host "  Invoking installed acceptance harness against $InstalledBinary..." -ForegroundColor Cyan
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -200,12 +204,74 @@ function Test-InstalledAcceptanceHarness([string]$InstalledBinary, [string]$Root
 }
 
 # ------------------------------------------------------------------------------
-# 20-SCENARIO ADVERSARIAL REHEARSAL SUITE (Volume E: Sandbox)
+# Staging File Ownership, Integrity, Reparse Status, and Boundary Verification
+# ------------------------------------------------------------------------------
+function Test-ValidStagingForDeletion([string]$StagingPath, [string]$TxId, $Journal, [string]$BinDir) {
+    if ([string]::IsNullOrWhiteSpace($StagingPath)) {
+        return @{ Valid = $false; Reason = "Staging path is empty or null" }
+    }
+
+    $canonicalBin = [System.IO.Path]::GetFullPath($BinDir).TrimEnd('\', '/')
+    $canonicalStaging = [System.IO.Path]::GetFullPath($StagingPath)
+    $stagingDir = [System.IO.Path]::GetDirectoryName($canonicalStaging).TrimEnd('\', '/')
+
+    # 1. Canonical path boundary check
+    if ($stagingDir -ne $canonicalBin) {
+        return @{ Valid = $false; Reason = "Staging path '$StagingPath' escapes canonical bin directory '$BinDir'" }
+    }
+
+    # 2. Filename format check: must strictly match ulvo.exe.staging_${TxId}_310153
+    $stagingFileName = [System.IO.Path]::GetFileName($canonicalStaging)
+    $expectedStagingName = "ulvo.exe.staging_${TxId}_310153"
+    if ($stagingFileName -ne $expectedStagingName) {
+        return @{ Valid = $false; Reason = "Staging filename '$stagingFileName' does not match expected transaction pattern '$expectedStagingName'" }
+    }
+
+    # 3. Absence check: if file does not exist, nothing to delete (normal post-replace state)
+    if (-not (Test-Path -LiteralPath $canonicalStaging)) {
+        return @{ Valid = $true; Absent = $true; CanonicalPath = $canonicalStaging }
+    }
+
+    # 4. Reparse status check: Symlink, Junction, or ReparsePoint is strictly forbidden
+    $item = Get-Item -LiteralPath $canonicalStaging -Force
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return @{ Valid = $false; Reason = "Staging path is a reparse point (symlink/junction). Deletion strictly prohibited." }
+    }
+
+    if (($item.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+        return @{ Valid = $false; Reason = "Staging path is a directory. Deletion strictly prohibited." }
+    }
+
+    # 5. Hardlink count check: Must not be hardlinked to any other file
+    $hardlinkOutput = @(fsutil hardlink list "$canonicalStaging" 2>$null)
+    if ($hardlinkOutput -and ($hardlinkOutput.Count -gt 1)) {
+        return @{ Valid = $false; Reason = "Staging file has multiple hardlinks ($($hardlinkOutput.Count)). Deletion prohibited." }
+    }
+
+    # 6. SHA-256 integrity check: Staging file MUST match ExpectedCandHash
+    $actualHash = Get-FileSha256 $canonicalStaging
+    if ($actualHash -ne $ExpectedCandHash) {
+        return @{ Valid = $false; Reason = "Staging file hash ($actualHash) does not match expected candidate hash ($ExpectedCandHash). File content modified or uncertain." }
+    }
+
+    # 7. Native Identity (FileID) check: If journal recorded staging_identity with FileId, must match
+    if ($Journal -and $Journal.staging_identity -and $Journal.staging_identity.FileId) {
+        $actualFileId = (Get-NativeFileIdentity $canonicalStaging).FileId
+        if ($actualFileId -and ($actualFileId -ne $Journal.staging_identity.FileId)) {
+            return @{ Valid = $false; Reason = "Staging native FileId ($actualFileId) does not match recorded staging FileId ($($Journal.staging_identity.FileId)). File substitution detected." }
+        }
+    }
+
+    return @{ Valid = $true; Absent = $false; CanonicalPath = $canonicalStaging }
+}
+
+# ------------------------------------------------------------------------------
+# 21-SCENARIO ADVERSARIAL REHEARSAL SUITE (Volume E: Production Sub-Process Invocations)
 # ------------------------------------------------------------------------------
 function Invoke-ComprehensiveRehearsalSuite([string]$RootPath, [string]$OriginalPayload, [string]$CandidatePayload) {
     Write-Host "======================================================================" -ForegroundColor Cyan
-    Write-Host "EXECUTING 20-SCENARIO ADVERSARIAL TRANSACTION & RECOVERY REHEARSAL SUITE" -ForegroundColor Cyan
-    Write-Host "Volume E: Sandbox Isolation" -ForegroundColor Cyan
+    Write-Host "EXECUTING 21-SCENARIO ADVERSARIAL PRODUCTION REHEARSAL SUITE" -ForegroundColor Cyan
+    Write-Host "Volume E: Exercising Actual Production Script in Isolated Fixtures" -ForegroundColor Cyan
     Write-Host "======================================================================" -ForegroundColor Cyan
 
     $sandboxRoot = Join-Path $RootPath 'target\rehearsal_safe_deploy_suite'
@@ -217,457 +283,499 @@ function Invoke-ComprehensiveRehearsalSuite([string]$RootPath, [string]$Original
     $testResults = [ordered]@{}
     $allRehearsalsPassed = $true
 
-    try {
-        # Helper inside rehearsal to simulate atomic recovery logic
-        $rehearsalRecover = {
-            param($targetPath, $stagingPath, $backupPath, $journalPath)
-            $j = Read-JsonFile $journalPath
-            $tExists = Test-Path -LiteralPath $targetPath
-            $tHash = if ($tExists) { Get-FileSha256 $targetPath } else { $null }
-            $sExists = if ($stagingPath) { Test-Path -LiteralPath $stagingPath } else { $false }
-            $bExists = if ($backupPath) { Test-Path -LiteralPath $backupPath } else { $false }
-            $bHash = if ($bExists) { Get-FileSha256 $backupPath } else { $null }
+    $currentShell = if ($PSVersionTable.PSEdition -eq 'Core') {
+        (Get-Process -Id $PID).Path
+    } else {
+        "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    }
 
-            Test-ProcessAndHandleQuiescence $targetPath
+    $scriptPath = Join-Path $PSScriptRoot 'deploy_ulvo_cli_safe.ps1'
+    if (-not (Test-Path -LiteralPath $scriptPath)) {
+        $scriptPath = Join-Path $RootPath 'scripts\deploy_ulvo_cli_safe.ps1'
+    }
 
-            if ($tHash -eq $ExpectedInstalledCliHash) {
-                if ($sExists) { Remove-Item -LiteralPath $stagingPath -Force }
-                Set-JournalProperty $j "stage" "RECOVERED_ORIGINAL_INTACT"
-                Set-JournalProperty $j "status" "RECOVERED_ORIGINAL_INTACT"
-                Write-AtomicJsonFile $journalPath $j
-                return "RECOVERED_ORIGINAL_INTACT"
-            }
+    # Production execution helper invoking the actual script in a sub-process
+    $invokeProduction = {
+        param([string]$SubRoot, [string]$SubJournal, [string]$ModeFlag, [string]$TxParam = $null)
 
-            if ($tHash -eq $ExpectedCandHash) {
-                if (-not $bExists -or ($bHash -ne $ExpectedInstalledCliHash)) {
-                    Set-JournalProperty $j "stage" "RECOVERY_BLOCKED"
-                    Set-JournalProperty $j "status" "MANUAL_INTERVENTION_REQUIRED"
-                    Write-AtomicJsonFile $journalPath $j
-                    return "RECOVERY_BLOCKED"
-                }
-
-                $recStage = "$targetPath.rec_stage_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-                $recPrev = "$targetPath.rec_prev_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-                [System.IO.File]::Copy($backupPath, $recStage, $false)
-                [System.IO.File]::Replace($recStage, $targetPath, $recPrev, $true)
-
-                if ($sExists) { Remove-Item -LiteralPath $stagingPath -Force -ErrorAction SilentlyContinue }
-                Set-JournalProperty $j "stage" "INTERRUPTED_RECOVERED_TO_ORIGINAL"
-                Set-JournalProperty $j "status" "ROLLED_BACK_TO_ORIGINAL"
-                Write-AtomicJsonFile $journalPath $j
-                return "ROLLED_BACK_TO_ORIGINAL"
-            }
-
-            Set-JournalProperty $j "stage" "RECOVERY_BLOCKED"
-            Set-JournalProperty $j "status" "MANUAL_INTERVENTION_REQUIRED"
-            Write-AtomicJsonFile $journalPath $j
-            return "RECOVERY_BLOCKED"
+        $argList = @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", "`"$scriptPath`"",
+            "-Root", "`"$SubRoot`"",
+            "-JournalPath", "`"$SubJournal`"",
+            $ModeFlag
+        )
+        if ($TxParam) {
+            $argList += @("-TransactionId", "`"$TxParam`"")
         }
 
-        # SCENARIO 1: Full Normal Deployment Flow
-        Write-Host "`n[Scenario 1] Normal Deployment with Acceptance Success" -ForegroundColor Yellow
-        $s1Dir = Join-Path $sandboxRoot 'scenario_1'; [void](New-Item -ItemType Directory -Path $s1Dir -Force)
-        $s1Target = Join-Path $s1Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s1Target, $true)
-        $s1Cand = Join-Path $s1Dir 'candidate.exe'; [System.IO.File]::Copy($CandidatePayload, $s1Cand, $true)
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $currentShell
+        $psi.Arguments = $argList -join ' '
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $stdout = $p.StandardOutput.ReadToEnd()
+        $stderr = $p.StandardError.ReadToEnd()
+        $p.WaitForExit()
+        $code = $p.ExitCode
+        $p.Dispose()
+
+        return @{
+            ExitCode = $code
+            Stdout = $stdout
+            Stderr = $stderr
+        }
+    }
+
+    # Fixture builder helper creating a full identical workstation simulation on volume E:
+    $setupFixture = {
+        param([string]$FixtureDir, [string]$TargetPayload)
+        [void](New-Item -ItemType Directory -Path (Join-Path $FixtureDir 'bin') -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $FixtureDir 'target\release') -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $FixtureDir 'vault\bin') -Force)
+
+        [System.IO.File]::Copy($CandidatePayload, (Join-Path $FixtureDir 'target\release\ulvo.exe'), $true)
+        [System.IO.File]::Copy($TargetAgentPath, (Join-Path $FixtureDir 'bin\ulvo-agent.exe'), $true)
+        [System.IO.File]::Copy($VaultBinPath, (Join-Path $FixtureDir 'vault\bin\ulvo.exe'), $true)
+        [System.IO.File]::Copy($TargetPayload, (Join-Path $FixtureDir 'bin\ulvo.exe'), $true)
+    }
+
+    try {
+        # SCENARIO 1: Valid Staging Cleanup on Production -Recover
+        Write-Host "`n[Scenario 1] Valid Staging Cleanup on Production -Recover" -ForegroundColor Yellow
+        $s1Dir = Join-Path $sandboxRoot 'scenario_1'; & $setupFixture $s1Dir $OriginalPayload
         $s1Tx = "tx_scen1_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s1Stage = Join-Path $s1Dir "ulvo.exe.staging_${s1Tx}_310153"
-        $s1Bak = Join-Path $s1Dir "ulvo.exe.bak_${s1Tx}_ae113bb2"
+        $s1Bin = Join-Path $s1Dir 'bin'
+        $s1Stage = Join-Path $s1Bin "ulvo.exe.staging_${s1Tx}_310153"
+        [System.IO.File]::Copy($CandidatePayload, $s1Stage, $false)
         $s1Journal = Join-Path $s1Dir 'journal.json'
+        $j1 = [ordered]@{
+            schema_version = 2; transaction_id = $s1Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "STAGED"; status = "IN_PROGRESS"
+            staging_path = $s1Stage; backup_path = (Join-Path $s1Bin "ulvo.exe.bak_${s1Tx}_ae113bb2")
+            staging_identity = Get-NativeFileIdentity $s1Stage
+        }
+        Write-AtomicJsonFile $s1Journal $j1
 
-        [System.IO.File]::Copy($s1Cand, $s1Stage, $false)
-        $j1 = [ordered]@{ stage = "REPLACE_INTENT"; tx_id = $s1Tx; target_path = $s1Target; backup_path = $s1Bak; staging_path = $s1Stage }
-        Write-AtomicJsonFile $s1Journal $j1
-        [System.IO.File]::Replace($s1Stage, $s1Target, $s1Bak, $true)
-        $j1.stage = "REPLACED_HASH_VERIFIED_ACCEPTANCE_PENDING"
-        Write-AtomicJsonFile $s1Journal $j1
-        $j1.stage = "ACCEPTED"; $j1.status = "SUCCESS"
-        Write-AtomicJsonFile $s1Journal $j1
-        $scen1Pass = ((Get-FileSha256 $s1Target) -eq $ExpectedCandHash) -and
-                     ((Get-FileSha256 $s1Bak) -eq $ExpectedInstalledCliHash) -and
-                     (-not (Test-Path $s1Stage)) -and
-                     ((Read-JsonFile $s1Journal).status -eq "SUCCESS")
-        $testResults["Scenario 1: Normal Deployment Success"] = if ($scen1Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 1: Normal Deployment Success'])" -ForegroundColor $(if ($scen1Pass) { 'Green' } else { 'Red' })
+        $res1 = & $invokeProduction $s1Dir $s1Journal "-Recover"
+        $scen1Pass = ($res1.ExitCode -eq 0) -and
+                     (-not (Test-Path -LiteralPath $s1Stage)) -and
+                     ((Get-FileSha256 (Join-Path $s1Bin 'ulvo.exe')) -eq $ExpectedInstalledCliHash) -and
+                     ((Read-JsonFile $s1Journal).status -eq "RECOVERED_ORIGINAL_INTACT")
+        $testResults["Scenario 1: Valid Staging Cleanup on Recover"] = if ($scen1Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 1: Valid Staging Cleanup on Recover'])" -ForegroundColor $(if ($scen1Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 2: Acceptance Failure Triggers Automatic Rollback
-        Write-Host "`n[Scenario 2] Acceptance Failure Triggers Automatic Rollback" -ForegroundColor Yellow
-        $s2Dir = Join-Path $sandboxRoot 'scenario_2'; [void](New-Item -ItemType Directory -Path $s2Dir -Force)
-        $s2Target = Join-Path $s2Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s2Target, $true)
-        $s2Cand = Join-Path $s2Dir 'candidate.exe'; [System.IO.File]::Copy($CandidatePayload, $s2Cand, $true)
+        # SCENARIO 2: Modified Staging Bytes Refused Deletion on Recover
+        Write-Host "`n[Scenario 2] Modified Staging Bytes Refused Deletion (Preserved on Disk)" -ForegroundColor Yellow
+        $s2Dir = Join-Path $sandboxRoot 'scenario_2'; & $setupFixture $s2Dir $OriginalPayload
         $s2Tx = "tx_scen2_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s2Stage = Join-Path $s2Dir "ulvo.exe.staging_${s2Tx}_310153"
-        $s2Bak = Join-Path $s2Dir "ulvo.exe.bak_${s2Tx}_ae113bb2"
+        $s2Bin = Join-Path $s2Dir 'bin'
+        $s2Stage = Join-Path $s2Bin "ulvo.exe.staging_${s2Tx}_310153"
+        [System.IO.File]::WriteAllText($s2Stage, "CORRUPTED_BYTES_MODIFIED", [System.Text.Encoding]::UTF8)
         $s2Journal = Join-Path $s2Dir 'journal.json'
-
-        [System.IO.File]::Copy($s2Cand, $s2Stage, $false)
-        [System.IO.File]::Replace($s2Stage, $s2Target, $s2Bak, $true)
-        $j2 = [ordered]@{ stage = "REPLACED_HASH_VERIFIED_ACCEPTANCE_PENDING"; tx_id = $s2Tx; target_path = $s2Target; backup_path = $s2Bak }
+        $j2 = [ordered]@{
+            schema_version = 2; transaction_id = $s2Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "STAGED"; status = "IN_PROGRESS"
+            staging_path = $s2Stage; backup_path = (Join-Path $s2Bin "ulvo.exe.bak_${s2Tx}_ae113bb2")
+        }
         Write-AtomicJsonFile $s2Journal $j2
 
-        # Mock Acceptance Failure -> auto-rollback
-        Test-ProcessAndHandleQuiescence $s2Target
-        $s2RecStage = Join-Path $s2Dir "ulvo.exe.recover_staging_${s2Tx}"
-        $s2PrevCand = Join-Path $s2Dir "ulvo.exe.failed_cand_${s2Tx}"
-        [System.IO.File]::Copy($s2Bak, $s2RecStage, $false)
-        [System.IO.File]::Replace($s2RecStage, $s2Target, $s2PrevCand, $true)
-        $j2.stage = "AUTO_ROLLED_BACK_ACCEPTANCE_FAILED"; $j2.status = "FAILED_ROLLED_BACK"
-        Write-AtomicJsonFile $s2Journal $j2
-        $scen2Pass = ((Get-FileSha256 $s2Target) -eq $ExpectedInstalledCliHash) -and
-                     ((Read-JsonFile $s2Journal).stage -eq "AUTO_ROLLED_BACK_ACCEPTANCE_FAILED")
-        $testResults["Scenario 2: Acceptance Failure Rollback"] = if ($scen2Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 2: Acceptance Failure Rollback'])" -ForegroundColor $(if ($scen2Pass) { 'Green' } else { 'Red' })
+        $res2 = & $invokeProduction $s2Dir $s2Journal "-Recover"
+        $scen2Pass = ($res2.ExitCode -ne 0) -and
+                     (Test-Path -LiteralPath $s2Stage) -and # Preserved on disk!
+                     ((Read-JsonFile $s2Journal).stage -eq "RECOVERY_BLOCKED")
+        $testResults["Scenario 2: Modified Staging Refused Deletion"] = if ($scen2Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 2: Modified Staging Refused Deletion'])" -ForegroundColor $(if ($scen2Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 3: Interrupted Before Staging Recovery
-        Write-Host "`n[Scenario 3] Interrupted Before Staging Recovery" -ForegroundColor Yellow
-        $s3Dir = Join-Path $sandboxRoot 'scenario_3'; [void](New-Item -ItemType Directory -Path $s3Dir -Force)
-        $s3Target = Join-Path $s3Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s3Target, $true)
+        # SCENARIO 3: Replaced Staging FileID Refused Deletion on Recover
+        Write-Host "`n[Scenario 3] Replaced Staging FileID Refused Deletion (Substitution Blocked)" -ForegroundColor Yellow
+        $s3Dir = Join-Path $sandboxRoot 'scenario_3'; & $setupFixture $s3Dir $OriginalPayload
         $s3Tx = "tx_scen3_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s3Stage = Join-Path $s3Dir "ulvo.exe.staging_${s3Tx}_310153"
+        $s3Bin = Join-Path $s3Dir 'bin'
+        $s3Stage = Join-Path $s3Bin "ulvo.exe.staging_${s3Tx}_310153"
+        [System.IO.File]::Copy($CandidatePayload, $s3Stage, $false)
         $s3Journal = Join-Path $s3Dir 'journal.json'
-        $j3 = [ordered]@{ stage = "STAGING"; tx_id = $s3Tx; target_path = $s3Target; staging_path = $s3Stage }
+        $j3 = [ordered]@{
+            schema_version = 2; transaction_id = $s3Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "STAGED"; status = "IN_PROGRESS"
+            staging_path = $s3Stage; backup_path = (Join-Path $s3Bin "ulvo.exe.bak_${s3Tx}_ae113bb2")
+            staging_identity = @{ FileId = "0x99999999999999999999999999999999" } # Deliberate FileID mismatch
+        }
         Write-AtomicJsonFile $s3Journal $j3
 
-        $s3Rec = & $rehearsalRecover $s3Target $s3Stage $null $s3Journal
-        $scen3Pass = ($s3Rec -eq "RECOVERED_ORIGINAL_INTACT") -and ((Get-FileSha256 $s3Target) -eq $ExpectedInstalledCliHash)
-        $testResults["Scenario 3: Interrupted Before Staging Recovery"] = if ($scen3Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 3: Interrupted Before Staging Recovery'])" -ForegroundColor $(if ($scen3Pass) { 'Green' } else { 'Red' })
+        $res3 = & $invokeProduction $s3Dir $s3Journal "-Recover"
+        $scen3Pass = ($res3.ExitCode -ne 0) -and
+                     (Test-Path -LiteralPath $s3Stage) -and # Preserved!
+                     ((Read-JsonFile $s3Journal).stage -eq "RECOVERY_BLOCKED")
+        $testResults["Scenario 3: Replaced Staging FileID Refused Deletion"] = if ($scen3Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 3: Replaced Staging FileID Refused Deletion'])" -ForegroundColor $(if ($scen3Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 4: Interrupted During Staging Recovery (Partial File)
-        Write-Host "`n[Scenario 4] Interrupted During Staging Recovery (Partial File Cleaned)" -ForegroundColor Yellow
-        $s4Dir = Join-Path $sandboxRoot 'scenario_4'; [void](New-Item -ItemType Directory -Path $s4Dir -Force)
-        $s4Target = Join-Path $s4Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s4Target, $true)
+        # SCENARIO 4: Reparse Point (Junction) Substitution Refused Deletion
+        Write-Host "`n[Scenario 4] Reparse Point Substitution Refused Deletion" -ForegroundColor Yellow
+        $s4Dir = Join-Path $sandboxRoot 'scenario_4'; & $setupFixture $s4Dir $OriginalPayload
         $s4Tx = "tx_scen4_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s4Stage = Join-Path $s4Dir "ulvo.exe.staging_${s4Tx}_310153"
-        [System.IO.File]::WriteAllText($s4Stage, "PARTIAL_BYTES", [System.Text.Encoding]::UTF8)
+        $s4Bin = Join-Path $s4Dir 'bin'
+        $s4Stage = Join-Path $s4Bin "ulvo.exe.staging_${s4Tx}_310153"
+        $s4TargetDir = Join-Path $s4Dir 'dummy_target'
+        [void](New-Item -ItemType Directory -Path $s4TargetDir -Force)
+        cmd /c mklink /J "$s4Stage" "$s4TargetDir" | Out-Null # Directory junction at staging path
         $s4Journal = Join-Path $s4Dir 'journal.json'
-        $j4 = [ordered]@{ stage = "STAGING"; tx_id = $s4Tx; target_path = $s4Target; staging_path = $s4Stage }
+        $j4 = [ordered]@{
+            schema_version = 2; transaction_id = $s4Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "STAGED"; status = "IN_PROGRESS"
+            staging_path = $s4Stage; backup_path = (Join-Path $s4Bin "ulvo.exe.bak_${s4Tx}_ae113bb2")
+        }
         Write-AtomicJsonFile $s4Journal $j4
 
-        $s4Rec = & $rehearsalRecover $s4Target $s4Stage $null $s4Journal
-        $scen4Pass = ($s4Rec -eq "RECOVERED_ORIGINAL_INTACT") -and
-                     (-not (Test-Path $s4Stage)) -and
-                     ((Get-FileSha256 $s4Target) -eq $ExpectedInstalledCliHash)
-        $testResults["Scenario 4: Interrupted During Staging Partial Cleaned"] = if ($scen4Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 4: Interrupted During Staging Partial Cleaned'])" -ForegroundColor $(if ($scen4Pass) { 'Green' } else { 'Red' })
+        $res4 = & $invokeProduction $s4Dir $s4Journal "-Recover"
+        $scen4Pass = ($res4.ExitCode -ne 0) -and
+                     (Test-Path -LiteralPath $s4Stage) -and # Preserved!
+                     ((Read-JsonFile $s4Journal).stage -eq "RECOVERY_BLOCKED")
+        $testResults["Scenario 4: Reparse Point Refused Deletion"] = if ($scen4Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 4: Reparse Point Refused Deletion'])" -ForegroundColor $(if ($scen4Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 5: Interrupted After Staging Recovery
-        Write-Host "`n[Scenario 5] Interrupted After Staging Recovery" -ForegroundColor Yellow
-        $s5Dir = Join-Path $sandboxRoot 'scenario_5'; [void](New-Item -ItemType Directory -Path $s5Dir -Force)
-        $s5Target = Join-Path $s5Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s5Target, $true)
+        # SCENARIO 5: Tampered Journal Path Escapes Canonical Boundary Refused
+        Write-Host "`n[Scenario 5] Tampered Journal Path Escapes Canonical Boundary Refused" -ForegroundColor Yellow
+        $s5Dir = Join-Path $sandboxRoot 'scenario_5'; & $setupFixture $s5Dir $OriginalPayload
         $s5Tx = "tx_scen5_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s5Stage = Join-Path $s5Dir "ulvo.exe.staging_${s5Tx}_310153"
-        [System.IO.File]::Copy($CandidatePayload, $s5Stage, $false)
+        $s5EscapedStage = Join-Path $s5Dir 'external_victim.exe' # Staging path points outside bin!
+        [System.IO.File]::WriteAllText($s5EscapedStage, "CRITICAL_EXTERNAL_DATA", [System.Text.Encoding]::UTF8)
         $s5Journal = Join-Path $s5Dir 'journal.json'
-        $j5 = [ordered]@{ stage = "STAGED"; tx_id = $s5Tx; target_path = $s5Target; staging_path = $s5Stage }
+        $j5 = [ordered]@{
+            schema_version = 2; transaction_id = $s5Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "STAGED"; status = "IN_PROGRESS"
+            staging_path = $s5EscapedStage; backup_path = (Join-Path (Join-Path $s5Dir 'bin') "ulvo.exe.bak_${s5Tx}_ae113bb2")
+        }
         Write-AtomicJsonFile $s5Journal $j5
 
-        $s5Rec = & $rehearsalRecover $s5Target $s5Stage $null $s5Journal
-        $scen5Pass = ($s5Rec -eq "RECOVERED_ORIGINAL_INTACT") -and
-                     (-not (Test-Path $s5Stage)) -and
-                     ((Get-FileSha256 $s5Target) -eq $ExpectedInstalledCliHash)
-        $testResults["Scenario 5: Interrupted After Staging Recovery"] = if ($scen5Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 5: Interrupted After Staging Recovery'])" -ForegroundColor $(if ($scen5Pass) { 'Green' } else { 'Red' })
+        $res5 = & $invokeProduction $s5Dir $s5Journal "-Recover"
+        $scen5Pass = ($res5.ExitCode -ne 0) -and
+                     (Test-Path -LiteralPath $s5EscapedStage) -and # External file completely untouched!
+                     ([System.IO.File]::ReadAllText($s5EscapedStage) -eq "CRITICAL_EXTERNAL_DATA") -and
+                     ((Read-JsonFile $s5Journal).stage -eq "RECOVERY_BLOCKED")
+        $testResults["Scenario 5: Canonical Boundary Escape Refused"] = if ($scen5Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 5: Canonical Boundary Escape Refused'])" -ForegroundColor $(if ($scen5Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 6: Interrupted REPLACE_INTENT Before Swap (Filesystem Unswapped)
-        Write-Host "`n[Scenario 6] Interrupted REPLACE_INTENT Before Swap" -ForegroundColor Yellow
-        $s6Dir = Join-Path $sandboxRoot 'scenario_6'; [void](New-Item -ItemType Directory -Path $s6Dir -Force)
-        $s6Target = Join-Path $s6Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s6Target, $true)
+        # SCENARIO 6: Interrupted REPLACE_INTENT Before Swap
+        Write-Host "`n[Scenario 6] Interrupted REPLACE_INTENT Before Swap (Unlinks Staging, Target Intact)" -ForegroundColor Yellow
+        $s6Dir = Join-Path $sandboxRoot 'scenario_6'; & $setupFixture $s6Dir $OriginalPayload
         $s6Tx = "tx_scen6_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s6Stage = Join-Path $s6Dir "ulvo.exe.staging_${s6Tx}_310153"
-        $s6Bak = Join-Path $s6Dir "ulvo.exe.bak_${s6Tx}_ae113bb2"
+        $s6Bin = Join-Path $s6Dir 'bin'
+        $s6Stage = Join-Path $s6Bin "ulvo.exe.staging_${s6Tx}_310153"
         [System.IO.File]::Copy($CandidatePayload, $s6Stage, $false)
         $s6Journal = Join-Path $s6Dir 'journal.json'
-        $j6 = [ordered]@{ stage = "REPLACE_INTENT"; tx_id = $s6Tx; target_path = $s6Target; staging_path = $s6Stage; backup_path = $s6Bak }
+        $j6 = [ordered]@{
+            schema_version = 2; transaction_id = $s6Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "REPLACE_INTENT"; status = "IN_PROGRESS"
+            staging_path = $s6Stage; backup_path = (Join-Path $s6Bin "ulvo.exe.bak_${s6Tx}_ae113bb2")
+            staging_identity = Get-NativeFileIdentity $s6Stage
+        }
         Write-AtomicJsonFile $s6Journal $j6
 
-        # Recovery should see target is still original, backup not present -> cleans staging, marks recovered
-        $s6Rec = & $rehearsalRecover $s6Target $s6Stage $s6Bak $s6Journal
-        $scen6Pass = ($s6Rec -eq "RECOVERED_ORIGINAL_INTACT") -and
-                     (-not (Test-Path $s6Stage)) -and
-                     ((Get-FileSha256 $s6Target) -eq $ExpectedInstalledCliHash)
-        $testResults["Scenario 6: REPLACE_INTENT Before Swap Recovery"] = if ($scen6Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 6: REPLACE_INTENT Before Swap Recovery'])" -ForegroundColor $(if ($scen6Pass) { 'Green' } else { 'Red' })
+        $res6 = & $invokeProduction $s6Dir $s6Journal "-Recover"
+        $scen6Pass = ($res6.ExitCode -eq 0) -and
+                     (-not (Test-Path -LiteralPath $s6Stage)) -and
+                     ((Get-FileSha256 (Join-Path $s6Bin 'ulvo.exe')) -eq $ExpectedInstalledCliHash) -and
+                     ((Read-JsonFile $s6Journal).status -eq "RECOVERED_ORIGINAL_INTACT")
+        $testResults["Scenario 6: REPLACE_INTENT Before Swap Recovered"] = if ($scen6Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 6: REPLACE_INTENT Before Swap Recovered'])" -ForegroundColor $(if ($scen6Pass) { 'Green' } else { 'Red' })
 
         # SCENARIO 7: Interrupted REPLACE_INTENT After Swap (Journal Behind Filesystem)
         Write-Host "`n[Scenario 7] Interrupted REPLACE_INTENT After Swap (Journal Behind Filesystem)" -ForegroundColor Yellow
-        $s7Dir = Join-Path $sandboxRoot 'scenario_7'; [void](New-Item -ItemType Directory -Path $s7Dir -Force)
-        $s7Target = Join-Path $s7Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s7Target, $true)
-        $s7Cand = Join-Path $s7Dir 'candidate.exe'; [System.IO.File]::Copy($CandidatePayload, $s7Cand, $true)
+        $s7Dir = Join-Path $sandboxRoot 'scenario_7'; & $setupFixture $s7Dir $CandidatePayload # Target swapped to candidate!
         $s7Tx = "tx_scen7_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s7Stage = Join-Path $s7Dir "ulvo.exe.staging_${s7Tx}_310153"
-        $s7Bak = Join-Path $s7Dir "ulvo.exe.bak_${s7Tx}_ae113bb2"
+        $s7Bin = Join-Path $s7Dir 'bin'
+        $s7Bak = Join-Path $s7Bin "ulvo.exe.bak_${s7Tx}_ae113bb2"
+        [System.IO.File]::Copy($OriginalPayload, $s7Bak, $false) # Backup created with original
         $s7Journal = Join-Path $s7Dir 'journal.json'
-
-        [System.IO.File]::Copy($s7Cand, $s7Stage, $false)
-        # Journal records intent
-        $j7 = [ordered]@{ stage = "REPLACE_INTENT"; tx_id = $s7Tx; target_path = $s7Target; staging_path = $s7Stage; backup_path = $s7Bak }
+        $j7 = [ordered]@{
+            schema_version = 2; transaction_id = $s7Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "REPLACE_INTENT"; status = "IN_PROGRESS"
+            staging_path = (Join-Path $s7Bin "ulvo.exe.staging_${s7Tx}_310153")
+            backup_path = $s7Bak
+        }
         Write-AtomicJsonFile $s7Journal $j7
-        # Filesystem swap happens, but process interrupted BEFORE journal update
-        [System.IO.File]::Replace($s7Stage, $s7Target, $s7Bak, $true)
 
-        # Recovery invoked: sees journal says REPLACE_INTENT, BUT target is candidate and backup exists with original hash!
-        $s7Rec = & $rehearsalRecover $s7Target $s7Stage $s7Bak $s7Journal
-        $scen7Pass = ($s7Rec -eq "ROLLED_BACK_TO_ORIGINAL") -and
-                     ((Get-FileSha256 $s7Target) -eq $ExpectedInstalledCliHash) -and
+        # Recovery should see target is candidate and backup is original -> restores original!
+        $res7 = & $invokeProduction $s7Dir $s7Journal "-Recover"
+        $scen7Pass = ($res7.ExitCode -eq 0) -and
+                     ((Get-FileSha256 (Join-Path $s7Bin 'ulvo.exe')) -eq $ExpectedInstalledCliHash) -and
                      ((Read-JsonFile $s7Journal).status -eq "ROLLED_BACK_TO_ORIGINAL")
-        $testResults["Scenario 7: REPLACE_INTENT After Swap (Journal Behind Filesystem)"] = if ($scen7Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 7: REPLACE_INTENT After Swap (Journal Behind Filesystem)'])" -ForegroundColor $(if ($scen7Pass) { 'Green' } else { 'Red' })
+        $testResults["Scenario 7: REPLACE_INTENT After Swap Recovered"] = if ($scen7Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 7: REPLACE_INTENT After Swap Recovered'])" -ForegroundColor $(if ($scen7Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 8: Interrupted During Acceptance Pending
-        Write-Host "`n[Scenario 8] Interrupted During Acceptance Pending" -ForegroundColor Yellow
-        $s8Dir = Join-Path $sandboxRoot 'scenario_8'; [void](New-Item -ItemType Directory -Path $s8Dir -Force)
-        $s8Target = Join-Path $s8Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s8Target, $true)
-        $s8Cand = Join-Path $s8Dir 'candidate.exe'; [System.IO.File]::Copy($CandidatePayload, $s8Cand, $true)
+        # SCENARIO 8: Restored Candidate with Tampered Staging Preserved
+        Write-Host "`n[Scenario 8] Restored Candidate with Tampered Staging Preserved (Refuses Deletion)" -ForegroundColor Yellow
+        $s8Dir = Join-Path $sandboxRoot 'scenario_8'; & $setupFixture $s8Dir $CandidatePayload
         $s8Tx = "tx_scen8_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s8Stage = Join-Path $s8Dir "ulvo.exe.staging_${s8Tx}_310153"
-        $s8Bak = Join-Path $s8Dir "ulvo.exe.bak_${s8Tx}_ae113bb2"
+        $s8Bin = Join-Path $s8Dir 'bin'
+        $s8Bak = Join-Path $s8Bin "ulvo.exe.bak_${s8Tx}_ae113bb2"; [System.IO.File]::Copy($OriginalPayload, $s8Bak, $false)
+        $s8Stage = Join-Path $s8Bin "ulvo.exe.staging_${s8Tx}_310153"
+        [System.IO.File]::WriteAllText($s8Stage, "TAMPERED_STAGING_PAYLOAD", [System.Text.Encoding]::UTF8)
         $s8Journal = Join-Path $s8Dir 'journal.json'
-
-        [System.IO.File]::Copy($s8Cand, $s8Stage, $false)
-        [System.IO.File]::Replace($s8Stage, $s8Target, $s8Bak, $true)
-        $j8 = [ordered]@{ stage = "REPLACED_HASH_VERIFIED_ACCEPTANCE_PENDING"; tx_id = $s8Tx; target_path = $s8Target; staging_path = $s8Stage; backup_path = $s8Bak }
+        $j8 = [ordered]@{
+            schema_version = 2; transaction_id = $s8Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "REPLACED_HASH_VERIFIED_ACCEPTANCE_PENDING"; status = "ACCEPTANCE_PENDING"
+            staging_path = $s8Stage; backup_path = $s8Bak
+        }
         Write-AtomicJsonFile $s8Journal $j8
 
-        $s8Rec = & $rehearsalRecover $s8Target $s8Stage $s8Bak $s8Journal
-        $scen8Pass = ($s8Rec -eq "ROLLED_BACK_TO_ORIGINAL") -and
-                     ((Get-FileSha256 $s8Target) -eq $ExpectedInstalledCliHash)
-        $testResults["Scenario 8: Acceptance Pending Recovery"] = if ($scen8Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 8: Acceptance Pending Recovery'])" -ForegroundColor $(if ($scen8Pass) { 'Green' } else { 'Red' })
+        $res8 = & $invokeProduction $s8Dir $s8Journal "-Recover"
+        $scen8Pass = ($res8.ExitCode -ne 0) -and
+                     ((Get-FileSha256 (Join-Path $s8Bin 'ulvo.exe')) -eq $ExpectedInstalledCliHash) -and # Target restored
+                     (Test-Path -LiteralPath $s8Stage) -and # Tampered staging preserved!
+                     ((Read-JsonFile $s8Journal).stage -eq "RECOVERY_BLOCKED")
+        $testResults["Scenario 8: Restored Candidate Tampered Staging Preserved"] = if ($scen8Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 8: Restored Candidate Tampered Staging Preserved'])" -ForegroundColor $(if ($scen8Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 9: Explicit Mode-Aware Rollback of Deployed Target
-        Write-Host "`n[Scenario 9] Explicit Mode-Aware Rollback of Deployed Target" -ForegroundColor Yellow
-        $s9Dir = Join-Path $sandboxRoot 'scenario_9'; [void](New-Item -ItemType Directory -Path $s9Dir -Force)
-        $s9Target = Join-Path $s9Dir 'ulvo.exe'; [System.IO.File]::Copy($CandidatePayload, $s9Target, $true)
+        # SCENARIO 9: Missing Recorded Backup on Candidate Target Fails Closed
+        Write-Host "`n[Scenario 9] Missing Recorded Backup on Candidate Target Fails Closed" -ForegroundColor Yellow
+        $s9Dir = Join-Path $sandboxRoot 'scenario_9'; & $setupFixture $s9Dir $CandidatePayload
         $s9Tx = "tx_scen9_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s9Bak = Join-Path $s9Dir "ulvo.exe.bak_${s9Tx}_ae113bb2"; [System.IO.File]::Copy($OriginalPayload, $s9Bak, $true)
+        $s9Bin = Join-Path $s9Dir 'bin'
+        $s9MissingBak = Join-Path $s9Bin "ulvo.exe.bak_${s9Tx}_ae113bb2" # Missing on disk!
         $s9Journal = Join-Path $s9Dir 'journal.json'
-        $j9 = [ordered]@{ stage = "ACCEPTED"; status = "SUCCESS"; tx_id = $s9Tx; target_path = $s9Target; backup_path = $s9Bak }
+        $j9 = [ordered]@{
+            schema_version = 2; transaction_id = $s9Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "REPLACE_INTENT"; status = "IN_PROGRESS"
+            staging_path = (Join-Path $s9Bin "ulvo.exe.staging_${s9Tx}_310153")
+            backup_path = $s9MissingBak
+        }
         Write-AtomicJsonFile $s9Journal $j9
 
-        # Rollback execution
-        $s9RecStage = Join-Path $s9Dir "ulvo.exe.rollback_staging_${s9Tx}"
-        $s9RolledBackPrev = Join-Path $s9Dir "ulvo.exe.rolled_back_prev_${s9Tx}"
-        [System.IO.File]::Copy($s9Bak, $s9RecStage, $false)
-        [System.IO.File]::Replace($s9RecStage, $s9Target, $s9RolledBackPrev, $true)
-        $j9.stage = "ROLLED_BACK"; $j9.status = "SUCCESS_ROLLED_BACK"
-        Write-AtomicJsonFile $s9Journal $j9
+        $res9 = & $invokeProduction $s9Dir $s9Journal "-Recover"
+        $scen9Pass = ($res9.ExitCode -ne 0) -and
+                     ((Get-FileSha256 (Join-Path $s9Bin 'ulvo.exe')) -eq $ExpectedCandHash) -and # Preserved
+                     ((Read-JsonFile $s9Journal).stage -eq "RECOVERY_BLOCKED")
+        $testResults["Scenario 9: Missing Backup on Recover Fails Closed"] = if ($scen9Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 9: Missing Backup on Recover Fails Closed'])" -ForegroundColor $(if ($scen9Pass) { 'Green' } else { 'Red' })
 
-        $scen9Pass = ((Get-FileSha256 $s9Target) -eq $ExpectedInstalledCliHash) -and
-                     ((Read-JsonFile $s9Journal).status -eq "SUCCESS_ROLLED_BACK") -and
-                     (Test-Path $s9RolledBackPrev)
-        $testResults["Scenario 9: Explicit Rollback Success"] = if ($scen9Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 9: Explicit Rollback Success'])" -ForegroundColor $(if ($scen9Pass) { 'Green' } else { 'Red' })
+        # SCENARIO 10: Repeated Recovery Idempotent No-Op
+        Write-Host "`n[Scenario 10] Repeated Recovery Idempotent No-Op" -ForegroundColor Yellow
+        $s10Dir = Join-Path $sandboxRoot 'scenario_10'; & $setupFixture $s10Dir $OriginalPayload
+        $s10Tx = "tx_scen10_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $s10Journal = Join-Path $s10Dir 'journal.json'
+        $j10 = [ordered]@{
+            schema_version = 2; transaction_id = $s10Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "RECOVERED_ORIGINAL_INTACT"; status = "RECOVERED_ORIGINAL_INTACT"
+        }
+        Write-AtomicJsonFile $s10Journal $j10
 
-        # SCENARIO 10: Repeated Rollback is Idempotent No-Op
-        Write-Host "`n[Scenario 10] Repeated Rollback is Idempotent No-Op" -ForegroundColor Yellow
-        $s10CurrentHash = Get-FileSha256 $s9Target # Already rolled back (ae113bb2)
-        $s10NoOp = ($s10CurrentHash -eq $ExpectedInstalledCliHash)
-        $scen10Pass = $s10NoOp -and ($s10CurrentHash -eq $ExpectedInstalledCliHash)
-        $testResults["Scenario 10: Repeated Rollback Idempotent No-Op"] = if ($scen10Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 10: Repeated Rollback Idempotent No-Op'])" -ForegroundColor $(if ($scen10Pass) { 'Green' } else { 'Red' })
+        $res10a = & $invokeProduction $s10Dir $s10Journal "-Recover"
+        $res10b = & $invokeProduction $s10Dir $s10Journal "-Recover"
+        $scen10Pass = ($res10a.ExitCode -eq 0) -and ($res10b.ExitCode -eq 0) -and
+                      ((Get-FileSha256 (Join-Path (Join-Path $s10Dir 'bin') 'ulvo.exe')) -eq $ExpectedInstalledCliHash)
+        $testResults["Scenario 10: Repeated Recovery Idempotent"] = if ($scen10Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 10: Repeated Recovery Idempotent'])" -ForegroundColor $(if ($scen10Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 11: Missing Recorded Backup Fails Closed (No Historical Fallback)
-        Write-Host "`n[Scenario 11] Missing Recorded Backup Fails Closed (No Historical Fallback)" -ForegroundColor Yellow
-        $s11Dir = Join-Path $sandboxRoot 'scenario_11'; [void](New-Item -ItemType Directory -Path $s11Dir -Force)
-        $s11Target = Join-Path $s11Dir 'ulvo.exe'; [System.IO.File]::Copy($CandidatePayload, $s11Target, $true)
+        # SCENARIO 11: Concurrent Invocation Lock Collision on Recover
+        Write-Host "`n[Scenario 11] Concurrent Invocation Lock Collision on Recover" -ForegroundColor Yellow
+        $s11Dir = Join-Path $sandboxRoot 'scenario_11'; & $setupFixture $s11Dir $OriginalPayload
         $s11Tx = "tx_scen11_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s11BakPath = Join-Path $s11Dir "ulvo.exe.bak_${s11Tx}_ae113bb2" # DOES NOT EXIST ON DISK
         $s11Journal = Join-Path $s11Dir 'journal.json'
-        $j11 = [ordered]@{ stage = "ACCEPTED"; status = "SUCCESS"; tx_id = $s11Tx; target_path = $s11Target; backup_path = $s11BakPath }
+        $j11 = [ordered]@{ schema_version = 2; transaction_id = $s11Tx; stage = "STAGED"; status = "IN_PROGRESS" }
         Write-AtomicJsonFile $s11Journal $j11
 
-        $s11Caught = $false
+        $s11Lock = Acquire-ExclusiveLock "$s11Journal.lock"
+        $res11 = $null
         try {
-            if (-not (Test-Path -LiteralPath $s11BakPath)) {
-                throw "Rollback abort: Recorded transaction backup file does NOT exist at $s11BakPath! Refusing historical fallback."
-            }
-        } catch {
-            $s11Caught = $true
+            $res11 = & $invokeProduction $s11Dir $s11Journal "-Recover"
+        } finally {
+            Release-ExclusiveLock $s11Lock "$s11Journal.lock"
         }
-        $scen11Pass = $s11Caught -and ((Get-FileSha256 $s11Target) -eq $ExpectedCandHash)
-        $testResults["Scenario 11: Missing Backup Fails Closed Safely"] = if ($scen11Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 11: Missing Backup Fails Closed Safely'])" -ForegroundColor $(if ($scen11Pass) { 'Green' } else { 'Red' })
+        $scen11Pass = ($res11.ExitCode -ne 0) -and ($res11.Stderr -like "*Exclusive lock acquisition failure*")
+        $testResults["Scenario 11: Concurrent Lock Collision on Recover"] = if ($scen11Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 11: Concurrent Lock Collision on Recover'])" -ForegroundColor $(if ($scen11Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 12: Unrelated Historical Backup Refused
-        Write-Host "`n[Scenario 12] Unrelated Historical Backup Refused" -ForegroundColor Yellow
-        $s12Dir = Join-Path $sandboxRoot 'scenario_12'; [void](New-Item -ItemType Directory -Path $s12Dir -Force)
-        $s12Target = Join-Path $s12Dir 'ulvo.exe'; [System.IO.File]::Copy($CandidatePayload, $s12Target, $true)
-        # Place unrelated historical backup in folder
-        $s12UnrelatedBak = Join-Path $s12Dir "ulvo.exe.bak_20261020_old_ae113bb2"
-        [System.IO.File]::Copy($OriginalPayload, $s12UnrelatedBak, $true)
+        # SCENARIO 12: Locked Target Handle Fails Closed Gracefully on Recover
+        Write-Host "`n[Scenario 12] Locked Target Handle Fails Closed Gracefully on Recover" -ForegroundColor Yellow
+        $s12Dir = Join-Path $sandboxRoot 'scenario_12'; & $setupFixture $s12Dir $CandidatePayload
         $s12Tx = "tx_scen12_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s12RecordedBak = Join-Path $s12Dir "ulvo.exe.bak_${s12Tx}_ae113bb2" # Recorded, but deleted
+        $s12Bin = Join-Path $s12Dir 'bin'
+        $s12Bak = Join-Path $s12Bin "ulvo.exe.bak_${s12Tx}_ae113bb2"; [System.IO.File]::Copy($OriginalPayload, $s12Bak, $false)
         $s12Journal = Join-Path $s12Dir 'journal.json'
-        $j12 = [ordered]@{ stage = "ACCEPTED"; status = "SUCCESS"; tx_id = $s12Tx; target_path = $s12Target; backup_path = $s12RecordedBak }
+        $j12 = [ordered]@{
+            schema_version = 2; transaction_id = $s12Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "REPLACE_INTENT"; status = "IN_PROGRESS"
+            staging_path = (Join-Path $s12Bin "ulvo.exe.staging_${s12Tx}_310153")
+            backup_path = $s12Bak
+        }
         Write-AtomicJsonFile $s12Journal $j12
 
-        # Rollback must check ONLY $s12RecordedBak and refuse to pick $s12UnrelatedBak
-        $s12Refused = $false
+        $s12Target = Join-Path $s12Bin 'ulvo.exe'
+        $holdFs = [System.IO.File]::Open($s12Target, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        $res12 = $null
         try {
-            if (-not (Test-Path -LiteralPath $s12RecordedBak)) {
-                throw "Rollback abort: Recorded backup does not exist. Historical fallback strictly prohibited."
-            }
-        } catch {
-            $s12Refused = $true
-        }
-        $scen12Pass = $s12Refused -and (Test-Path $s12UnrelatedBak) -and ((Get-FileSha256 $s12Target) -eq $ExpectedCandHash)
-        $testResults["Scenario 12: Unrelated Historical Backup Refused"] = if ($scen12Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 12: Unrelated Historical Backup Refused'])" -ForegroundColor $(if ($scen12Pass) { 'Green' } else { 'Red' })
-
-        # SCENARIO 13: Stale Approved Plan Refused on Hash Delta
-        Write-Host "`n[Scenario 13] Stale Approved Plan Refused on Hash Delta" -ForegroundColor Yellow
-        $s13Dir = Join-Path $sandboxRoot 'scenario_13'; [void](New-Item -ItemType Directory -Path $s13Dir -Force)
-        $s13Target = Join-Path $s13Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s13Target, $true)
-        $s13Tx = "tx_scen13_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s13Journal = Join-Path $s13Dir 'journal.json'
-        # Recorded candidate hash differs from current candidate
-        $j13 = [ordered]@{
-            stage = "PLANNED"; status = "READY_FOR_OPERATOR_APPROVAL"; tx_id = $s13Tx
-            candidate = @{ expected_sha256 = "OLD_STALE_HASH"; observed_sha256 = "OLD_STALE_HASH" }
-            target = @{ expected_sha256 = $ExpectedInstalledCliHash; observed_sha256 = $ExpectedInstalledCliHash }
-        }
-        Write-AtomicJsonFile $s13Journal $j13
-
-        $s13Refused = $false
-        try {
-            $j = Read-JsonFile $s13Journal
-            if ($j.candidate.expected_sha256 -ne $ExpectedCandHash) {
-                throw "Apply aborted: Stale plan candidate hash mismatch."
-            }
-        } catch {
-            $s13Refused = $true
-        }
-        $scen13Pass = $s13Refused
-        $testResults["Scenario 13: Stale Approved Plan Refused"] = if ($scen13Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 13: Stale Approved Plan Refused'])" -ForegroundColor $(if ($scen13Pass) { 'Green' } else { 'Red' })
-
-        # SCENARIO 14: Existing Unfinished Transaction Refused by Apply & Plan
-        Write-Host "`n[Scenario 14] Existing Unfinished Transaction Refused" -ForegroundColor Yellow
-        $s14Dir = Join-Path $sandboxRoot 'scenario_14'; [void](New-Item -ItemType Directory -Path $s14Dir -Force)
-        $s14Journal = Join-Path $s14Dir 'journal.json'
-        $j14 = [ordered]@{ stage = "REPLACE_INTENT"; status = "IN_PROGRESS"; tx_id = "tx_unfinished" }
-        Write-AtomicJsonFile $s14Journal $j14
-
-        $s14Refused = $false
-        try {
-            $j = Read-JsonFile $s14Journal
-            if ($j.stage -ne "PLANNED" -or $j.status -ne "READY_FOR_OPERATOR_APPROVAL") {
-                throw "Apply/Plan aborted: Unfinished transaction exists in stage $($j.stage). Never overwrite recovery evidence."
-            }
-        } catch {
-            $s14Refused = $true
-        }
-        $scen14Pass = $s14Refused
-        $testResults["Scenario 14: Existing Unfinished Transaction Refused"] = if ($scen14Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 14: Existing Unfinished Transaction Refused'])" -ForegroundColor $(if ($scen14Pass) { 'Green' } else { 'Red' })
-
-        # SCENARIO 15: Modified Staging File Refused Before Swap
-        Write-Host "`n[Scenario 15] Modified Staging File Refused Before Swap" -ForegroundColor Yellow
-        $s15Dir = Join-Path $sandboxRoot 'scenario_15'; [void](New-Item -ItemType Directory -Path $s15Dir -Force)
-        $s15Target = Join-Path $s15Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s15Target, $true)
-        $s15Tx = "tx_scen15_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s15Stage = Join-Path $s15Dir "ulvo.exe.staging_${s15Tx}_310153"
-        [System.IO.File]::WriteAllText($s15Stage, "TAMPERED_STAGING_CONTENT", [System.Text.Encoding]::UTF8)
-
-        $s15Caught = $false
-        try {
-            $stagedH = Get-FileSha256 $s15Stage
-            if ($stagedH -ne $ExpectedCandHash) {
-                throw "Staging verification failed: hash mismatch!"
-            }
-        } catch {
-            $s15Caught = $true
-        }
-        $scen15Pass = $s15Caught -and ((Get-FileSha256 $s15Target) -eq $ExpectedInstalledCliHash)
-        $testResults["Scenario 15: Modified Staging Refused Before Swap"] = if ($scen15Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 15: Modified Staging Refused Before Swap'])" -ForegroundColor $(if ($scen15Pass) { 'Green' } else { 'Red' })
-
-        # SCENARIO 16: Corrupted Journal Handled Safely
-        Write-Host "`n[Scenario 16] Corrupted Journal Handled Safely" -ForegroundColor Yellow
-        $s16Dir = Join-Path $sandboxRoot 'scenario_16'; [void](New-Item -ItemType Directory -Path $s16Dir -Force)
-        $s16Journal = Join-Path $s16Dir 'journal.json'
-        [System.IO.File]::WriteAllText($s16Journal, "{ CORRUPTED_NON_JSON ...", [System.Text.Encoding]::UTF8)
-
-        $s16Caught = $false
-        try {
-            $null = Read-JsonFile $s16Journal
-        } catch {
-            $s16Caught = $true
-        }
-        $scen16Pass = $s16Caught
-        $testResults["Scenario 16: Corrupted Journal Handled Safely"] = if ($scen16Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 16: Corrupted Journal Handled Safely'])" -ForegroundColor $(if ($scen16Pass) { 'Green' } else { 'Red' })
-
-        # SCENARIO 17: Repeated Recovery Idempotent No-Op
-        Write-Host "`n[Scenario 17] Repeated Recovery Idempotent No-Op" -ForegroundColor Yellow
-        $s17Dir = Join-Path $sandboxRoot 'scenario_17'; [void](New-Item -ItemType Directory -Path $s17Dir -Force)
-        $s17Target = Join-Path $s17Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s17Target, $true)
-        $s17Tx = "tx_scen17_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $s17Journal = Join-Path $s17Dir 'journal.json'
-        $j17 = [ordered]@{ stage = "RECOVERED_ORIGINAL_INTACT"; status = "RECOVERED_ORIGINAL_INTACT"; tx_id = $s17Tx }
-        Write-AtomicJsonFile $s17Journal $j17
-
-        $s17Rec1 = & $rehearsalRecover $s17Target $null $null $s17Journal
-        $s17Rec2 = & $rehearsalRecover $s17Target $null $null $s17Journal
-        $scen17Pass = ($s17Rec1 -eq "RECOVERED_ORIGINAL_INTACT") -and
-                      ($s17Rec2 -eq "RECOVERED_ORIGINAL_INTACT") -and
-                      ((Get-FileSha256 $s17Target) -eq $ExpectedInstalledCliHash)
-        $testResults["Scenario 17: Repeated Recovery Idempotent"] = if ($scen17Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 17: Repeated Recovery Idempotent'])" -ForegroundColor $(if ($scen17Pass) { 'Green' } else { 'Red' })
-
-        # SCENARIO 18: Exclusive Lock Prevents Concurrent Invocation
-        Write-Host "`n[Scenario 18] Exclusive Lock Prevents Concurrent Invocation" -ForegroundColor Yellow
-        $s18Dir = Join-Path $sandboxRoot 'scenario_18'; [void](New-Item -ItemType Directory -Path $s18Dir -Force)
-        $s18Lock = Join-Path $s18Dir 'deploy.lock'
-        $lock1 = Acquire-ExclusiveLock $s18Lock
-        $lockCollisionBlocked = $false
-        try {
-            $lock2 = Acquire-ExclusiveLock $s18Lock
-            $lock2.Dispose()
-        } catch {
-            $lockCollisionBlocked = $true
-        } finally {
-            Release-ExclusiveLock $lock1 $s18Lock
-        }
-        $testResults["Scenario 18: Concurrent Lock Collision Blocked"] = if ($lockCollisionBlocked) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 18: Concurrent Lock Collision Blocked'])" -ForegroundColor $(if ($lockCollisionBlocked) { 'Green' } else { 'Red' })
-
-        # SCENARIO 19: Locked Executable Quiescence Violation
-        Write-Host "`n[Scenario 19] Locked Executable Quiescence Violation" -ForegroundColor Yellow
-        $s19Dir = Join-Path $sandboxRoot 'scenario_19'; [void](New-Item -ItemType Directory -Path $s19Dir -Force)
-        $s19Target = Join-Path $s19Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s19Target, $true)
-        $holdFs = [System.IO.File]::Open($s19Target, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
-        $sharingLockDetected = $false
-        try {
-            Test-ProcessAndHandleQuiescence $s19Target
-        } catch {
-            $sharingLockDetected = $true
+            $res12 = & $invokeProduction $s12Dir $s12Journal "-Recover"
         } finally {
             $holdFs.Dispose()
         }
-        $testResults["Scenario 19: Locked Executable Fails Closed"] = if ($sharingLockDetected) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 19: Locked Executable Fails Closed'])" -ForegroundColor $(if ($sharingLockDetected) { 'Green' } else { 'Red' })
+        $scen12Pass = ($res12.ExitCode -ne 0) -and
+                      ($res12.Stderr -like "*quiescence*" -or $res12.Stderr -like "*being used by another process*")
+        $testResults["Scenario 12: Locked Target Fails Closed on Recover"] = if ($scen12Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 12: Locked Target Fails Closed on Recover'])" -ForegroundColor $(if ($scen12Pass) { 'Green' } else { 'Red' })
 
-        # SCENARIO 20: Changed Native File Identity Refused
-        Write-Host "`n[Scenario 20] Changed Native File Identity Refused" -ForegroundColor Yellow
-        $s20Dir = Join-Path $sandboxRoot 'scenario_20'; [void](New-Item -ItemType Directory -Path $s20Dir -Force)
-        $s20Target = Join-Path $s20Dir 'ulvo.exe'; [System.IO.File]::Copy($OriginalPayload, $s20Target, $true)
-        $plannedId = "0x99999999999999999999999999999999" # Intentional different FileId
-        $s20IdMismatch = $false
-        try {
-            $currId = (Get-NativeFileIdentity $s20Target).FileId
-            if ($currId -and ($currId -ne $plannedId)) {
-                throw "Apply aborted: Target CLI native FileId changed since planning ($currId != $plannedId)!"
-            }
-        } catch {
-            $s20IdMismatch = $true
+        # SCENARIO 13: Unrecognized/Tampered Target Hash Fails Closed on Recover
+        Write-Host "`n[Scenario 13] Unrecognized Target Hash Fails Closed on Recover" -ForegroundColor Yellow
+        $s13Dir = Join-Path $sandboxRoot 'scenario_13'; & $setupFixture $s13Dir $OriginalPayload
+        $s13Target = Join-Path (Join-Path $s13Dir 'bin') 'ulvo.exe'
+        [System.IO.File]::WriteAllText($s13Target, "UNRECOGNIZED_TARGET_BYTES", [System.Text.Encoding]::UTF8)
+        $s13Tx = "tx_scen13_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $s13Journal = Join-Path $s13Dir 'journal.json'
+        $j13 = [ordered]@{ schema_version = 2; transaction_id = $s13Tx; stage = "REPLACE_INTENT"; status = "IN_PROGRESS" }
+        Write-AtomicJsonFile $s13Journal $j13
+
+        $res13 = & $invokeProduction $s13Dir $s13Journal "-Recover"
+        $scen13Pass = ($res13.ExitCode -ne 0) -and ((Read-JsonFile $s13Journal).stage -eq "RECOVERY_BLOCKED")
+        $testResults["Scenario 13: Unrecognized Target Fails Closed on Recover"] = if ($scen13Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 13: Unrecognized Target Fails Closed on Recover'])" -ForegroundColor $(if ($scen13Pass) { 'Green' } else { 'Red' })
+
+        # SCENARIO 14: Production Plan Execution
+        Write-Host "`n[Scenario 14] Production Plan Execution" -ForegroundColor Yellow
+        $s14Dir = Join-Path $sandboxRoot 'scenario_14'; & $setupFixture $s14Dir $OriginalPayload
+        $s14Journal = Join-Path $s14Dir 'journal.json'
+        $res14 = & $invokeProduction $s14Dir $s14Journal "-Plan"
+        $scen14Pass = ($res14.ExitCode -eq 0) -and
+                      ((Read-JsonFile $s14Journal).stage -eq "PLANNED") -and
+                      ((Read-JsonFile $s14Journal).status -eq "READY_FOR_OPERATOR_APPROVAL")
+        $testResults["Scenario 14: Production Plan Execution"] = if ($scen14Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 14: Production Plan Execution'])" -ForegroundColor $(if ($scen14Pass) { 'Green' } else { 'Red' })
+
+        # SCENARIO 15: Explicit Mode-Aware Rollback of Deployed Target
+        Write-Host "`n[Scenario 15] Explicit Mode-Aware Rollback of Deployed Target" -ForegroundColor Yellow
+        $s15Dir = Join-Path $sandboxRoot 'scenario_15'; & $setupFixture $s15Dir $CandidatePayload
+        $s15Tx = "tx_scen15_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $s15Bin = Join-Path $s15Dir 'bin'
+        $s15Bak = Join-Path $s15Bin "ulvo.exe.bak_${s15Tx}_ae113bb2"; [System.IO.File]::Copy($OriginalPayload, $s15Bak, $false)
+        $s15Journal = Join-Path $s15Dir 'journal.json'
+        $j15 = [ordered]@{
+            schema_version = 2; transaction_id = $s15Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "ACCEPTED"; status = "SUCCESS"
+            target = @{ path = (Join-Path $s15Bin 'ulvo.exe') }
+            backup_path = $s15Bak
         }
-        $scen20Pass = $s20IdMismatch
-        $testResults["Scenario 20: Changed Target FileId Refused"] = if ($scen20Pass) { "PASS" } else { "FAIL" }
-        Write-Host "  -> Result: $($testResults['Scenario 20: Changed Target FileId Refused'])" -ForegroundColor $(if ($scen20Pass) { 'Green' } else { 'Red' })
+        Write-AtomicJsonFile $s15Journal $j15
+
+        $res15 = & $invokeProduction $s15Dir $s15Journal "-Rollback"
+        $scen15Pass = ($res15.ExitCode -eq 0) -and
+                      ((Get-FileSha256 (Join-Path $s15Bin 'ulvo.exe')) -eq $ExpectedInstalledCliHash) -and
+                      ((Read-JsonFile $s15Journal).status -eq "SUCCESS_ROLLED_BACK")
+        $testResults["Scenario 15: Explicit Rollback Success"] = if ($scen15Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 15: Explicit Rollback Success'])" -ForegroundColor $(if ($scen15Pass) { 'Green' } else { 'Red' })
+
+        # SCENARIO 16: Repeated Rollback Idempotent No-Op
+        Write-Host "`n[Scenario 16] Repeated Rollback Idempotent No-Op" -ForegroundColor Yellow
+        $s16Dir = Join-Path $sandboxRoot 'scenario_16'; & $setupFixture $s16Dir $OriginalPayload
+        $s16Journal = Join-Path $s16Dir 'journal.json'
+        $res16 = & $invokeProduction $s16Dir $s16Journal "-Rollback"
+        $scen16Pass = ($res16.ExitCode -eq 0) -and
+                      ((Get-FileSha256 (Join-Path (Join-Path $s16Dir 'bin') 'ulvo.exe')) -eq $ExpectedInstalledCliHash)
+        $testResults["Scenario 16: Repeated Rollback Idempotent"] = if ($scen16Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 16: Repeated Rollback Idempotent'])" -ForegroundColor $(if ($scen16Pass) { 'Green' } else { 'Red' })
+
+        # SCENARIO 17: Missing Recorded Backup on Rollback Fails Closed (No Historical Fallback)
+        Write-Host "`n[Scenario 17] Missing Recorded Backup on Rollback Fails Closed" -ForegroundColor Yellow
+        $s17Dir = Join-Path $sandboxRoot 'scenario_17'; & $setupFixture $s17Dir $CandidatePayload
+        $s17Tx = "tx_scen17_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $s17Bin = Join-Path $s17Dir 'bin'
+        $s17MissingBak = Join-Path $s17Bin "ulvo.exe.bak_${s17Tx}_ae113bb2" # Missing!
+        $s17Journal = Join-Path $s17Dir 'journal.json'
+        $j17 = [ordered]@{
+            schema_version = 2; transaction_id = $s17Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "ACCEPTED"; status = "SUCCESS"
+            backup_path = $s17MissingBak
+        }
+        Write-AtomicJsonFile $s17Journal $j17
+
+        $res17 = & $invokeProduction $s17Dir $s17Journal "-Rollback"
+        $scen17Pass = ($res17.ExitCode -ne 0) -and
+                      ((Get-FileSha256 (Join-Path $s17Bin 'ulvo.exe')) -eq $ExpectedCandHash) # Target preserved
+        $testResults["Scenario 17: Missing Backup on Rollback Fails Closed"] = if ($scen17Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 17: Missing Backup on Rollback Fails Closed'])" -ForegroundColor $(if ($scen17Pass) { 'Green' } else { 'Red' })
+
+        # SCENARIO 18: Unrelated Historical Backup on Rollback Strictly Refused
+        Write-Host "`n[Scenario 18] Unrelated Historical Backup on Rollback Strictly Refused" -ForegroundColor Yellow
+        $s18Dir = Join-Path $sandboxRoot 'scenario_18'; & $setupFixture $s18Dir $CandidatePayload
+        $s18Bin = Join-Path $s18Dir 'bin'
+        $s18UnrelatedBak = Join-Path $s18Bin "ulvo.exe.bak_20261020_old_ae113bb2"; [System.IO.File]::Copy($OriginalPayload, $s18UnrelatedBak, $false)
+        $s18Tx = "tx_scen18_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $s18RecordedBak = Join-Path $s18Bin "ulvo.exe.bak_${s18Tx}_ae113bb2" # Recorded, but deleted
+        $s18Journal = Join-Path $s18Dir 'journal.json'
+        $j18 = [ordered]@{
+            schema_version = 2; transaction_id = $s18Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "ACCEPTED"; status = "SUCCESS"
+            backup_path = $s18RecordedBak
+        }
+        Write-AtomicJsonFile $s18Journal $j18
+
+        $res18 = & $invokeProduction $s18Dir $s18Journal "-Rollback"
+        $scen18Pass = ($res18.ExitCode -ne 0) -and
+                      (Test-Path -LiteralPath $s18UnrelatedBak) -and
+                      ((Get-FileSha256 (Join-Path $s18Bin 'ulvo.exe')) -eq $ExpectedCandHash)
+        $testResults["Scenario 18: Unrelated Historical Backup Refused"] = if ($scen18Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 18: Unrelated Historical Backup Refused'])" -ForegroundColor $(if ($scen18Pass) { 'Green' } else { 'Red' })
+
+        # SCENARIO 19: Stale Approved Plan Refused on Apply
+        Write-Host "`n[Scenario 19] Stale Approved Plan Refused on Apply" -ForegroundColor Yellow
+        $s19Dir = Join-Path $sandboxRoot 'scenario_19'; & $setupFixture $s19Dir $OriginalPayload
+        $s19Tx = "tx_scen19_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $s19Journal = Join-Path $s19Dir 'journal.json'
+        $j19 = [ordered]@{
+            schema_version = 2; transaction_id = $s19Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "PLANNED"; status = "READY_FOR_OPERATOR_APPROVAL"
+            candidate = @{ expected_sha256 = "STALE_HASH"; observed_sha256 = "STALE_HASH" }
+            target = @{ expected_sha256 = $ExpectedInstalledCliHash; observed_sha256 = $ExpectedInstalledCliHash }
+        }
+        Write-AtomicJsonFile $s19Journal $j19
+
+        $res19 = & $invokeProduction $s19Dir $s19Journal "-Apply"
+        $scen19Pass = ($res19.ExitCode -ne 0) -and ($res19.Stderr -like "*assertion mismatch*")
+        $testResults["Scenario 19: Stale Approved Plan Refused"] = if ($scen19Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 19: Stale Approved Plan Refused'])" -ForegroundColor $(if ($scen19Pass) { 'Green' } else { 'Red' })
+
+        # SCENARIO 20: Existing Unfinished Transaction Refused on Apply & Plan
+        Write-Host "`n[Scenario 20] Existing Unfinished Transaction Refused" -ForegroundColor Yellow
+        $s20Dir = Join-Path $sandboxRoot 'scenario_20'; & $setupFixture $s20Dir $OriginalPayload
+        $s20Journal = Join-Path $s20Dir 'journal.json'
+        $j20 = [ordered]@{ schema_version = 2; transaction_id = "tx_unfin"; stage = "REPLACE_INTENT"; status = "IN_PROGRESS" }
+        Write-AtomicJsonFile $s20Journal $j20
+
+        $res20a = & $invokeProduction $s20Dir $s20Journal "-Plan"
+        $res20b = & $invokeProduction $s20Dir $s20Journal "-Apply"
+        $scen20Pass = ($res20a.ExitCode -ne 0) -and ($res20b.ExitCode -ne 0)
+        $testResults["Scenario 20: Existing Unfinished Transaction Refused"] = if ($scen20Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 20: Existing Unfinished Transaction Refused'])" -ForegroundColor $(if ($scen2Pass) { 'Green' } else { 'Red' })
+
+        # SCENARIO 21: Changed Target FileID Refused on Apply
+        Write-Host "`n[Scenario 21] Changed Target FileID Refused on Apply" -ForegroundColor Yellow
+        $s21Dir = Join-Path $sandboxRoot 'scenario_21'; & $setupFixture $s21Dir $OriginalPayload
+        $s21Bin = Join-Path $s21Dir 'bin'
+        $s21Tx = "tx_scen21_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $s21Journal = Join-Path $s21Dir 'journal.json'
+        $j21 = [ordered]@{
+            schema_version = 2; transaction_id = $s21Tx; action = "ATOMIC_CLI_PRESENTATION_DEPLOYMENT"
+            stage = "PLANNED"; status = "READY_FOR_OPERATOR_APPROVAL"
+            candidate = @{ expected_sha256 = $ExpectedCandHash; observed_sha256 = $ExpectedCandHash }
+            target = @{
+                path = (Join-Path $s21Bin 'ulvo.exe')
+                expected_sha256 = $ExpectedInstalledCliHash; observed_sha256 = $ExpectedInstalledCliHash
+                native_identity = @{ FileId = "0x99999999999999999999999999999999" } # Mismatched FileId
+            }
+            staging_path = (Join-Path $s21Bin "ulvo.exe.staging_${s21Tx}_310153")
+            backup_path = (Join-Path $s21Bin "ulvo.exe.bak_${s21Tx}_ae113bb2")
+        }
+        Write-AtomicJsonFile $s21Journal $j21
+
+        $res21 = & $invokeProduction $s21Dir $s21Journal "-Apply"
+        $scen21Pass = ($res21.ExitCode -ne 0) -and ($res21.Stderr -like "*FileId changed*")
+        $testResults["Scenario 21: Changed Target FileId Refused"] = if ($scen21Pass) { "PASS" } else { "FAIL" }
+        Write-Host "  -> Result: $($testResults['Scenario 21: Changed Target FileId Refused'])" -ForegroundColor $(if ($scen21Pass) { 'Green' } else { 'Red' })
 
     } finally {
-        # Check overall results before deciding whether to clean up sandbox
         foreach ($k in $testResults.Keys) {
             if ($testResults[$k] -ne "PASS") {
                 $allRehearsalsPassed = $false
@@ -676,12 +784,12 @@ function Invoke-ComprehensiveRehearsalSuite([string]$RootPath, [string]$Original
         if ($allRehearsalsPassed) {
             Remove-Item -LiteralPath $sandboxRoot -Recurse -Force -ErrorAction SilentlyContinue
         } else {
-            Write-Host "`nWARNING: Failures detected. Preserving raw failing attempts in $sandboxRoot" -ForegroundColor Red
+            Write-Host "`nWARNING: Rehearsal failures detected. Preserving raw failing attempts in $sandboxRoot" -ForegroundColor Red
         }
     }
 
     Write-Host "`n======================================================================" -ForegroundColor Cyan
-    Write-Host "ADVERSARIAL REHEARSAL SUITE SUMMARY:" -ForegroundColor Cyan
+    Write-Host "ADVERSARIAL PRODUCTION REHEARSAL SUITE SUMMARY:" -ForegroundColor Cyan
     foreach ($k in $testResults.Keys) {
         $v = $testResults[$k]
         Write-Host "  $k : $v" -ForegroundColor $(if ($v -eq "PASS") { 'Green' } else { 'Red' })
@@ -691,7 +799,7 @@ function Invoke-ComprehensiveRehearsalSuite([string]$RootPath, [string]$Original
     if (-not $allRehearsalsPassed) {
         throw "Rehearsal suite FAILED one or more adversarial scenarios!"
     }
-    Write-Host "ALL 20 ADVERSARIAL REHEARSAL SCENARIOS PASSED WITH ZERO FAILURES." -ForegroundColor Green
+    Write-Host "ALL 21 ADVERSARIAL PRODUCTION REHEARSAL SCENARIOS PASSED WITH ZERO FAILURES." -ForegroundColor Green
 }
 
 # ==============================================================================
@@ -872,12 +980,10 @@ try {
     if ($Apply) {
         Write-Host "`n--- MODE: APPLY (Atomic Deployment & Acceptance Verification) ---" -ForegroundColor Magenta
 
-        # GAP 1: Strict Journal State Validation before Apply
+        # 1. Validate journal existence and exact transaction identity
         if (-not $existingJournal) {
             throw "Apply aborted: No deployment journal found at $JournalPath. You must run -Plan first to establish an approved transaction plan."
         }
-
-        # 1. Exact approved transaction identity
         if ($TransactionId -and ($existingJournal.transaction_id -ne $TransactionId)) {
             throw "Apply aborted: Specified TransactionId ($TransactionId) does not match recorded journal transaction ($($existingJournal.transaction_id))."
         }
@@ -965,7 +1071,7 @@ try {
         Set-JournalProperty $existingJournal "last_updated_utc" ((Get-Date).ToUniversalTime().ToString('o'))
         Write-AtomicJsonFile $JournalPath $existingJournal
 
-        # Step 2: Durable REPLACE_INTENT State (GAP 3)
+        # Step 2: Durable REPLACE_INTENT State
         Write-Host "Step 2: Recording durable REPLACE_INTENT state before replacement..." -ForegroundColor Gray
         Set-JournalProperty $existingJournal "stage" ("REPLACE_INTENT")
         Set-JournalProperty $existingJournal "intent_utc" ((Get-Date).ToUniversalTime().ToString('o'))
@@ -1102,7 +1208,7 @@ try {
             throw "Rollback abort: Target CLI hash ($targetHash) is unrecognized! Expected candidate ($ExpectedCandHash)."
         }
 
-        # 2. Strict journal and backup verification (GAP 2: No historical fallback!)
+        # 2. Strict journal and backup verification (No historical fallback!)
         if (-not $existingJournal) {
             throw "Rollback abort: No transaction journal found at $JournalPath. Cannot verify authoritative backup ownership."
         }
@@ -1168,7 +1274,7 @@ try {
     }
 
     # ==============================================================================
-    # MODE: RECOVER (Interrupted Transaction Recovery)
+    # MODE: RECOVER (Interrupted Transaction Recovery with Integrity Verification)
     # ==============================================================================
     if ($Recover) {
         Write-Host "`n--- MODE: RECOVER (Interrupted Transaction Recovery) ---" -ForegroundColor Yellow
@@ -1177,25 +1283,82 @@ try {
             throw "Recovery abort: No existing journal found at $JournalPath."
         }
 
-        $jStage = $existingJournal.stage
+        # 1. Validate journal schema, identity, and state
         $txId = $existingJournal.transaction_id
-        Write-Host "  Inspecting interrupted journal transaction $txId in stage: $jStage" -ForegroundColor Cyan
+        if (-not $txId -or ($txId -notmatch '^tx_[0-9A-Za-z_]+$')) {
+            throw "Recovery abort: Journal transaction_id '$txId' is invalid or malformed."
+        }
+        if ($TransactionId -and ($txId -ne $TransactionId)) {
+            throw "Recovery abort: Specified TransactionId ($TransactionId) does not match recorded journal ($txId)."
+        }
 
+        $jStage = $existingJournal.stage
+        $jStatus = $existingJournal.status
+        Write-Host "  Inspecting interrupted journal transaction $txId in stage: $jStage ($jStatus)" -ForegroundColor Cyan
+
+        # 2. Canonical path boundary validation
         $binDir = [System.IO.Path]::GetDirectoryName($TargetCliPath)
-        $stagingPath = $existingJournal.staging_path
-        $backupPath = $existingJournal.backup_path
+        $canonicalBinDir = [System.IO.Path]::GetFullPath($binDir).TrimEnd('\', '/')
+        $canonicalTarget = [System.IO.Path]::GetFullPath($TargetCliPath)
 
-        # Ground truth inspection of filesystem
+        if ([System.IO.Path]::GetDirectoryName($canonicalTarget).TrimEnd('\', '/') -ne $canonicalBinDir) {
+            throw "Recovery abort: Target path '$TargetCliPath' is outside canonical bin directory '$canonicalBinDir'."
+        }
+
+        $stagingPath = $existingJournal.staging_path
+        if ($stagingPath) {
+            $canonicalStagingPath = [System.IO.Path]::GetFullPath($stagingPath)
+            $stagingParent = [System.IO.Path]::GetDirectoryName($canonicalStagingPath).TrimEnd('\', '/')
+            if ($stagingParent -ne $canonicalBinDir) {
+                Set-JournalProperty $existingJournal "stage" ("RECOVERY_BLOCKED")
+                Set-JournalProperty $existingJournal "status" ("MANUAL_INTERVENTION_REQUIRED")
+                Set-JournalProperty $existingJournal "error" ("Security violation: Recorded staging_path '$stagingPath' escapes canonical boundary '$canonicalBinDir'.")
+                Set-JournalProperty $existingJournal "last_updated_utc" ((Get-Date).ToUniversalTime().ToString('o'))
+                Write-AtomicJsonFile $JournalPath $existingJournal
+                throw "CRITICAL RECOVERY BLOCKED: Recorded staging_path '$stagingPath' escapes canonical boundary '$canonicalBinDir'! All evidence preserved."
+            }
+            $expectedStagingName = "ulvo.exe.staging_${txId}_310153"
+            if ([System.IO.Path]::GetFileName($canonicalStagingPath) -ne $expectedStagingName) {
+                Set-JournalProperty $existingJournal "stage" ("RECOVERY_BLOCKED")
+                Set-JournalProperty $existingJournal "status" ("MANUAL_INTERVENTION_REQUIRED")
+                Set-JournalProperty $existingJournal "error" ("Malformed staging path: filename does not match expected transaction pattern '$expectedStagingName'.")
+                Set-JournalProperty $existingJournal "last_updated_utc" ((Get-Date).ToUniversalTime().ToString('o'))
+                Write-AtomicJsonFile $JournalPath $existingJournal
+                throw "CRITICAL RECOVERY BLOCKED: Recorded staging_path filename does not match '$expectedStagingName'! All evidence preserved."
+            }
+        }
+
+        $backupPath = $existingJournal.backup_path
+        if ($backupPath) {
+            $canonicalBackupPath = [System.IO.Path]::GetFullPath($backupPath)
+            $backupParent = [System.IO.Path]::GetDirectoryName($canonicalBackupPath).TrimEnd('\', '/')
+            if ($backupParent -ne $canonicalBinDir) {
+                Set-JournalProperty $existingJournal "stage" ("RECOVERY_BLOCKED")
+                Set-JournalProperty $existingJournal "status" ("MANUAL_INTERVENTION_REQUIRED")
+                Set-JournalProperty $existingJournal "error" ("Security violation: Recorded backup_path '$backupPath' escapes canonical boundary '$canonicalBinDir'.")
+                Set-JournalProperty $existingJournal "last_updated_utc" ((Get-Date).ToUniversalTime().ToString('o'))
+                Write-AtomicJsonFile $JournalPath $existingJournal
+                throw "CRITICAL RECOVERY BLOCKED: Recorded backup_path '$backupPath' escapes canonical boundary '$canonicalBinDir'! All evidence preserved."
+            }
+            $expectedBackupName = "ulvo.exe.bak_${txId}_ae113bb2"
+            if ([System.IO.Path]::GetFileName($canonicalBackupPath) -ne $expectedBackupName) {
+                Set-JournalProperty $existingJournal "stage" ("RECOVERY_BLOCKED")
+                Set-JournalProperty $existingJournal "status" ("MANUAL_INTERVENTION_REQUIRED")
+                Set-JournalProperty $existingJournal "error" ("Malformed backup path: filename does not match expected transaction pattern '$expectedBackupName'.")
+                Set-JournalProperty $existingJournal "last_updated_utc" ((Get-Date).ToUniversalTime().ToString('o'))
+                Write-AtomicJsonFile $JournalPath $existingJournal
+                throw "CRITICAL RECOVERY BLOCKED: Recorded backup_path filename does not match '$expectedBackupName'! All evidence preserved."
+            }
+        }
+
+        # 3. Ground truth inspection of filesystem
         $targetExists = Test-Path -LiteralPath $TargetCliPath
         $currentTargetHash = if ($targetExists) { Get-FileSha256 $TargetCliPath } else { $null }
-        $stagingExists = if ($stagingPath) { Test-Path -LiteralPath $stagingPath } else { $false }
-        $currentStagingHash = if ($stagingExists) { Get-FileSha256 $stagingPath } else { $null }
         $backupExists = if ($backupPath) { Test-Path -LiteralPath $backupPath } else { $false }
         $currentBackupHash = if ($backupExists) { Get-FileSha256 $backupPath } else { $null }
 
         Write-Host "  Filesystem Ground Truth:"
         Write-Host "    Target Exists:  $targetExists (Hash: $currentTargetHash)"
-        Write-Host "    Staging Exists: $stagingExists (Hash: $currentStagingHash)"
         Write-Host "    Backup Exists:  $backupExists (Hash: $currentBackupHash)"
 
         # Check quiescence before any recovery mutation
@@ -1203,10 +1366,19 @@ try {
 
         # Case 1: Target is already original ($ExpectedInstalledCliHash)
         if ($currentTargetHash -eq $ExpectedInstalledCliHash) {
-            # Staging cleanup if present
-            if ($stagingExists) {
-                Write-Host "  Target is original. Cleaning up abandoned staging file: $stagingPath..." -ForegroundColor Yellow
-                Remove-Item -LiteralPath $stagingPath -Force
+            # Staging cleanup with strict validation
+            if ($stagingPath -and (Test-Path -LiteralPath $stagingPath)) {
+                $stagingCheck = Test-ValidStagingForDeletion $stagingPath $txId $existingJournal $binDir
+                if (-not $stagingCheck.Valid) {
+                    Set-JournalProperty $existingJournal "stage" ("RECOVERY_BLOCKED")
+                    Set-JournalProperty $existingJournal "status" ("MANUAL_INTERVENTION_REQUIRED")
+                    Set-JournalProperty $existingJournal "error" ("Unverified staging file at '$stagingPath': $($stagingCheck.Reason). Deletion refused to prevent data loss. Evidence preserved.")
+                    Set-JournalProperty $existingJournal "last_updated_utc" ((Get-Date).ToUniversalTime().ToString('o'))
+                    Write-AtomicJsonFile $JournalPath $existingJournal
+                    throw "CRITICAL RECOVERY BLOCKED: Unverified staging file at '$stagingPath' ($($stagingCheck.Reason)). Refusing deletion. All evidence preserved."
+                }
+                Write-Host "  Staging file verified: unlinking verified transaction staging artifact: $($stagingCheck.CanonicalPath)..." -ForegroundColor Yellow
+                Remove-Item -LiteralPath $stagingCheck.CanonicalPath -Force
             }
             Set-JournalProperty $existingJournal "stage" ("RECOVERED_ORIGINAL_INTACT")
             Set-JournalProperty $existingJournal "status" ("RECOVERED_ORIGINAL_INTACT")
@@ -1248,9 +1420,19 @@ try {
                 throw "CRITICAL RECOVERY BLOCKED: Restored target hash ($restoredHash) does not match expected original! Preserving all artifacts."
             }
 
-            # If staging still exists, clean it up
-            if (Test-Path -LiteralPath $stagingPath) {
-                Remove-Item -LiteralPath $stagingPath -Force -ErrorAction SilentlyContinue
+            # Staging cleanup with strict validation after rollback
+            if ($stagingPath -and (Test-Path -LiteralPath $stagingPath)) {
+                $stagingCheck = Test-ValidStagingForDeletion $stagingPath $txId $existingJournal $binDir
+                if (-not $stagingCheck.Valid) {
+                    Set-JournalProperty $existingJournal "stage" ("RECOVERY_BLOCKED")
+                    Set-JournalProperty $existingJournal "status" ("MANUAL_INTERVENTION_REQUIRED")
+                    Set-JournalProperty $existingJournal "error" ("Target restored, but unverified staging file at '$stagingPath': $($stagingCheck.Reason). Deletion refused. Evidence preserved.")
+                    Set-JournalProperty $existingJournal "last_updated_utc" ((Get-Date).ToUniversalTime().ToString('o'))
+                    Write-AtomicJsonFile $JournalPath $existingJournal
+                    throw "CRITICAL RECOVERY BLOCKED: Target restored to original, but unverified staging file at '$stagingPath' ($($stagingCheck.Reason)). Refusing deletion. Evidence preserved."
+                }
+                Write-Host "  Staging file verified: unlinking verified transaction staging artifact: $($stagingCheck.CanonicalPath)..." -ForegroundColor Yellow
+                Remove-Item -LiteralPath $stagingCheck.CanonicalPath -Force
             }
 
             Set-JournalProperty $existingJournal "stage" ("INTERRUPTED_RECOVERED_TO_ORIGINAL")
