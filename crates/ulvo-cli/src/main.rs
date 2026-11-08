@@ -9,7 +9,7 @@ use presentation as ui;
 #[derive(Parser)]
 #[command(name = "ulvo", version, about = "ULVO — Universal Language & Virtual Environment Orchestrator", after_help = "Examples:\n  ulvo ls\n  ulvo info\n  ulvo env\n  ulvo run -- python script.py\n  ulvo doctor\n\nUse an explicit project path to override current-project discovery. No agent is needed.")]
 struct Cli {
-    /// Color policy; NO_COLOR and --no-color take precedence
+    /// Color policy (auto, always, never); NO_COLOR takes precedence
     #[arg(long, global = true, value_enum, default_value = "auto")]
     color: ui::Color,
     /// Disable color on both output streams, including help
@@ -18,10 +18,13 @@ struct Cli {
     /// Use ASCII status symbols; filenames and values remain unchanged
     #[arg(long, global = true)]
     ascii: bool,
+    /// Emit machine-readable ASCII JSON without ANSI escape sequences
     #[arg(long, global = true)]
     json: bool,
+    /// Explicit workstation vault root override
     #[arg(long, global = true)]
     vault_root: Option<PathBuf>,
+    /// Explicit configuration and diagnostic store root override
     #[arg(long, global = true)]
     config_root: Option<PathBuf>,
     #[command(subcommand)]

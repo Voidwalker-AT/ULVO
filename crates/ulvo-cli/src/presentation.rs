@@ -39,13 +39,13 @@ impl Theme {
         let err = io::stderr().is_terminal();
         let disabled = json || no_color || std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty());
         #[cfg(windows)]
-        if color == Color::Always && !disabled {
+        if !disabled && color != Color::Never {
             terminal::enable_vt();
         }
         Self {
             stdout_color: Self::policy(color, disabled, out, terminal::ansi(false)),
             stderr_color: Self::policy(color, disabled, err, terminal::ansi(true)),
-            unicode: !ascii && (out || err) && terminal::utf8(),
+            unicode: !ascii && terminal::utf8(),
             width: terminal::width().clamp(12, 240),
         }
     }
@@ -161,12 +161,82 @@ pub fn activity(label: &str, active: bool) {
     println!("{}",rendered.replace(status,&theme().paint(status,if active { Tone::Success } else { Tone::Muted },false)));
 }
 pub fn error(message: &str) { eprintln!("{}",theme().error(ulvo_services::redact(message).trim_end())); }
+fn find_two_column_gap(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= n {
+        return None;
+    }
+    while i < n && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < n {
+        if bytes[i] == b' ' {
+            let start = i;
+            while i < n && bytes[i] == b' ' {
+                i += 1;
+            }
+            if (i - start) >= 2 && i < n && !bytes[i].is_ascii_whitespace() {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+pub fn wrap_help_line(line: &str, width: usize) -> Vec<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return vec![line.to_string()];
+    }
+    if line.ends_with(':') || line.starts_with("Usage:") {
+        return wrap(line, width);
+    }
+    let leading_spaces = line.chars().take_while(|c| c.is_ascii_whitespace()).count();
+    if let Some(desc_col) = find_two_column_gap(line) {
+        let avail = width.saturating_sub(desc_col);
+        if width >= 40 && avail >= 15 {
+            let col1 = &line[..desc_col];
+            let col2 = line[desc_col..].trim();
+            let wrapped_desc = wrap(col2, avail);
+            if wrapped_desc.is_empty() {
+                return vec![col1.trim_end().to_string()];
+            }
+            let mut res = vec![format!("{}{}", col1, wrapped_desc[0].trim_end())];
+            let indent = " ".repeat(desc_col);
+            for cont in wrapped_desc.iter().skip(1) {
+                res.push(format!("{}{}", indent, cont.trim()));
+            }
+            return res;
+        }
+    }
+    let indent_len = leading_spaces.min(width.saturating_sub(10));
+    let indent = " ".repeat(indent_len);
+    let avail = width.saturating_sub(indent_len).max(1);
+    let wrapped = wrap(trimmed, avail);
+    let mut res = Vec::with_capacity(wrapped.len());
+    for (idx, l) in wrapped.into_iter().enumerate() {
+        if idx == 0 {
+            res.push(format!("{}{}", " ".repeat(leading_spaces.min(width)), l.trim()));
+        } else {
+            res.push(format!("{}{}", indent, l.trim()));
+        }
+    }
+    res
+}
+
 pub fn clap_message(text: &str, stderr: bool) {
     let text=clean(&if stderr { ulvo_services::redact(text) } else { text.to_string() });
     let t=theme(); let rendered=text.lines().enumerate().map(|(i,line)| {
-        if stderr && i==0 { t.paint(&wrap(line,t.width).join("\n"),Tone::Error,true) }
-        else if line.ends_with(':') || line.starts_with("Usage:") { t.paint(&wrap(line,t.width).join("\n"),Tone::Heading,stderr) }
-        else { wrap(line,t.width).join("\n") }
+        if stderr && i==0 { t.paint(&wrap_help_line(line,t.width).join("\n"),Tone::Error,true) }
+        else if line.ends_with(':') || line.starts_with("Usage:") { t.paint(&wrap_help_line(line,t.width).join("\n"),Tone::Heading,stderr) }
+        else { wrap_help_line(line,t.width).join("\n") }
     }).collect::<Vec<String>>().join("\n");
     if stderr { eprintln!("{rendered}"); } else { println!("{rendered}"); }
 }
@@ -184,7 +254,15 @@ mod terminal {
         fn GetConsoleOutputCP()->u32;
         fn GetConsoleScreenBufferInfo(handle:*mut c_void,info:*mut Info)->i32;
     }
-    pub fn ansi(stderr:bool)->bool { unsafe { let mut mode=0; GetConsoleMode(GetStdHandle(if stderr { -12i32 as u32 } else { -11i32 as u32 }),&mut mode)!=0 && mode&4!=0 } }
+    pub fn ansi(stderr:bool)->bool {
+        unsafe {
+            let mut mode=0;
+            let ok = GetConsoleMode(GetStdHandle(if stderr { -12i32 as u32 } else { -11i32 as u32 }),&mut mode)!=0;
+            (ok && mode & 4 != 0)
+                || std::env::var_os("WT_SESSION").is_some()
+                || std::env::var("TERM").is_ok_and(|t| t != "dumb")
+        }
+    }
     pub fn enable_vt() {
         unsafe {
             for id in [-11i32 as u32, -12i32 as u32] {
@@ -196,7 +274,14 @@ mod terminal {
             }
         }
     }
-    pub fn utf8()->bool { unsafe { GetConsoleOutputCP()==65001 } }
+    pub fn utf8()->bool {
+        (unsafe { GetConsoleOutputCP() == 65001 })
+            || std::env::var_os("WT_SESSION").is_some()
+            || std::env::var("TERM_PROGRAM").is_ok_and(|p| p == "vscode" || p == "cursor")
+            || std::env::var("TERM").is_ok_and(|t| {
+                t.contains("xterm") || t.contains("alacritty") || t.contains("kitty") || t.contains("wezterm")
+            })
+    }
     pub fn width()->usize {
         if let Some(n)=std::env::var("COLUMNS").ok().and_then(|s|s.parse().ok()) { return n; }
         unsafe { let mut info:Info=std::mem::zeroed(); if GetConsoleScreenBufferInfo(GetStdHandle(-11i32 as u32),&mut info)!=0 { return (info.window.right-info.window.left+1).max(1) as usize; } }
@@ -207,7 +292,11 @@ mod terminal {
 mod terminal {
     pub fn ansi(_:bool)->bool { std::env::var("TERM").is_ok_and(|t|t!="dumb") }
     pub fn enable_vt() {}
-    pub fn utf8()->bool { ["LC_ALL","LC_CTYPE","LANG"].iter().find_map(|k|std::env::var(k).ok().filter(|s|!s.is_empty())).is_some_and(|s|s.to_ascii_lowercase().contains("utf")) }
+    pub fn utf8()->bool {
+        ["LC_ALL","LC_CTYPE","LANG"].iter().find_map(|k|std::env::var(k).ok().filter(|s|!s.is_empty())).is_some_and(|s|s.to_ascii_lowercase().contains("utf"))
+            || std::env::var_os("WT_SESSION").is_some()
+            || std::env::var("TERM_PROGRAM").is_ok_and(|p| p == "vscode" || p == "cursor")
+    }
     pub fn width()->usize { std::env::var("COLUMNS").ok().and_then(|s|s.parse().ok()).unwrap_or(80) }
 }
 
@@ -250,5 +339,25 @@ mod terminal {
         assert!(escaped.is_ascii());assert!(escaped.contains("\\u"));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&escaped).unwrap(),value);
         assert!(!escaped.contains('\x1b'));
+    }
+    #[test] fn help_line_hanging_indent_and_narrow_widths() {
+        let opt = "      --color <COLOR>              Color policy (auto, always, never); NO_COLOR takes precedence [default: auto] [possible values: auto, always, never]";
+        let lines80 = wrap_help_line(opt, 80);
+        assert!(lines80.len() > 1);
+        assert!(lines80.iter().all(|l| l.len() <= 80));
+        assert!(lines80[1].starts_with("                                   "));
+
+        let cmd = "  inventory      List detected tools; probe versions only with --verify [aliases: tools]";
+        let lines60 = wrap_help_line(cmd, 60);
+        assert!(lines60.len() > 1);
+        assert!(lines60.iter().all(|l| l.len() <= 60));
+        assert!(lines60[1].starts_with("                 "));
+
+        for w in [120, 80, 60, 40, 28] {
+            let wrapped = wrap_help_line(opt, w);
+            for l in &wrapped {
+                assert!(l.len() <= w, "Line exceeded width {}: '{}' (len {})", w, l, l.len());
+            }
+        }
     }
 }

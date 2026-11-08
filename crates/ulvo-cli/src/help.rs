@@ -27,18 +27,18 @@ pub fn command() -> Command {
     let mut subcommands: Vec<_> = cmd.get_subcommands().filter(|s|!s.is_hide_set()).collect();
     subcommands.sort_by_key(|s| command_order(s.get_name()));
 
-    let mut groups: [Vec<String>;5]=Default::default();
+    let mut groups: [Vec<String>; 5] = Default::default();
     for sub in subcommands {
-        let aliases=sub.get_visible_aliases().collect::<Vec<_>>();
-        let alias=if aliases.is_empty() { String::new() } else { format!(" [aliases: {}]",aliases.join(", ")) };
-        let name = sub.get_name();
-        let about = sub.get_about().map(|s|s.to_string()).unwrap_or_default();
-        let name_col = format!("{name}{alias}");
-        if name_col.len() <= 12 {
-            groups[group(name)].push(format!("  {:<12} {}\n", name_col, about));
+        let aliases = sub.get_visible_aliases().collect::<Vec<_>>();
+        let alias = if aliases.is_empty() {
+            String::new()
         } else {
-            groups[group(name)].push(format!("  {name_col}\n               {}\n", about));
-        }
+            format!(" [aliases: {}]", aliases.join(", "))
+        };
+        let name = sub.get_name();
+        let about = sub.get_about().map(|s| s.to_string()).unwrap_or_default();
+        let desc = format!("{about}{alias}");
+        groups[group(name)].push(format!("  {:<14} {}\n", name, desc));
     }
     let names=["PROJECTS & EXECUTION","ENVIRONMENTS & RUNTIMES","STORAGE & CACHES","DIAGNOSTICS","SYSTEM & ADVANCED"];
     let mut template="{about-with-newline}\n{usage-heading} {usage}\n\n".to_string();
