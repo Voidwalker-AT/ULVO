@@ -1,0 +1,63 @@
+﻿{
+    "status":  "READY_FOR_OPERATOR_APPROVAL",
+    "stage":  "PLANNED",
+    "backup_path":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe.bak_20261108_ae113bb2",
+    "action":  "ATOMIC_CLI_PRESENTATION_DEPLOYMENT",
+    "schema_version":  1,
+    "candidate":  {
+                      "path":  "E:\\Workspace\\Active\\ULVO\\target\\release\\ulvo.exe",
+                      "observed_sha256":  "310153fc86a31a8bc5d997b37bb9ff34c56ed0da9e1bb8dfdbebf18f4636a4e4",
+                      "expected_sha256":  "310153fc86a31a8bc5d997b37bb9ff34c56ed0da9e1bb8dfdbebf18f4636a4e4",
+                      "native_identity":  {
+                                              "FileId":  "0x00000000000000000007000000052e06",
+                                              "FullName":  "E:\\Workspace\\Active\\ULVO\\target\\release\\ulvo.exe",
+                                              "Volume":  "E:\\",
+                                              "LastWriteTimeUtc":  "2026-11-08T09:25:58.8462843Z",
+                                              "Length":  9170643
+                                          }
+                  },
+    "quiescence_verified":  true,
+    "installed_agent":  {
+                            "status":  "UNTOUCHED_COMPATIBLE",
+                            "path":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo-agent.exe",
+                            "observed_sha256":  "41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00",
+                            "expected_sha256":  "41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00",
+                            "native_identity":  {
+                                                    "FileId":  "0x00000000000000000016000000050af9",
+                                                    "FullName":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo-agent.exe",
+                                                    "Volume":  "E:\\",
+                                                    "LastWriteTimeUtc":  "2026-11-08T08:27:35.1838710Z",
+                                                    "Length":  7736706
+                                                }
+                        },
+    "staging_path":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe.staging_310153",
+    "git_commit":  "ec3765f1e8ad283f0cb45e672cf16bf47ec66615",
+    "transaction_id":  "ulvo_cli_presentation_20261108",
+    "target":  {
+                   "path":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
+                   "observed_sha256":  "ae113bb2c1876e066f1bf97e9591296435f1aa529cfc3517b3f4a18f6b9c819b",
+                   "expected_sha256":  "ae113bb2c1876e066f1bf97e9591296435f1aa529cfc3517b3f4a18f6b9c819b",
+                   "native_identity":  {
+                                           "FileId":  "0x00000000000000000018000000050af7",
+                                           "FullName":  "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
+                                           "Volume":  "E:\\",
+                                           "LastWriteTimeUtc":  "2026-11-08T08:30:04.1028036Z",
+                                           "Length":  9160884
+                                       }
+               },
+    "scope":  "CLI_ONLY (ulvo.exe; ulvo-agent.exe and vault\\bin untouched)",
+    "mode":  "PLAN",
+    "vault_bin":  {
+                      "status":  "UNTOUCHED_INDEPENDENT",
+                      "path":  "E:\\Workspace\\Active\\ULVO\\vault\\bin\\ulvo.exe",
+                      "observed_sha256":  "aaec8149121809b329fce0249e1a9bba4e479496c6ba4f3f22d9f802769c7d2d",
+                      "native_identity":  {
+                                              "FileId":  "0x00000000000000000a10000000057912",
+                                              "FullName":  "E:\\Workspace\\Active\\ULVO\\vault\\bin\\ulvo.exe",
+                                              "Volume":  "E:\\",
+                                              "LastWriteTimeUtc":  "2026-10-19T21:07:15.6315011Z",
+                                              "Length":  7440442
+                                          }
+                  },
+    "last_updated_utc":  "2026-11-08T10:22:37.4753738Z"
+}

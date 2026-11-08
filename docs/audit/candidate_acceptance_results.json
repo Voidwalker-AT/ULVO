@@ -1,0 +1,82 @@
+﻿{
+    "ps5_checks":  {
+                       "ansi_color_and_precedence":  {
+                                                         "NoColorEscapes":  0,
+                                                         "NoColorEnvEscapes":  0,
+                                                         "ColorAlwaysEscapes":  32,
+                                                         "Passed":  true
+                                                     },
+                       "unicode_and_ascii_fallback":  {
+                                                          "Passed":  true,
+                                                          "AsciiHonored":  true
+                                                      },
+                       "agent_protocol_compatibility":  {
+                                                            "AgentExit":  0,
+                                                            "ValidAgentJson":  true,
+                                                            "Passed":  true
+                                                        },
+                       "subcommands_ls_env":  {
+                                                  "LsExit":  0,
+                                                  "EnvExit":  0,
+                                                  "Passed":  true
+                                              },
+                       "default_dashboard":  {
+                                                 "ExitCode":  0,
+                                                 "HasHeader":  true,
+                                                 "Passed":  true
+                                             },
+                       "json_purity":  {
+                                           "Escapes":  0,
+                                           "ValidJson":  true,
+                                           "Passed":  true
+                                       },
+                       "grouped_help":  {
+                                            "HasGroups":  true,
+                                            "HasAliases":  true,
+                                            "HasDocComments":  true,
+                                            "Passed":  true
+                                        }
+                   },
+    "ps7_checks":  {
+                       "ansi_color_and_precedence":  {
+                                                         "NoColorEscapes":  0,
+                                                         "NoColorEnvEscapes":  0,
+                                                         "ColorAlwaysEscapes":  32,
+                                                         "Passed":  true
+                                                     },
+                       "unicode_and_ascii_fallback":  {
+                                                          "Passed":  true,
+                                                          "AsciiHonored":  true
+                                                      },
+                       "agent_protocol_compatibility":  {
+                                                            "AgentExit":  0,
+                                                            "ValidAgentJson":  true,
+                                                            "Passed":  true
+                                                        },
+                       "subcommands_ls_env":  {
+                                                  "LsExit":  0,
+                                                  "EnvExit":  0,
+                                                  "Passed":  true
+                                              },
+                       "default_dashboard":  {
+                                                 "ExitCode":  0,
+                                                 "HasHeader":  true,
+                                                 "Passed":  true
+                                             },
+                       "json_purity":  {
+                                           "Escapes":  0,
+                                           "ValidJson":  true,
+                                           "Passed":  true
+                                       },
+                       "grouped_help":  {
+                                            "HasGroups":  true,
+                                            "HasAliases":  true,
+                                            "HasDocComments":  true,
+                                            "Passed":  true
+                                        }
+                   },
+    "timestamp":  "2026-11-08T10:20:47.9615126Z",
+    "candidate_path":  "E:\\Workspace\\Active\\ULVO\\target\\release\\ulvo.exe",
+    "candidate_sha256":  "310153fc86a31a8bc5d997b37bb9ff34c56ed0da9e1bb8dfdbebf18f4636a4e4",
+    "overall_passed":  true
+}
