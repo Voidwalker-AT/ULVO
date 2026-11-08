@@ -15,8 +15,8 @@ $pathBefore=$env:PATH
 $script:UlvoAcceptanceScript=$PSCommandPath
 $vault=Join-Path $Root 'vault';$project=if($ProjectPath){$ProjectPath}else{Join-Path (Split-Path $Root -Parent) 'CrossModalLab'}
 $expectedCli=Join-Path $Root 'bin/ulvo.exe';$expectedAgent=Join-Path $Root 'bin/ulvo-agent.exe'
-$cliHash='9163ff9a62364c04ff4751fd944e3f67ee2212af08540474efe3b606273d0e0f'
-$agentHash='cecbe3b14d7c91149ef5cd3a1272641bd954f8c068caf65fbd7dfa7b2835102d'
+$cliHash='ae113bb2c1876e066f1bf97e9591296435f1aa529cfc3517b3f4a18f6b9c819b'
+$agentHash='41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00'
 $config=Join-Path $Root 'config'
 function Get-UlvoAcceptancePathKey([string]$Value){return [IO.Path]::GetFullPath($Value.Replace('\\?\','')).TrimEnd('\').ToLowerInvariant()}
 function Get-UlvoAcceptanceFileHash([string]$Path){
