@@ -1045,8 +1045,14 @@ try {
     }
 
     # Enforce agent identity invariant
-    if ($agentHash -ne $ExpectedInstalledAgentHash) {
-        throw "Installed agent hash mismatch: expected $ExpectedInstalledAgentHash, observed $agentHash"
+    if (Test-Path -LiteralPath $TargetAgentPath) {
+        if ($agentHash -ne $ExpectedInstalledAgentHash) {
+            throw "Installed agent hash mismatch: expected $ExpectedInstalledAgentHash, observed $agentHash"
+        }
+    } elseif ($Root -eq 'E:\Workspace\Active\ULVO') {
+        throw "Production installed agent missing at $TargetAgentPath"
+    } else {
+        Write-Host "  Agent Path:           (Absent in isolated sandbox - untouched)" -ForegroundColor DarkGray
     }
 
     # Volume containment invariant (must be same volume for Win32 ReplaceFileW)
