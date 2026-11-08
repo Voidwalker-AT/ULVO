@@ -37,26 +37,31 @@ ULVO supports standardized presentation and diagnostic flags across all subcomma
 
 ## 3. Getting Started & Default View
 
-Running `ulvo` with no arguments produces a clean, high-density status summary and guidance screen:
+Running `ulvo` with no arguments produces a compact, modern status dashboard and quick-start guidance:
 
 ```text
-ULVO  v1.2.0
-Universal Language & Virtual Environment Orchestrator
-────────────────────────────────────────────────────────
-Vault     E:\Workspace\Active\ULVO\vault
-Agent     Not queried (inspect with 'ulvo agent status')
-Projects  1 registered
-Project   E:\Workspace\Active\ULVO
+  ◆ ULVO                                      v1.2.0
+  Universal Language & Virtual Environment Orchestrator
+  ───────────────────────────────────────────────────────
 
-QUICK START:
-  ulvo ls           List registered projects
-  ulvo info         Inspect current project and runtime
-  ulvo run -- ...   Execute tool in project environment
-  ulvo cache        Manage package and runtime caches
-  ulvo doctor       Diagnose ULVO workstation health
+  WORKSPACE
+  ● Vault       E:\Workspace\Active\ULVO\vault
+  ● Project     E:\Workspace\Active\ULVO
+  ● Agent       Not queried
+  ● Status      No health check performed
 
-Run 'ulvo --help' for all commands.
+  QUICK START
+  › ulvo ls                 Browse projects
+  › ulvo info               Inspect current project
+  › ulvo env                Environment status
+  › ulvo cache              Manage caches
+  › ulvo doctor             Run diagnostics
+
+  ───────────────────────────────────────────────────────
+  Run ulvo --help for all commands.
 ```
+
+In plain ASCII terminals or redirected pipes, ULVO automatically emits clean ASCII fallbacks (`*`, `>`, `-`) without color or Unicode distortion.
 
 ---
 
@@ -226,20 +231,20 @@ if ($plan.total_candidates -gt 0) {
 
 ## 7. Performance Benchmarks
 
-All ULVO CLI commands are benchmarked for interactive responsiveness:
+All ULVO CLI commands are benchmarked for interactive responsiveness with repeated cold and warm runs:
 
-| Command | Cold Execution | Warm Median | Standard Deviation |
-| :--- | :--- | :--- | :--- |
-| `ulvo (default)` | 36.08 ms | **29.11 ms** | ±1.52 ms |
-| `ulvo --help` | 29.97 ms | **25.62 ms** | ±1.24 ms |
-| `ulvo --version` | 18.55 ms | **16.85 ms** | ±0.88 ms |
-| `ulvo status` | 37.85 ms | **29.63 ms** | ±1.35 ms |
-| `ulvo ls` | 49.99 ms | **34.53 ms** | ±1.64 ms |
-| `ulvo info` | 40.60 ms | **30.75 ms** | ±1.40 ms |
-| `ulvo cache` | 2497.90 ms | **2453.31 ms** | ±38.12 ms |
-| `ulvo logs` | 35.70 ms | **29.82 ms** | ±1.15 ms |
+| Command | Cold Execution | Warm Median | Range (Min - Max) | Exit Code |
+| :--- | :--- | :--- | :--- | :--- |
+| `ulvo (default)` | 36.04 ms | **25.37 ms** | 24.93 - 26.80 ms | 0 |
+| `ulvo --help` | 23.30 ms | **19.57 ms** | 16.92 - 20.36 ms | 0 |
+| `ulvo --version` | 21.22 ms | **14.48 ms** | 13.04 - 17.45 ms | 0 |
+| `ulvo status` | 31.38 ms | **25.33 ms** | 22.81 - 47.58 ms | 0 |
+| `ulvo ls` | 32.81 ms | **23.11 ms** | 22.54 - 25.02 ms | 0 |
+| `ulvo info` | 29.19 ms | **28.26 ms** | 27.79 - 32.21 ms | 0 |
+| `ulvo cache` | 6519.63 ms | **2458.53 ms** | 2398.67 - 2507.04 ms | 0 |
+| `ulvo logs` | 36.21 ms | **29.55 ms** | 27.46 - 32.66 ms | 0 |
 
-*Measurements taken on Windows 11 NTFS, AMD Ryzen 7 / Intel Core i7 architecture.*
+*Measurements taken on Windows 11 NTFS, candidate release build `ae113bb2`, 5 runs per command (3 runs for multi-store cache audit).*
 
 ---
 

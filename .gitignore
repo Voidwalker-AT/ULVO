@@ -31,4 +31,5 @@ __pycache__/
 /dist/
 /bin/*.exe
 /bin/*.dll
+/bin/*.bak*
 

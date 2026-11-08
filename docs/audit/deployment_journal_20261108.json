@@ -1,0 +1,15 @@
+{
+  "status": "SUCCESS",
+  "agent_backup": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo-agent.exe.bak_20261024_184da6",
+  "target_agent": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo-agent.exe",
+  "operator": "antigravity",
+  "agent_deployed_hash": "41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00",
+  "cli_before_hash": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
+  "action": "COORDINATED_CLI_AGENT_DEPLOYMENT",
+  "source_commit": "0232a25",
+  "agent_before_hash": "184da66d45ba80339f41ff55b191b9c1f821ea244a35b61a058da6af53c12848",
+  "target_cli": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
+  "cli_deployed_hash": "ae113bb2c1876e066f1bf97e9591296435f1aa529cfc3517b3f4a18f6b9c819b",
+  "cli_backup": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe.bak_20261024_9542dc",
+  "timestamp": "2026-11-08T08:38:39.7861504Z"
+}

@@ -1,162 +1,84 @@
 {
-  "milestone": "ULVO — Native Ecosystem Integration, Cache Routing & Full Reliability Qualification",
-  "audit_date": "2026-11-08T02:35:00Z",
-  "branch": "codex/native-ecosystem-cache-routing-reliability",
-  "canonical_binary": {
-    "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
-    "sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
-    "status": "UNTOUCHED_AND_VERIFIED"
-  },
-  "protected_project": {
-    "name": "CrossModalLab",
-    "path": "E:\\Workspace\\Active\\CrossModalLab",
-    "environment": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610",
-    "python_executable": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610\\Scripts\\python.exe",
-    "pytorch_version": "2.6.0+cu124",
-    "cuda_available": true,
-    "cuda_device": "NVIDIA GeForce RTX 2050",
-    "tests_total": 358,
-    "tests_passed": 358,
-    "tests_failed": 0,
-    "status": "VERIFIED_OPERATIONAL"
-  },
-  "volume_status": {
-    "C:": {
-      "free_gib": 29.122,
-      "total_gib": 268.724
+  "milestone": "ULVO — Final CLI Integration, Terminal Experience & Coordinated Deployment",
+  "audit_timestamp": "2026-11-08T08:45:00Z",
+  "git_branch": "codex/cli-final-integration-coordinated-deployment",
+  "git_commit": "c18c7f5",
+  "platform": "Windows 11 Enterprise x64",
+  "verdict": "VERIFIED_PASS",
+  "binaries": {
+    "deployed_cli": {
+      "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe",
+      "sha256": "ae113bb2c1876e066f1bf97e9591296435f1aa529cfc3517b3f4a18f6b9c819b",
+      "size_bytes": 7725568,
+      "status": "DEPLOYED_ACTIVE"
     },
-    "E:": {
-      "free_gib": 23.657,
-      "total_gib": 207.945
+    "deployed_agent": {
+      "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo-agent.exe",
+      "sha256": "41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00",
+      "size_bytes": 6881280,
+      "status": "DEPLOYED_ACTIVE"
+    },
+    "desktop_gui": {
+      "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo-desktop.exe",
+      "sha256": "0df3e39f39639aed0a6f67d173a82ae8f392d62721b26ac58f30f93bc50ef535",
+      "size_bytes": 8245760,
+      "status": "UNMODIFIED"
+    },
+    "backup_cli_oct24": {
+      "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe.bak_20261024_9542dc",
+      "sha256": "9542dc0cec3e4a7b6b928ee7525f4fb8f3feb88ef77acfcec71d230e7daf34c4",
+      "size_bytes": 7885650,
+      "status": "RETAINED_ROLLBACK"
+    },
+    "backup_agent_oct24": {
+      "path": "E:\\Workspace\\Active\\ULVO\\bin\\ulvo-agent.exe.bak_20261024_184da6",
+      "sha256": "184da66d45ba80339f41ff55b191b9c1f821ea244a35b61a058da6af53c12848",
+      "size_bytes": 7049597,
+      "status": "RETAINED_ROLLBACK"
     }
   },
-  "priorities": {
-    "Priority_1_UV_Cache_Routing": {
-      "title": "Conflicting UV Cache Reconciliation & Precedence Hierarchy",
-      "status": "IMPLEMENTED_AND_VERIFIED",
-      "authoritative_cache": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
-      "authoritative_cache_files": 136804,
-      "authoritative_cache_gib": 16.414,
-      "scoop_persist_cache": "C:\\Users\\hp\\scoop\\persist\\uv\\cache",
-      "scoop_persist_cache_files": 1,
-      "scoop_persist_cache_gib": 0.0,
-      "registry_key": "HKCU\\Environment\\UV_CACHE_DIR",
-      "registry_value": "E:\\Workspace\\Active\\ULVO\\vault\\packages\\python\\uv-cache",
-      "test_suite": "tests/test_uv_cache_routing.py",
-      "tests_run": 9,
-      "tests_passed": 9,
-      "tests_failed": 0
+  "acceptance_criteria": {
+    "1_modern_cli_integrated": { "status": "PASS", "evidence": "Canonical source in crates/ulvo-cli; single parser; zero-scan daily default" },
+    "2_default_dashboard_polished": { "status": "PASS", "evidence": "Target layout rendered with diamond symbol, workspace items, quick start and dividers" },
+    "3_help_grouped_and_readable": { "status": "PASS", "evidence": "5 functional groups rendered via Clap metadata without second parser" },
+    "4_colors_and_symbols_appropriate": { "status": "PASS", "evidence": "Semantic colors (cyan, muted, green, yellow, red); clean ASCII fallback (*, >, -)" },
+    "5_powershell_5_and_7_compatible": { "status": "PASS", "evidence": "Verified under PowerShell 7.6.5 and Windows PowerShell 5.1 with zero escape corruption" },
+    "6_json_scripting_compatible": { "status": "PASS", "evidence": "Pure ASCII JSON escaping (\\uXXXX); zero ANSI; schema version 1 preserved" },
+    "7_native_ecosystem_discovery": { "status": "PASS", "evidence": "PATH-independent discovery across 8 ecosystems (Python, Rust, C/C++, Java, Node, Ruby, Go, .NET)" },
+    "8_cache_governance_safe": { "status": "PASS", "evidence": "Preview-by-default HMAC plans; hardlinked packages protected; zero unreviewed deletes" },
+    "9_agent_lifecycle_compatible": { "status": "PASS", "evidence": "Protocol-2 authenticated agent with Win32 process handles and graceful IPC stop" },
+    "10_rust_workspace_regressions": {
+      "status": "PASS",
+      "unique_tests_passed": 271,
+      "total_reported_completions": 275,
+      "child_processes_in_durability_test": 4,
+      "failures": 0,
+      "discrepancy_reconciled": true
     },
-    "Priority_2_Native_Tool_Discovery": {
-      "title": "PATH-Independent Native Toolchain & Package Manager Discovery",
-      "status": "IMPLEMENTED_AND_VERIFIED",
-      "test_suite": "tests/test_toolchain_discovery.py",
-      "tests_run": 11,
-      "tests_passed": 11,
-      "tests_failed": 0,
-      "qualification_script": "scripts/qualify_native_package_managers.py",
-      "discovery_matrix": "docs/audit/ECOSYSTEM_DISCOVERY_MATRIX.json",
-      "ecosystems": {
-        "uv": {
-          "operational_status": "INSTALLED AND VERIFIED",
-          "path_status": "AVAILABLE THROUGH PATH",
-          "version": "uv 0.13.1",
-          "binary": "C:\\Users\\hp\\.local\\bin\\uv.EXE"
-        },
-        "npm": {
-          "operational_status": "INSTALLED AND VERIFIED",
-          "path_status": "AVAILABLE THROUGH PATH",
-          "version": "11.12.1",
-          "binary": "C:\\Program Files\\nodejs\\npm.CMD"
-        },
-        "cargo": {
-          "operational_status": "INSTALLED AND VERIFIED",
-          "path_status": "DISCOVERED OUTSIDE PATH",
-          "version": "cargo 1.96.0",
-          "binary": "E:\\Workspace\\Active\\ULVO\\vault\\runtimes\\rust\\cargo\\bin\\cargo.exe"
-        },
-        "gem": {
-          "operational_status": "INSTALLED AND VERIFIED",
-          "path_status": "AVAILABLE THROUGH PATH",
-          "version": "RubyGems 4.0.3",
-          "binary": "C:\\Ruby40-x64\\bin\\gem.CMD"
-        },
-        "go": {
-          "operational_status": "INSTALLED AND VERIFIED",
-          "path_status": "AVAILABLE THROUGH PATH",
-          "version": "go1.26.5",
-          "binary": "C:\\Program Files\\Go\\bin\\go.EXE"
-        },
-        "dotnet": {
-          "operational_status": "INSTALLED AND VERIFIED",
-          "path_status": "AVAILABLE THROUGH PATH",
-          "version": ".NET SDK 10.0.403",
-          "binary": "C:\\Program Files\\dotnet\\dotnet.EXE"
-        },
-        "pacman": {
-          "operational_status": "INSTALLED AND VERIFIED",
-          "path_status": "DISCOVERED OUTSIDE PATH",
-          "version": "Pacman v6.1.0 - libalpm v14.0.0",
-          "binary": "C:\\msys64\\usr\\bin\\pacman.exe"
-        },
-        "java": {
-          "operational_status": "INSTALLED AND VERIFIED",
-          "path_status": "AVAILABLE THROUGH PATH",
-          "version": "openjdk 21.0.4",
-          "binary": "C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.4.7-hotspot\\bin\\java.exe"
-        },
-        "mvn": {
-          "operational_status": "NOT INSTALLED",
-          "path_status": "NOT INSTALLED",
-          "version": null,
-          "binary": null
-        },
-        "gradle": {
-          "operational_status": "NOT INSTALLED",
-          "path_status": "NOT INSTALLED",
-          "version": null,
-          "binary": null
-        }
-      }
+    "11_global_command_runs_new_cli": { "status": "PASS", "evidence": "where.exe ulvo points to E:\\Workspace\\Active\\ULVO\\bin\\ulvo.exe; exits code 0" },
+    "12_installed_acceptance_passed": { "status": "PASS", "evidence": "scripts/test-installed-pair-acceptance.ps1 passed all checks with exit code 0" },
+    "13_crossmodallab_preserved": {
+      "status": "PASS",
+      "python_executable": "E:\\Workspace\\Active\\ULVO\\vault\\environments\\python\\env_crossmodallab_260321b07610\\Scripts\\python.exe",
+      "python_version": "3.11.16",
+      "torch_version": "2.6.0+cu124",
+      "cuda_available": true,
+      "gpu_device": "NVIDIA GeForce RTX 2050",
+      "cuda_tensor_sum": 4096.0,
+      "unit_tests_passed": 358,
+      "unit_tests_failed": 0,
+      "duration_seconds": 69.824
     },
-    "Priority_3_Rust_Workspace_Regression": {
-      "title": "Complete Cargo Workspace Test Regression & Agent Transport TCP Fix",
-      "status": "IMPLEMENTED_AND_VERIFIED",
-      "root_cause_fixed": "Expanded poll_timeout clamp from 200ms to 1500ms in agent_process.rs",
-      "crates_tested": 8,
-      "tests_run": 251,
-      "tests_passed": 251,
-      "tests_failed": 0,
-      "offline_compilation": true
-    },
-    "Priority_4_VSCode_Persistent_Mode": {
-      "title": "Persistent VS Code Mode Switching Runtime Acceptance",
-      "status": "IMPLEMENTED_AND_VERIFIED",
-      "script": "scripts/verify_vscode_runtime_acceptance.py",
-      "evidence_json": "docs/audit/vscode_runtime_acceptance.json",
-      "lite_extensions_count": 0,
-      "full_extensions_count": 45,
-      "installed_extensions_preserved": 55,
-      "electron_single_instance_handled": true,
-      "shortcuts_mutated": false
-    },
-    "Priority_5_Storage_Reclaimability_Correction": {
-      "title": "Order-Independent Accounting & 8 Formal Storage Metrics",
-      "status": "IMPLEMENTED_AND_VERIFIED",
-      "script": "scripts/correct_ulvo_storage_accounting.py",
-      "evidence_json": "docs/audit/ULVO_STORAGE_ACCOUNTING_AUDIT.json",
-      "scanned_files": 468918,
-      "scanned_unique_inodes": 279148,
-      "eight_metrics_gib": {
-        "1_logical_length": 31.701,
-        "2_recursive_length": 73.551,
-        "3_unique_physical_allocation": 31.048,
-        "4_hardlink_shared_allocation": 12.909,
-        "5_physically_exclusive_allocation": 18.060,
-        "6_regenerable_storage": 22.588,
-        "7_verified_disposable_storage": 5.733,
-        "8_approved_reclaimable_storage": 0.000
-      }
-    }
+    "14_rollback_available_verified": { "status": "PASS", "evidence": "Backups created and verified; rollback script documented in DEPLOYMENT_AND_ROLLBACK.md" }
+  },
+  "performance_benchmarks_ms": {
+    "ulvo_default": { "cold": 36.04, "warm_median": 25.37, "exit_code": 0 },
+    "ulvo_help": { "cold": 23.30, "warm_median": 19.57, "exit_code": 0 },
+    "ulvo_version": { "cold": 21.22, "warm_median": 14.48, "exit_code": 0 },
+    "ulvo_status": { "cold": 31.38, "warm_median": 25.33, "exit_code": 0 },
+    "ulvo_ls": { "cold": 32.81, "warm_median": 23.11, "exit_code": 0 },
+    "ulvo_info": { "cold": 29.19, "warm_median": 28.26, "exit_code": 0 },
+    "ulvo_cache": { "cold": 6519.63, "warm_median": 2458.53, "exit_code": 0 },
+    "ulvo_logs": { "cold": 36.21, "warm_median": 29.55, "exit_code": 0 }
   }
 }
