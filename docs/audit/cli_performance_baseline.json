@@ -1,65 +1,65 @@
 {
   "ulvo (default)": {
-    "cold_ms": 2397.01,
-    "warm_median_ms": 29.11,
-    "warm_min_ms": 27.51,
-    "warm_max_ms": 35.72,
+    "cold_ms": 36.04,
+    "warm_median_ms": 25.37,
+    "warm_min_ms": 24.93,
+    "warm_max_ms": 26.8,
     "runs": 5,
     "exit_code": 0
   },
   "ulvo --help": {
-    "cold_ms": 34.37,
-    "warm_median_ms": 25.62,
-    "warm_min_ms": 24.05,
-    "warm_max_ms": 29.43,
+    "cold_ms": 23.3,
+    "warm_median_ms": 19.57,
+    "warm_min_ms": 16.92,
+    "warm_max_ms": 20.36,
     "runs": 5,
     "exit_code": 0
   },
   "ulvo --version": {
-    "cold_ms": 26.02,
-    "warm_median_ms": 16.85,
-    "warm_min_ms": 13.87,
-    "warm_max_ms": 17.31,
+    "cold_ms": 21.22,
+    "warm_median_ms": 14.48,
+    "warm_min_ms": 13.04,
+    "warm_max_ms": 17.45,
     "runs": 5,
     "exit_code": 0
   },
   "ulvo status": {
-    "cold_ms": 37.85,
-    "warm_median_ms": 29.63,
-    "warm_min_ms": 28.02,
-    "warm_max_ms": 31.8,
+    "cold_ms": 31.38,
+    "warm_median_ms": 25.33,
+    "warm_min_ms": 22.81,
+    "warm_max_ms": 47.58,
     "runs": 5,
     "exit_code": 0
   },
   "ulvo ls": {
-    "cold_ms": 49.99,
-    "warm_median_ms": 34.53,
-    "warm_min_ms": 30.38,
-    "warm_max_ms": 34.89,
+    "cold_ms": 32.81,
+    "warm_median_ms": 23.11,
+    "warm_min_ms": 22.54,
+    "warm_max_ms": 25.02,
     "runs": 5,
     "exit_code": 0
   },
   "ulvo info": {
-    "cold_ms": 40.6,
-    "warm_median_ms": 30.75,
-    "warm_min_ms": 28.7,
-    "warm_max_ms": 34.18,
+    "cold_ms": 29.19,
+    "warm_median_ms": 28.26,
+    "warm_min_ms": 27.79,
+    "warm_max_ms": 32.21,
     "runs": 5,
     "exit_code": 0
   },
   "ulvo cache": {
-    "cold_ms": 2497.9,
-    "warm_median_ms": 2453.31,
-    "warm_min_ms": 2441.79,
-    "warm_max_ms": 2528.48,
+    "cold_ms": 6519.63,
+    "warm_median_ms": 2458.53,
+    "warm_min_ms": 2398.67,
+    "warm_max_ms": 2507.04,
     "runs": 3,
     "exit_code": 0
   },
   "ulvo logs": {
-    "cold_ms": 35.7,
-    "warm_median_ms": 29.82,
-    "warm_min_ms": 28.71,
-    "warm_max_ms": 32.65,
+    "cold_ms": 36.21,
+    "warm_median_ms": 29.55,
+    "warm_min_ms": 27.46,
+    "warm_max_ms": 32.66,
     "runs": 5,
     "exit_code": 0
   }

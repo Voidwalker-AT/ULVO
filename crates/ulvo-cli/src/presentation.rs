@@ -65,6 +65,7 @@ impl Theme {
         wrap(&clean(text), self.width.saturating_sub(2).max(1)).into_iter()
             .map(|s| self.paint(&s, Tone::Heading, false)).collect::<Vec<_>>().join("\n")
     }
+    #[allow(dead_code)]
     pub fn divider(&self, len: usize) -> String {
         let sym = if self.unicode { "─" } else { "-" };
         let n = len.min(self.width);
@@ -114,7 +115,7 @@ impl Theme {
 
 // Conservative UTF-8 budgets avoid dependence on font-specific cell widths.
 // Extended graphemes stay intact, including combining marks and emoji sequences.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     for input in text.split('\n') {
         let mut row = String::new();
@@ -130,12 +131,13 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     if rows.is_empty() { rows.push(String::new()); }
     rows
 }
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars().flat_map(|c| if c.is_control() && c != '\n' { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect()
 }
 pub fn init(color: Color, no_color: bool, ascii: bool, json: bool) { let _ = THEME.set(Theme::detect(color,no_color,ascii,json)); }
-fn theme() -> &'static Theme { THEME.get_or_init(|| Theme::detect(Color::Auto,false,false,false)) }
+pub fn theme() -> &'static Theme { THEME.get_or_init(|| Theme::detect(Color::Auto,false,false,false)) }
 pub fn heading(text: impl Display) { println!("{}",theme().heading(&text.to_string())); }
+#[allow(dead_code)]
 pub fn divider(len: usize) { println!("{}",theme().paint(&theme().divider(len),Tone::Muted,false)); }
 #[allow(dead_code)]
 pub fn info(text: impl Display) { println!("{}",theme().paint(&wrap(&clean(&text.to_string()),theme().width).join("\n"),Tone::Info,false)); }

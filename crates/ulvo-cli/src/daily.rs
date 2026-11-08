@@ -66,6 +66,31 @@ fn resolve_current(cwd: &Path, registry: &ulvo_discovery::ProjectRegistry) -> Re
     Err("no registered project or valid ULVO connector above the current directory; use an explicit project path or review 'ulvo project onboard'".into())
 }
 
+fn print_field(t: &ui::Theme, label: &str, value: &str, col_width: usize) {
+    let clean_val = ui::clean(value);
+    let label_chars = label.chars().count();
+    let inline = t.width >= 45 && label_chars + 2 < col_width;
+    if inline {
+        let pad = col_width.saturating_sub(label_chars);
+        let indent = 2 + col_width;
+        let val_width = t.width.saturating_sub(indent).max(1);
+        let lines = ui::wrap(&clean_val, val_width);
+        println!("  {}{}{}", t.paint(label, ui::Tone::Heading, false), " ".repeat(pad), lines[0]);
+        for line in lines.iter().skip(1) {
+            println!("{}{line}", " ".repeat(indent));
+        }
+    } else {
+        let label_width = t.width.saturating_sub(2).max(1);
+        for l in ui::wrap(label, label_width) {
+            println!("  {}", t.paint(&l, ui::Tone::Heading, false));
+        }
+        let val_width = t.width.saturating_sub(4).max(1);
+        for v in ui::wrap(&clean_val, val_width) {
+            println!("    {v}");
+        }
+    }
+}
+
 pub fn status(vault: &Path, json: bool) -> Result<i32, String> {
     let reg = registry(vault)?;
     let current = resolve_current(&std::env::current_dir().map_err(|e| e.to_string())?, &reg);
@@ -75,29 +100,64 @@ pub fn status(vault: &Path, json: bool) -> Result<i32, String> {
             "registered_projects": reg.projects().len(), "vault_exists": vault.is_dir(),
             "current_project": current_path, "project_diagnostic": current.err()}));
     } else {
-        let current_display = current.as_ref().map(|p| ulvo_core::strip_unc_prefix(p).display().to_string()).unwrap_or_else(|_| "None resolved".into());
-        crate::ui::heading(format!("ULVO  v{}", env!("CARGO_PKG_VERSION")));
-        crate::ui::note("Universal Language & Virtual Environment Orchestrator");
-        crate::ui::divider(56);
-        crate::ui::line("");
-        crate::ui::heading("  SYSTEM");
-        crate::ui::field("Vault", vault.display());
-        crate::ui::field("Agent", "Not queried");
-        crate::ui::field("Projects", format!("{} registered", reg.projects().len()));
-        crate::ui::field("Project", current_display);
-        crate::ui::line("");
-        crate::ui::heading("  QUICK START");
-        for (command, description) in [
-            ("ulvo ls", "List projects"),
-            ("ulvo info", "Inspect current project"),
-            ("ulvo run -- ...", "Execute in an environment"),
-            ("ulvo cache", "Manage caches"),
-            ("ulvo doctor", "Diagnose ULVO"),
-        ] {
-            crate::ui::field(command, description);
+        let t = ui::theme();
+        let diamond = if t.unicode { "◆" } else { "*" };
+        let bullet = if t.unicode { "●" } else { "*" };
+        let arrow = if t.unicode { "›" } else { ">" };
+        let div_char = if t.unicode { "─" } else { "-" };
+
+        let current_display = current.as_ref()
+            .map(|p| ulvo_core::strip_unc_prefix(p).display().to_string())
+            .unwrap_or_else(|_| "None selected".into());
+
+        let vault_display = ulvo_core::strip_unc_prefix(vault).display().to_string();
+
+        let divider_len = 55.min(t.width.saturating_sub(2));
+        let divider_str = div_char.repeat(divider_len);
+
+        let title_left = format!("  {diamond} ULVO");
+        let version_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let title_chars = title_left.chars().count();
+        let target_col = 57.min(t.width);
+        if target_col > title_chars + version_tag.len() + 1 {
+            let pad = target_col - title_chars - version_tag.len();
+            let header_line = format!("{}{}{}", title_left, " ".repeat(pad), version_tag);
+            println!("{}", t.paint(&header_line, ui::Tone::Heading, false));
+        } else {
+            let header_line = format!("{} {}", title_left, version_tag);
+            for line in ui::wrap(&header_line, t.width.max(1)) {
+                println!("{}", t.paint(&line, ui::Tone::Heading, false));
+            }
         }
-        crate::ui::line("");
-        crate::ui::note("  Run 'ulvo --help' for all commands.");
+
+        let subtitle = "Universal Language & Virtual Environment Orchestrator";
+        for sub_line in ui::wrap(subtitle, t.width.saturating_sub(2).max(1)) {
+            println!("{}", t.paint(&format!("  {sub_line}"), ui::Tone::Muted, false));
+        }
+
+        println!("{}", t.paint(&format!("  {divider_str}"), ui::Tone::Muted, false));
+        println!();
+
+        println!("{}", t.paint("  WORKSPACE", ui::Tone::Heading, false));
+        print_field(t, &format!("{bullet} Vault"), &vault_display, 14);
+        print_field(t, &format!("{bullet} Project"), &current_display, 14);
+        print_field(t, &format!("{bullet} Agent"), "Not queried", 14);
+        print_field(t, &format!("{bullet} Status"), "No health check performed", 14);
+        println!();
+
+        println!("{}", t.paint("  QUICK START", ui::Tone::Heading, false));
+        print_field(t, &format!("{arrow} ulvo ls"), "Browse projects", 26);
+        print_field(t, &format!("{arrow} ulvo info"), "Inspect current project", 26);
+        print_field(t, &format!("{arrow} ulvo env"), "Environment status", 26);
+        print_field(t, &format!("{arrow} ulvo cache"), "Manage caches", 26);
+        print_field(t, &format!("{arrow} ulvo doctor"), "Run diagnostics", 26);
+        println!();
+
+        println!("{}", t.paint(&format!("  {divider_str}"), ui::Tone::Muted, false));
+        let footer = "Run ulvo --help for all commands.";
+        for foot_line in ui::wrap(footer, t.width.saturating_sub(2).max(1)) {
+            println!("{}", t.paint(&format!("  {foot_line}"), ui::Tone::Muted, false));
+        }
     }
     Ok(0)
 }
