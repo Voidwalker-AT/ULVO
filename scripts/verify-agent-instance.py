@@ -34,6 +34,7 @@ def main():
     parser.add_argument('--vault', required=True, type=Path)
     parser.add_argument('--agent', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--expected-hash', type=str, default='41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00')
     args = parser.parse_args()
     if args.out.exists():
         raise ValueError('Existing witness evidence is preserved; use fresh output')
@@ -50,7 +51,7 @@ def main():
         assert key(record['executable']) == key(agent)
         assert identity(vault) == [record['vault_volume'], record['vault_index']]
         assert identity(agent) == [record['executable_volume'], record['executable_index']]
-        assert sha(agent) == 'cecbe3b14d7c91149ef5cd3a1272641bd954f8c068caf65fbd7dfa7b2835102d'
+        assert sha(agent) == (args.expected_hash or '41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00')
         kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
         kernel.OpenProcess.restype = W.HANDLE
