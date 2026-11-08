@@ -122,9 +122,16 @@ $env:WT_SESSION = "4b87cf0d-4076-411a-8c9e-50367f0f63a0"
 ```
 **Finding:** Modern Unicode glyphs render correctly with high aesthetic clarity and zero visual defects.
 
-### 4.4 PowerShell 5.1 Pipeline Decoding Analysis
-When piped in PowerShell 5.1 (`ulvo.exe 2>&1 | Out-String`), PowerShell decodes bytes from external processes using `[Console]::OutputEncoding`.
-- In default PowerShell 5.1, `[Console]::OutputEncoding` is `IBM437`.
-- The UTF-8 sequence for `◆` is `0xE2 0x97 0x86`. Under IBM437, these bytes are read as characters `[915, 249, 229]`.
-- When `$OutputEncoding = [System.Text.Encoding]::UTF8`, PowerShell correctly decodes `◆` (`0x25C6`).
-- This confirms that the CLI generates valid UTF-8 sequences and that pipeline behavior in PowerShell 5.1 is an artifact of the shell's stream decoding rather than CLI glyph emission.
+### 4.5 PowerShell 7 (Core) Empirical Verification
+Tested using `pwsh.exe` (version 7.6.5):
+1. **Interactive / UTF-8 Session (`WT_SESSION` active, `OutputEncoding = UTF8`):**
+   - `ContainsEscape: True` (32 escapes)
+   - `ContainsUnicodeDiamond: True` (`◆` / `\u{25c6}`)
+   - `ContainsAsciiFallback: False`
+2. **Strict ASCII Mode (`--ascii --color=always`):**
+   - `ContainsEscape: True` (32 escapes)
+   - `ContainsUnicodeDiamond: False`
+   - `ContainsAsciiFallback: True` (`* ULVO`)
+3. **Default IBM437 Piped Stream:**
+   - Decodes UTF-8 `0xE2 0x97 0x86` as CP437 bytes `[915, 249, 229]`. `ContainsAsciiFallback: False`, confirming that UTF-8 bytes were emitted by the binary.
+   - Parity with PowerShell 5.1 is complete.

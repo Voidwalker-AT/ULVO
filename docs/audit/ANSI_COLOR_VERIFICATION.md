@@ -64,7 +64,17 @@ $escJson = [regex]::Matches($jsonOut, "\e\[[0-9;]*[a-zA-Z]").Count
 ```
 **Finding:** When `--json` is supplied, ANSI escape sequences are completely disabled. JSON output is guaranteed to remain 100% clean ASCII JSON.
 
-### 3.3 Semantic Color Tones
+### 3.4 PowerShell 7 (Core) Empirical Verification
+Tested using `C:\Users\hp\scoop\apps\pwsh\current\pwsh.exe` (PowerShell 7.6.5):
+- **`--color=always`:** Emits 32 ANSI escape sequences.
+- **`--no-color`:** Strictly 0 ANSI escape sequences.
+- **`NO_COLOR=1` with `--color=always`:** Strictly 0 ANSI escape sequences.
+- **`--json --color=always`:** Strictly 0 ANSI escape sequences.
+Both PowerShell 5.1 and PowerShell 7 exhibit 100% parity in escape suppression and precedence handling.
+
+---
+
+## 4. Semantic Color Tones
 The presentation layer implements 6 semantic color tones mapping directly to standard ANSI SGR codes:
 - **Heading / Primary:** `\x1b[36m` (Cyan) — Used for headers, section titles, and field names.
 - **Success:** `\x1b[32m` (Green) — Used for verified checks, completed actions, and online states.
