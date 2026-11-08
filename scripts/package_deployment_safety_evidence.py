@@ -60,6 +60,7 @@ def main():
     reports_dir = STAGING_DIR / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     reports = [
+        "DEPLOYMENT_TRANSACTION_CORRECTION.md",
         "DEPLOYMENT_SAFETY_CORRECTION.md",
         "DEPLOYMENT_READINESS.md",
         "FINAL_REPORT.md",
