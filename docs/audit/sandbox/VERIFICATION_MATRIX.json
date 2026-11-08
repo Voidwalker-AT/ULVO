@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "milestone": "ULVO_SANDBOX_CLI_PRESENTATION_QUALIFICATION",
+  "qualification_verdict": "QUALIFIED_FOR_OPERATOR_APPROVAL",
+  "overall_passed": true,
+  "execution_timestamp_utc": "2026-11-08T13:30:00Z",
+  "environment": {
+    "os": "Microsoft Windows 10/11 Enterprise x64",
+    "git_head_commit": "fdc288dc1e16f393e1577ff43d574e4c965c490a",
+    "git_branch": "codex/powershell-terminal-rendering-ansi-unicode",
+    "git_working_tree_clean": true,
+    "shells": {
+      "powershell_51": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "powershell_7": "C:\\Users\\hp\\scoop\\apps\\pwsh\\current\\pwsh.exe"
+    },
+    "terminal_hosts": [
+      "ConsoleHost (conhost.exe)",
+      "Windows Terminal (wt.exe - C:\\Users\\hp\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe)"
+    ],
+    "workspace_root": "E:\\Workspace\\Active\\ULVO",
+    "sandbox_root": "E:\\Workspace\\Active\\ULVO\\target\\sandbox-cli-acceptance-20261108"
+  },
+  "cryptographic_identities": {
+    "candidate_binary": {
+      "path": "target\\release\\ulvo.exe",
+      "expected_sha256": "310153fc86a31a8bc5d997b37bb9ff34c56ed0da9e1bb8dfdbebf18f4636a4e4",
+      "observed_sha256": "310153fc86a31a8bc5d997b37bb9ff34c56ed0da9e1bb8dfdbebf18f4636a4e4",
+      "status": "QUALIFIED_UNTOUCHED"
+    },
+    "live_installed_cli": {
+      "path": "bin\\ulvo.exe",
+      "expected_sha256": "ae113bb2c1876e066f1bf97e9591296435f1aa529cfc3517b3f4a18f6b9c819b",
+      "observed_sha256": "ae113bb2c1876e066f1bf97e9591296435f1aa529cfc3517b3f4a18f6b9c819b",
+      "status": "ORIGINAL_UNTOUCHED"
+    },
+    "live_installed_agent": {
+      "path": "bin\\ulvo-agent.exe",
+      "expected_sha256": "41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00",
+      "observed_sha256": "41154819ab79ded350bc9aae93bf761001262efaf623614a25ee29a87fe88f00",
+      "status": "COMPATIBLE_UNTOUCHED"
+    },
+    "workstation_vault_cli": {
+      "path": "vault\\bin\\ulvo.exe",
+      "expected_sha256": "aaec8149121809b329fce0249e1a9bba4e479496c6ba4f3f22d9f802769c7d2d",
+      "observed_sha256": "aaec8149121809b329fce0249e1a9bba4e479496c6ba4f3f22d9f802769c7d2d",
+      "status": "INDEPENDENT_UNTOUCHED"
+    },
+    "live_production_journal": {
+      "path": "docs\\audit\\deployment_journal_cli_presentation_20261108.json",
+      "transaction_id": "tx_20261108_f0caffd7",
+      "stage": "PLANNED",
+      "status": "READY_FOR_OPERATOR_APPROVAL",
+      "preserved_untouched": true
+    }
+  },
+  "acceptance_criteria_results": {
+    "AC-01_16_Core_Commands_Execution": {
+      "evaluated_by": "Application Tester subagent (055e726e)",
+      "total_tested": 32,
+      "passed": 32,
+      "exit_codes": "100% 0",
+      "verdict": "PASS"
+    },
+    "AC-02_ANSI_Escape_Hygiene": {
+      "color_always_escapes": 32,
+      "no_color_escapes": 0,
+      "no_color_env_escapes": 0,
+      "json_escapes": 0,
+      "verdict": "PASS"
+    },
+    "AC-03_Column_Wrapping": {
+      "evaluated_widths": [60, 80, 100, 120],
+      "evaluated_targets": ["dashboard", "help"],
+      "lines_exceeding_buffer": 0,
+      "verdict": "PASS"
+    },
+    "AC-04_NO_COLOR_Precedence": {
+      "condition": "$env:NO_COLOR='1' with --color=always",
+      "observed_escapes": 0,
+      "precedence_respected": true,
+      "verdict": "PASS"
+    },
+    "AC-05_JSON_Purity_And_Schema": {
+      "tested_endpoints": ["ulvo --json", "agent status --json", "ls --json", "info --json", "env --json", "cache --json"],
+      "all_valid_json": true,
+      "zero_ansi_escapes": true,
+      "verdict": "PASS"
+    },
+    "AC-06_Multi_Terminal_Testing": {
+      "tested_environments": [
+        "PowerShell 5.1 in conhost.exe",
+        "PowerShell 7 in conhost.exe",
+        "PowerShell 7 in Windows Terminal (wt.exe)"
+      ],
+      "rendering_parity": true,
+      "verdict": "PASS"
+    },
+    "AC-07_Native_Screenshots_Captured": {
+      "total_captured": 10,
+      "capturing_method": "Native Windows .NET System.Drawing.Graphics::CopyFromScreen + Win32 OpenInputDesktop",
+      "provenance_recorded": true,
+      "manifest_path": "docs/audit/sandbox/SCREENSHOT_MANIFEST.json",
+      "verdict": "PASS"
+    },
+    "AC-08_Performance_Latency": {
+      "cold_startup_avg_ms": 19.0,
+      "warm_startup_avg_ms": 15.8,
+      "dashboard_avg_ms": 17.2,
+      "help_avg_ms": 16.2,
+      "max_latency_ms": 38.0,
+      "sub_20ms_threshold_met": true,
+      "verdict": "PASS"
+    },
+    "AC-09_Negative_Controls_Verification": {
+      "total_controls": 4,
+      "passed_controls": 4,
+      "tests": [
+        "NC-01-RECOVER_ON_ACCEPTED",
+        "NC-02-ROLLBACK_ON_PLANNED",
+        "NC-03-TAMPERED_STAGING_REJECTED",
+        "NC-04-RECOVER_TAMPERED_STAGING_PRESERVED"
+      ],
+      "verdict": "PASS"
+    },
+    "AC-10_Rollback_And_Idempotency": {
+      "pilot_auto_rollback_tested": true,
+      "intentional_rollback_tested": true,
+      "repeated_rollback_idempotent": true,
+      "target_hash_restored_to_original": true,
+      "candidate_artifact_preserved": true,
+      "verdict": "PASS"
+    }
+  },
+  "subagent_assessments": {
+    "application_tester": {
+      "subagent_id": "055e726e-3646-4ea8-9aca-bba459874e14",
+      "role": "Application Tester",
+      "verdict": "VERIFIED",
+      "logs_generated": 113,
+      "log_directory": "target/sandbox-cli-acceptance-20261108/evidence/logs/"
+    }
+  }
+}

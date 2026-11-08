@@ -1,0 +1,37 @@
+{
+  "results": [
+    {
+      "TestId": "NC-01-RECOVER_ON_ACCEPTED",
+      "Description": "Verify -Recover refuses to run against an ACCEPTED transaction",
+      "ExitCode": 1,
+      "OutputSnippet": "\u001b[31;1mException: \u001b[0mE:\\Workspace\\Active\\ULVO\\scripts\\deploy_ulvo_cli_safe.ps1:1519\u001b[0m\r\n\u001b[31;1m\u001b[0m\u001b[36;1mLine |\u001b[0m\r\n\u001b[31;1m\u001b[0m\u001b[36;1m\u001b[36;1m1519 | \u001b[0m             \u001b[36;1mthrow \"Recovery abort: T",
+      "Passed": true
+    },
+    {
+      "TestId": "NC-02-ROLLBACK_ON_PLANNED",
+      "Description": "Verify -Rollback refuses to run against a PLANNED (non-accepted) transaction",
+      "ExitCode": 1,
+      "OutputSnippet": "\u001b[31;1mException: \u001b[0mE:\\Workspace\\Active\\ULVO\\scripts\\deploy_ulvo_cli_safe.ps1:1411\u001b[0m\r\n\u001b[31;1m\u001b[0m\u001b[36;1mLine |\u001b[0m\r\n\u001b[31;1m\u001b[0m\u001b[36;1m\u001b[36;1m1411 | \u001b[0m             \u001b[36;1mthrow \"Rollback abort: T",
+      "Passed": true
+    },
+    {
+      "TestId": "NC-03-TAMPERED_STAGING_REJECTED",
+      "Description": "Verify -Apply detects and rejects tampered staging file",
+      "ExitCode": 1,
+      "OutputSnippet": "\u001b[31;1mException: \u001b[0mE:\\Workspace\\Active\\ULVO\\scripts\\deploy_ulvo_cli_safe.ps1:1190\u001b[0m\r\n\u001b[31;1m\u001b[0m\u001b[36;1mLine |\u001b[0m\r\n\u001b[31;1m\u001b[0m\u001b[36;1m\u001b[36;1m1190 | \u001b[0m             \u001b[36;1mthrow \"Apply aborted: Jo",
+      "Passed": true
+    },
+    {
+      "TestId": "NC-04-RECOVER_TAMPERED_STAGING_PRESERVED",
+      "Description": "Verify -Recover refuses to silently delete unexpected or tampered staging file",
+      "ExitCode": 1,
+      "OutputSnippet": "\u001b[31;1mException: \u001b[0mE:\\Workspace\\Active\\ULVO\\scripts\\deploy_ulvo_cli_safe.ps1:1675\u001b[0m\r\n\u001b[31;1m\u001b[0m\u001b[36;1mLine |\u001b[0m\r\n\u001b[31;1m\u001b[0m\u001b[36;1m\u001b[36;1m1675 | \u001b[0m …             \u001b[36;1mthrow \"CRITICAL RECOVE",
+      "Passed": true
+    }
+  ],
+  "schema_version": 1,
+  "timestamp_utc": "2026-11-08T13:29:20.4769142Z",
+  "total_negative_controls": 4,
+  "passed_negative_controls": 4,
+  "all_passed": true
+}
