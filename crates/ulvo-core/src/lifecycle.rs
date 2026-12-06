@@ -113,6 +113,18 @@ pub struct EnvironmentSpecification {
     pub dependency_manifests: Vec<DependencyManifestFingerprint>,
     pub platform: String,
     pub architecture: String,
+    #[serde(default)]
+    pub abi: Option<String>,
+    #[serde(default)]
+    pub build_variant: Option<String>,
+    #[serde(default)]
+    pub extras: Vec<String>,
+    #[serde(default)]
+    pub dependency_groups: Vec<String>,
+    #[serde(default)]
+    pub install_project: bool,
+    #[serde(default)]
+    pub portable_spec_hash: String,
 }
 
 pub const EPHEMERAL_OWNERSHIP_SENTINEL: &str = "ulvo-managed-ephemeral-environment-v1";
@@ -367,6 +379,105 @@ pub struct RunExecutionResult {
     pub residual_environment_path: Option<String>,
     pub active_lease_state: EnvironmentLifecycleState,
     pub physical_storage_delta_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_spec_hash: Option<String>,
+}
+
+pub const NATIVE_EXECUTION_RECEIPT_SCHEMA: &str = "ulvo.execution_receipt.v1";
+pub const PORTABLE_RESOURCE_MAP_SCHEMA: &str = "ulvo.resource_map.v1";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SessionStatus {
+    Active,
+    Closed,
+    FailedReclamation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub schema_version: u32,
+    pub session_id: String,
+    pub instance_id: String,
+    pub project_root: String,
+    pub project_name: String,
+    pub spec_hash: String,
+    pub portable_spec_hash: String,
+    pub runtime_executable: String,
+    pub materialized_path: String,
+    pub scratch_root: String,
+    pub owner_pid: u32,
+    pub owner_pid_creation_time: Option<u64>,
+    pub created_at_unix: u64,
+    pub updated_at_unix: u64,
+    pub status: SessionStatus,
+    pub command_count: u64,
+    pub materialization_ms: u64,
+    #[serde(default)]
+    pub resolved_resources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionCloseReport {
+    pub schema_version: u32,
+    pub session_id: String,
+    pub instance_id: String,
+    pub materialized_path: String,
+    pub cleanup_verdict: CleanupVerdict,
+    pub cleanup_ms: u64,
+    pub retained_instances: Vec<String>,
+    pub retention_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortableResourceMap {
+    pub schema_version: String,
+    pub portable_spec_hash: String,
+    pub ecosystem: String,
+    pub runtime_constraint: String,
+    pub package_manager: String,
+    pub platform: String,
+    pub architecture: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_variant: Option<String>,
+    #[serde(default)]
+    pub extras: Vec<String>,
+    #[serde(default)]
+    pub dependency_groups: Vec<String>,
+    #[serde(default)]
+    pub install_project: bool,
+    pub manifest_hash: String,
+    pub dependency_manifests: Vec<DependencyManifestFingerprint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeExecutionReceipt {
+    pub schema_version: String,
+    pub session_id: String,
+    pub instance_id: String,
+    pub project_id: String,
+    pub spec_hash: String,
+    pub portable_spec_hash: String,
+    pub resolved_resources: Vec<String>,
+    pub materialized_path: String,
+    pub runtime_executable: String,
+    pub native_exit_code: i32,
+    pub duration_ms: u64,
+    pub materialization_ms: u64,
+    pub execution_ms: u64,
+    pub cleanup_ms: u64,
+    pub timed_out: bool,
+    pub lease_state: EnvironmentLifecycleState,
+    pub cleanup_verdict: CleanupVerdict,
+    pub retained_resources: Vec<String>,
+    pub retained_instances: Vec<String>,
+    pub retention_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

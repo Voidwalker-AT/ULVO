@@ -9,6 +9,7 @@ pub struct VaultPaths {
     pub runtimes_dir: PathBuf,
     pub packages_dir: PathBuf,
     pub environments_dir: PathBuf,
+    pub scratch_sessions_dir: PathBuf,
     pub uv_cache_dir: PathBuf,
     pub shared_packages_dir: PathBuf,
 }
@@ -18,6 +19,12 @@ impl VaultPaths {
         let runtimes_dir = vault_root.join("runtimes").join("python");
         let packages_dir = vault_root.join("packages").join("python");
         let environments_dir = vault_root.join("environments").join("python");
+        let scratch_sessions_dir = std::env::var("ULVO_SCRATCH_ROOT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| vault_root.join("scratch").join("sessions"));
         let uv_cache_dir = packages_dir.join("uv-cache");
         let shared_packages_dir = packages_dir.join("shared");
 
@@ -26,6 +33,7 @@ impl VaultPaths {
             runtimes_dir,
             packages_dir,
             environments_dir,
+            scratch_sessions_dir,
             uv_cache_dir,
             shared_packages_dir,
         }
@@ -34,7 +42,7 @@ impl VaultPaths {
     pub fn ensure_dirs(&self) -> Result<(), std::io::Error> {
         std::fs::create_dir_all(&self.runtimes_dir)?;
         std::fs::create_dir_all(&self.packages_dir)?;
-        std::fs::create_dir_all(&self.environments_dir)?;
+        std::fs::create_dir_all(&self.scratch_sessions_dir)?;
         std::fs::create_dir_all(&self.uv_cache_dir)?;
         std::fs::create_dir_all(&self.shared_packages_dir)?;
         Ok(())
@@ -172,6 +180,37 @@ impl UvManager {
             }
         }
 
+        Ok(())
+    }
+
+    pub fn install_local_project(
+        &self,
+        env_path: &Path,
+        project_root: &Path,
+        editable: bool,
+    ) -> Result<(), String> {
+        let env_python = get_env_python(env_path);
+        if !env_python.is_file() {
+            return Err(format!("environment python not found at {}", env_python.display()));
+        }
+        let mut cmd = Command::new(&self.uv_executable);
+        cmd.arg("pip").arg("install");
+        if editable {
+            cmd.arg("-e");
+        }
+        cmd.arg(project_root)
+            .arg("--python")
+            .arg(&env_python)
+            .arg("--cache-dir")
+            .arg(&self.paths.uv_cache_dir)
+            .arg("--no-deps");
+        cmd.env("UV_CACHE_DIR", &self.paths.uv_cache_dir);
+        cmd.env("UV_PYTHON_INSTALL_DIR", &self.paths.runtimes_dir);
+        let out = cmd.output().map_err(|e| format!("failed to execute uv pip install project: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("uv pip install local project failed: {err}"));
+        }
         Ok(())
     }
 

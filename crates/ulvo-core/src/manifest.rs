@@ -44,6 +44,16 @@ pub struct PythonManifestConfig {
     pub lockfile: Option<String>,
     #[serde(default)]
     pub requirements: Vec<String>,
+    #[serde(default)]
+    pub extras: Vec<String>,
+    #[serde(default)]
+    pub dependency_groups: Vec<String>,
+    #[serde(default)]
+    pub install_project: Option<bool>,
+    #[serde(default)]
+    pub build_variant: Option<String>,
+    #[serde(default)]
+    pub abi: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

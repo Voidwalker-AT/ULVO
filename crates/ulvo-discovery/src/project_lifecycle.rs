@@ -175,6 +175,38 @@ impl ProjectOrchestrator {
 
         dep_fingerprints.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
+        let (abi, build_variant, mut extras, mut dependency_groups, install_project) = match manifest.python.as_ref() {
+            Some(py) => (
+                py.abi.clone(),
+                py.build_variant.clone(),
+                py.extras.clone(),
+                py.dependency_groups.clone(),
+                py.install_project.unwrap_or(false),
+            ),
+            None => (None, None, Vec::new(), Vec::new(), false),
+        };
+        extras.sort();
+        extras.dedup();
+        dependency_groups.sort();
+        dependency_groups.dedup();
+
+        // Portable specification hash strictly excludes machine-local absolute paths
+        let portable_payload = serde_json::json!({
+            "runtime_ecosystem": "python",
+            "runtime_constraint": &py_req,
+            "package_manager": "uv",
+            "manifest_hash": &manifest_hash,
+            "dependency_manifests": &dep_fingerprints,
+            "platform": std::env::consts::OS,
+            "architecture": std::env::consts::ARCH,
+            "abi": &abi,
+            "build_variant": &build_variant,
+            "extras": &extras,
+            "dependency_groups": &dependency_groups,
+            "install_project": install_project,
+        });
+        let portable_spec_hash = sha256_hex(portable_payload.to_string().as_bytes());
+
         let spec = EnvironmentSpecification {
             project_canonical_path: project_root.canonicalize().unwrap_or_else(|_| project_root.to_path_buf()).to_string_lossy().into_owned(),
             runtime_ecosystem: "python".to_string(),
@@ -187,6 +219,12 @@ impl ProjectOrchestrator {
             dependency_manifests: dep_fingerprints,
             platform: std::env::consts::OS.to_string(),
             architecture: std::env::consts::ARCH.to_string(),
+            abi,
+            build_variant,
+            extras,
+            dependency_groups,
+            install_project,
+            portable_spec_hash,
         };
 
         let spec_json = serde_json::to_string(&spec).map_err(|e| e.to_string())?;
@@ -798,7 +836,649 @@ impl ProjectOrchestrator {
             residual_environment_path: residual_env,
             active_lease_state: active_state,
             physical_storage_delta_bytes: volume_free_delta,
+            session_id: None,
+            instance_id: None,
+            portable_spec_hash: None,
         })
+    }
+
+    fn validate_session_id(session_id: &str) -> Result<(), String> {
+        if session_id.is_empty()
+            || session_id.len() > 128
+            || session_id.contains("..")
+            || session_id.contains('/')
+            || session_id.contains('\\')
+            || session_id.contains(':')
+            || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!("invalid session_id: '{session_id}'"));
+        }
+        Ok(())
+    }
+
+    fn generate_session_id(portable_spec_hash: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let ts = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let short_hash = &portable_spec_hash[..8.min(portable_spec_hash.len())];
+        format!("sess_{ts}_{pid}_{seq}_{short_hash}")
+    }
+
+    fn resolve_runtime_for_manifest(&self, manifest: &ProjectManifest) -> Result<String, String> {
+        let py_req = manifest.runtimes.get("python")
+            .cloned()
+            .unwrap_or_else(|| ">=3.8".to_string());
+        let vault_managed_py = self.uv.vault_paths().runtimes_dir.join("cpython-3.11-windows-x86_64-none").join("python.exe");
+        let vault_managed_py_full = self.uv.vault_paths().runtimes_dir.join("cpython-3.11.16-windows-x86_64-none").join("python.exe");
+        if (py_req == ">=3.8" || py_req == ">=3.11" || py_req == "3.11" || py_req == "3.11.16") && vault_managed_py.is_file() {
+            Ok(vault_managed_py.to_string_lossy().into_owned())
+        } else if (py_req == ">=3.8" || py_req == ">=3.11" || py_req == "3.11" || py_req == "3.11.16") && vault_managed_py_full.is_file() {
+            Ok(vault_managed_py_full.to_string_lossy().into_owned())
+        } else {
+            self.uv.resolve_python_runtime(&py_req)
+        }
+    }
+
+    pub fn write_portable_resource_map(
+        &self,
+        project_root: &Path,
+        spec: &EnvironmentSpecification,
+    ) -> Result<PathBuf, String> {
+        let ulvo_dir = project_root.join(".ulvo");
+        if !ulvo_dir.is_dir() {
+            return Err(format!("project .ulvo directory does not exist at {}", ulvo_dir.display()));
+        }
+        let map = PortableResourceMap {
+            schema_version: PORTABLE_RESOURCE_MAP_SCHEMA.to_string(),
+            portable_spec_hash: spec.portable_spec_hash.clone(),
+            ecosystem: spec.runtime_ecosystem.clone(),
+            runtime_constraint: spec.runtime_constraint.clone(),
+            package_manager: spec.package_manager.clone(),
+            platform: spec.platform.clone(),
+            architecture: spec.architecture.clone(),
+            abi: spec.abi.clone(),
+            build_variant: spec.build_variant.clone(),
+            extras: spec.extras.clone(),
+            dependency_groups: spec.dependency_groups.clone(),
+            install_project: spec.install_project,
+            manifest_hash: spec.manifest_hash.clone(),
+            dependency_manifests: spec.dependency_manifests.clone(),
+        };
+        let out_path = ulvo_dir.join("resource-map.json");
+        let json_bytes = serde_json::to_string_pretty(&map)
+            .map_err(|e| format!("failed to serialize portable resource map: {e}"))?;
+        ulvo_adapters::write_atomic(&out_path, json_bytes.as_bytes())?;
+        Ok(out_path)
+    }
+
+    pub fn session_start(
+        &self,
+        path: &Path,
+        explicit_session_id: Option<&str>,
+    ) -> Result<SessionRecord, String> {
+        let mat_start = std::time::Instant::now();
+        let root = self.resolve_project_root(path)?;
+        self.enforce_connector_contract(&root)?;
+        let manifest = self.load_manifest(&root)?;
+        let resolved_py = self.resolve_runtime_for_manifest(&manifest)?;
+        let (spec, spec_hash) = self.compute_specification(&root, &manifest, &resolved_py)?;
+
+        // Update project-native portable resource map (best-effort if read-only)
+        let _ = self.write_portable_resource_map(&root, &spec);
+
+        let session_id = match explicit_session_id {
+            Some(sid) => {
+                Self::validate_session_id(sid)?;
+                sid.to_string()
+            }
+            None => Self::generate_session_id(&spec.portable_spec_hash),
+        };
+        let scratch_root = self.uv.vault_paths().scratch_sessions_dir.clone();
+        std::fs::create_dir_all(&scratch_root)
+            .map_err(|e| format!("failed to create scratch sessions root: {e}"))?;
+        let session_dir = scratch_root.join(&session_id);
+        if session_dir.exists() {
+            return Err(format!("session '{session_id}' already exists"));
+        }
+        let env_path = session_dir.join("env");
+        let instance_id = format!("inst_{session_id}");
+
+        let mut req_files = Vec::new();
+        if let Some(ref py_cfg) = manifest.python {
+            for r in &py_cfg.requirements {
+                let p = root.join(r);
+                if p.is_file() && !req_files.contains(&p) {
+                    req_files.push(p);
+                }
+            }
+        }
+        if let Some(ref pm) = manifest.package_manager {
+            for r in &pm.requirements {
+                let p = root.join(r);
+                if p.is_file() && !req_files.contains(&p) {
+                    req_files.push(p);
+                }
+            }
+        }
+        if req_files.is_empty() && root.join("requirements.txt").is_file() {
+            req_files.push(root.join("requirements.txt"));
+        }
+
+        let materialize_res = (|| -> Result<SessionRecord, String> {
+            std::fs::create_dir_all(&session_dir)
+                .map_err(|e| format!("failed to create session dir: {e}"))?;
+            self.uv.materialize_environment(&env_path, Some(&resolved_py))?;
+
+            if let Some(ref gpu_cfg) = manifest.gpu {
+                if gpu_cfg.required.unwrap_or(false) {
+                    let free_bytes = ulvo_adapters::get_disk_free_bytes(&self.vault_root).unwrap_or(0);
+                    let safety_reserve = 524_288_000;
+                    if free_bytes < safety_reserve + 104_857_600 {
+                        return Err(format!(
+                            "BLOCKED_CAPACITY: Insufficient free space on vault volume ({free_bytes} bytes free)"
+                        ));
+                    }
+                    self.link_shared_packages(&env_path, &root)?;
+                }
+            }
+
+            if !req_files.is_empty() {
+                self.uv.install_requirements(&env_path, &req_files)?;
+            }
+
+            if spec.install_project && root.join("pyproject.toml").is_file() {
+                self.uv.install_local_project(&env_path, &root, false)?;
+            }
+
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let my_pid = std::process::id();
+            let my_creation = ulvo_adapters::get_process_creation_time(my_pid);
+            let canonical_project = root
+                .canonicalize()
+                .unwrap_or_else(|_| root.to_path_buf())
+                .to_string_lossy()
+                .into_owned();
+            let canonical_scratch = scratch_root
+                .canonicalize()
+                .unwrap_or_else(|_| scratch_root.clone())
+                .to_string_lossy()
+                .into_owned();
+
+            let ownership = EnvironmentOwnershipRecord::new(
+                instance_id.clone(),
+                canonical_project.clone(),
+                canonical_scratch.clone(),
+                spec_hash.clone(),
+                my_pid,
+                now,
+            );
+            ulvo_adapters::write_atomic(
+                &env_path.join(".ulvo_ownership.json"),
+                serde_json::to_string_pretty(&ownership).map_err(|e| e.to_string())?.as_bytes(),
+            )?;
+            ulvo_adapters::write_atomic(
+                &env_path.join(".ulvo_spec.json"),
+                serde_json::to_string_pretty(&spec).map_err(|e| e.to_string())?.as_bytes(),
+            )?;
+            let lease = EnvironmentLease {
+                lease_id: format!("lease_{session_id}"),
+                environment_id: instance_id.clone(),
+                project_path: canonical_project.clone(),
+                environment_path: env_path.to_string_lossy().into_owned(),
+                state: EnvironmentLifecycleState::Ready,
+                active_pids: Vec::new(),
+                leased_processes: Vec::new(),
+                created_at_unix: now,
+                updated_at_unix: now,
+                lease_timeout_seconds: 300,
+                owner_token: format!("session_{session_id}"),
+                python_version: Some(resolved_py.clone()),
+                specification_hash: Some(spec_hash.clone()),
+            };
+            ulvo_adapters::write_atomic(
+                &env_path.join(".ulvo_lease.json"),
+                serde_json::to_string_pretty(&lease).map_err(|e| e.to_string())?.as_bytes(),
+            )?;
+
+            let mut resolved_resources = vec![
+                format!("runtime:python:{}", strip_unc_prefix(Path::new(&resolved_py)).display()),
+                format!("cache:uv:{}", strip_unc_prefix(&self.uv.vault_paths().uv_cache_dir).display()),
+            ];
+            if let Some(ref variant) = spec.build_variant {
+                resolved_resources.push(format!("variant:{variant}"));
+            }
+
+            let record = SessionRecord {
+                schema_version: 1,
+                session_id: session_id.clone(),
+                instance_id: instance_id.clone(),
+                project_root: canonical_project,
+                project_name: manifest.project_name().map(str::to_string).unwrap_or_else(|| {
+                    root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".to_string())
+                }),
+                spec_hash,
+                portable_spec_hash: spec.portable_spec_hash.clone(),
+                runtime_executable: strip_unc_prefix(Path::new(&resolved_py)).to_string_lossy().into_owned(),
+                materialized_path: strip_unc_prefix(&env_path).to_string_lossy().into_owned(),
+                scratch_root: strip_unc_prefix(&scratch_root).to_string_lossy().into_owned(),
+                owner_pid: my_pid,
+                owner_pid_creation_time: my_creation,
+                created_at_unix: now,
+                updated_at_unix: now,
+                status: SessionStatus::Active,
+                command_count: 0,
+                materialization_ms: mat_start.elapsed().as_millis() as u64,
+                resolved_resources,
+            };
+            ulvo_adapters::write_atomic(
+                &session_dir.join(".ulvo_session.json"),
+                serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?.as_bytes(),
+            )?;
+            Ok(record)
+        })();
+
+        if let Err(e) = materialize_res {
+            let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
+            return Err(e);
+        }
+        materialize_res
+    }
+
+    pub fn session_exec(
+        &self,
+        session_id: &str,
+        command_args: &[String],
+        receipt_file: Option<&Path>,
+    ) -> Result<NativeExecutionReceipt, String> {
+        let total_start = std::time::Instant::now();
+        Self::validate_session_id(session_id)?;
+        let scratch_root = self.uv.vault_paths().scratch_sessions_dir.clone();
+        let session_dir = scratch_root.join(session_id);
+        if ulvo_adapters::is_reparse_point(&session_dir) {
+            return Err(format!("BLOCKED: session directory '{}' is a reparse point/junction", session_dir.display()));
+        }
+        let session_meta_path = session_dir.join(".ulvo_session.json");
+        if !session_meta_path.is_file() {
+            return Err(format!("session '{session_id}' not found"));
+        }
+        let mut record: SessionRecord = serde_json::from_str(
+            &std::fs::read_to_string(&session_meta_path).map_err(|e| format!("failed to read session metadata: {e}"))?
+        ).map_err(|e| format!("corrupted session metadata for '{session_id}': {e}"))?;
+        if record.status != SessionStatus::Active {
+            return Err(format!("session '{session_id}' is not active (status={:?})", record.status));
+        }
+
+        let env_path = session_dir.join("env");
+        let root = PathBuf::from(&record.project_root);
+        let lock_file = env_path.join(".ulvo_lease.lock");
+        let my_pid = std::process::id();
+        let my_creation = ulvo_adapters::get_process_creation_time(my_pid);
+
+        // Acquire command lease
+        {
+            let _lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_file, 15000)?;
+            let mut lease = self.read_or_create_lease(&env_path, &root);
+            self.clean_dead_processes(&mut lease);
+            if !lease.active_pids.contains(&my_pid) {
+                lease.active_pids.push(my_pid);
+            }
+            if !lease.leased_processes.iter().any(|p| p.pid == my_pid) {
+                lease.leased_processes.push(LeasedProcess {
+                    pid: my_pid,
+                    process_creation_time: my_creation,
+                    owner_token: format!("session_exec_pid_{my_pid}"),
+                    registered_at_unix: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),
+                });
+            }
+            lease.state = EnvironmentLifecycleState::Executing;
+            lease.updated_at_unix = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+            self.write_lease(&env_path, &lease)?;
+        }
+
+        let exec_start = std::time::Instant::now();
+        let env_path_clone = env_path.clone();
+        let lock_file_clone = lock_file.clone();
+        let root_clone = root.clone();
+        let exec_res = self.uv.execute_in_environment_with_callback(&env_path, &root, command_args, |child_pid| {
+            let child_creation = ulvo_adapters::get_process_creation_time(child_pid);
+            let _lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_file_clone, 5000)
+                .map_err(|e| format!("failed to acquire session lease lock: {e}"))?;
+            let mut lease = self.read_or_create_lease(&env_path_clone, &root_clone);
+            if !lease.active_pids.contains(&child_pid) {
+                lease.active_pids.push(child_pid);
+            }
+            if !lease.leased_processes.iter().any(|p| p.pid == child_pid) {
+                lease.leased_processes.push(LeasedProcess {
+                    pid: child_pid,
+                    process_creation_time: child_creation,
+                    owner_token: format!("session_child_{child_pid}"),
+                    registered_at_unix: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),
+                });
+            }
+            self.write_lease(&env_path_clone, &lease)?;
+            Ok(())
+        });
+        let execution_ms = exec_start.elapsed().as_millis() as u64;
+
+        // Release command lease while keeping session Active
+        let lease_state = {
+            let _lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_file, 15000)?;
+            let mut lease = self.read_or_create_lease(&env_path, &root);
+            lease.active_pids.retain(|&p| p != my_pid);
+            lease.leased_processes.retain(|p| p.pid != my_pid);
+            self.clean_dead_processes(&mut lease);
+            lease.state = if lease.leased_processes.is_empty() && lease.active_pids.is_empty() {
+                EnvironmentLifecycleState::Ready
+            } else {
+                EnvironmentLifecycleState::Executing
+            };
+            lease.updated_at_unix = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+            self.write_lease(&env_path, &lease)?;
+            lease.state
+        };
+
+        record.command_count += 1;
+        record.updated_at_unix = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let _ = ulvo_adapters::write_atomic(
+            &session_meta_path,
+            serde_json::to_string_pretty(&record).unwrap_or_default().as_bytes(),
+        );
+
+        let native_exit_code = exec_res?;
+        let receipt = NativeExecutionReceipt {
+            schema_version: NATIVE_EXECUTION_RECEIPT_SCHEMA.to_string(),
+            session_id: record.session_id.clone(),
+            instance_id: record.instance_id.clone(),
+            project_id: record.project_name.clone(),
+            spec_hash: record.spec_hash.clone(),
+            portable_spec_hash: record.portable_spec_hash.clone(),
+            resolved_resources: record.resolved_resources.clone(),
+            materialized_path: record.materialized_path.clone(),
+            runtime_executable: record.runtime_executable.clone(),
+            native_exit_code,
+            duration_ms: total_start.elapsed().as_millis() as u64,
+            materialization_ms: 0,
+            execution_ms,
+            cleanup_ms: 0,
+            timed_out: false,
+            lease_state,
+            cleanup_verdict: CleanupVerdict::RetainedByPolicy,
+            retained_resources: record.resolved_resources.clone(),
+            retained_instances: vec![record.materialized_path.clone()],
+            retention_reason: Some("active_session_open".to_string()),
+        };
+
+        if let Some(rf) = receipt_file {
+            if let Some(parent) = rf.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let payload = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
+            ulvo_adapters::write_atomic(rf, payload.as_bytes())?;
+        }
+
+        Ok(receipt)
+    }
+
+    pub fn session_close(&self, session_id: &str) -> Result<SessionCloseReport, String> {
+        let close_start = std::time::Instant::now();
+        Self::validate_session_id(session_id)?;
+        let scratch_root = self.uv.vault_paths().scratch_sessions_dir.clone();
+        let session_dir = scratch_root.join(session_id);
+        if !session_dir.exists() {
+            return Err(format!("session '{session_id}' not found"));
+        }
+        if ulvo_adapters::is_reparse_point(&session_dir) {
+            return Err(format!("BLOCKED: session directory '{}' is a reparse point/junction", session_dir.display()));
+        }
+        let session_meta_path = session_dir.join(".ulvo_session.json");
+        let mut record: SessionRecord = serde_json::from_str(
+            &std::fs::read_to_string(&session_meta_path).map_err(|e| format!("failed to read session metadata: {e}"))?
+        ).map_err(|e| format!("corrupted session metadata: {e}"))?;
+
+        let env_path = session_dir.join("env");
+        let lock_file = env_path.join(".ulvo_lease.lock");
+        let ownership_file = env_path.join(".ulvo_ownership.json");
+
+        // Fail closed on missing or invalid ownership sentinel
+        let ownership_raw = std::fs::read_to_string(&ownership_file)
+            .map_err(|e| format!("BLOCKED: unreadable session ownership metadata: {e}"))?;
+        let ownership: EnvironmentOwnershipRecord = serde_json::from_str(&ownership_raw)
+            .map_err(|e| format!("BLOCKED: corrupted session ownership metadata: {e}"))?;
+        if ownership.sentinel != EPHEMERAL_OWNERSHIP_SENTINEL || ownership.environment_id != record.instance_id {
+            return Err("BLOCKED: session ownership sentinel or instance_id mismatch".to_string());
+        }
+
+        // Check active leases before reclamation
+        let has_live_leases = {
+            let _lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_file, 15000)?;
+            let mut lease = self.read_or_create_lease(&env_path, Path::new(&record.project_root));
+            self.clean_dead_processes(&mut lease);
+            let live = !lease.leased_processes.is_empty() || !lease.active_pids.is_empty();
+            let _ = self.write_lease(&env_path, &lease);
+            live
+        };
+
+        if has_live_leases {
+            return Ok(SessionCloseReport {
+                schema_version: 1,
+                session_id: record.session_id,
+                instance_id: record.instance_id,
+                materialized_path: record.materialized_path.clone(),
+                cleanup_verdict: CleanupVerdict::SkippedActiveLeases,
+                cleanup_ms: close_start.elapsed().as_millis() as u64,
+                retained_instances: vec![record.materialized_path],
+                retention_reason: Some("active_leases_present".to_string()),
+            });
+        }
+
+        match ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root) {
+            Ok((_bytes, _files)) => Ok(SessionCloseReport {
+                schema_version: 1,
+                session_id: record.session_id,
+                instance_id: record.instance_id,
+                materialized_path: record.materialized_path,
+                cleanup_verdict: CleanupVerdict::ReclaimedSuccess,
+                cleanup_ms: close_start.elapsed().as_millis() as u64,
+                retained_instances: Vec::new(),
+                retention_reason: None,
+            }),
+            Err(e) => {
+                record.status = SessionStatus::FailedReclamation;
+                let _ = ulvo_adapters::write_atomic(
+                    &session_meta_path,
+                    serde_json::to_string_pretty(&record).unwrap_or_default().as_bytes(),
+                );
+                Ok(SessionCloseReport {
+                    schema_version: 1,
+                    session_id: record.session_id,
+                    instance_id: record.instance_id,
+                    materialized_path: record.materialized_path.clone(),
+                    cleanup_verdict: CleanupVerdict::FailedReclamation { reason: e.clone() },
+                    cleanup_ms: close_start.elapsed().as_millis() as u64,
+                    retained_instances: vec![record.materialized_path],
+                    retention_reason: Some(format!("failed_reclamation: {e}")),
+                })
+            }
+        }
+    }
+
+    pub fn session_list(&self) -> Result<Vec<SessionRecord>, String> {
+        let scratch_root = &self.uv.vault_paths().scratch_sessions_dir;
+        if !scratch_root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut sessions = Vec::new();
+        for entry in std::fs::read_dir(scratch_root).map_err(|e| e.to_string())?.flatten() {
+            let meta = entry.path().join(".ulvo_session.json");
+            if meta.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&meta) {
+                    if let Ok(rec) = serde_json::from_str::<SessionRecord>(&raw) {
+                        sessions.push(rec);
+                    }
+                }
+            }
+        }
+        sessions.sort_by(|a, b| a.created_at_unix.cmp(&b.created_at_unix));
+        Ok(sessions)
+    }
+
+    pub fn session_reclaim_stale(&self) -> Result<usize, String> {
+        let mut reclaimed = 0usize;
+        for sess in self.session_list()? {
+            let owner_liveness = ulvo_adapters::check_process_liveness(sess.owner_pid, sess.owner_pid_creation_time);
+            if !owner_liveness.blocks_reclamation() {
+                if let Ok(rep) = self.session_close(&sess.session_id) {
+                    if matches!(rep.cleanup_verdict, CleanupVerdict::ReclaimedSuccess) {
+                        reclaimed += 1;
+                    }
+                }
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    pub fn run_structured_with_options(
+        &self,
+        path: &Path,
+        command_args: &[String],
+        keep_env: bool,
+        session_id: Option<&str>,
+        receipt_file: Option<&Path>,
+    ) -> Result<RunExecutionResult, String> {
+        // Mode 1: Execute inside an existing active scoped session
+        if let Some(sid) = session_id {
+            let receipt = self.session_exec(sid, command_args, receipt_file)?;
+            return Ok(RunExecutionResult {
+                schema_version: 1,
+                exit_code: receipt.native_exit_code,
+                duration_ms: receipt.duration_ms,
+                cleanup_verdict: receipt.cleanup_verdict,
+                residual_environment_path: Some(receipt.materialized_path),
+                active_lease_state: receipt.lease_state,
+                physical_storage_delta_bytes: None,
+                session_id: Some(receipt.session_id),
+                instance_id: Some(receipt.instance_id),
+                portable_spec_hash: Some(receipt.portable_spec_hash),
+            });
+        }
+
+        let root = self.resolve_project_root(path)?;
+        let manifest = self.load_manifest(&root)?;
+        let is_persistent = manifest.lifecycle.as_ref()
+            .and_then(|l| l.policy.as_deref())
+            .map(|p| p.eq_ignore_ascii_case("persistent"))
+            .unwrap_or(false);
+        let explicit_no_reclaim = manifest.lifecycle.as_ref()
+            .and_then(|l| l.allow_reclaim_on_quiescence)
+            .map(|allow| !allow)
+            .unwrap_or(false);
+
+        // Mode 2 (Default Dynamic Architecture): Session-scoped materialization in distinct scratch root
+        if !keep_env && !is_persistent && !explicit_no_reclaim {
+            let total_start = std::time::Instant::now();
+            let disk_before = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
+            let session = self.session_start(&root, None)?;
+            let exec_result = self.session_exec(&session.session_id, command_args, None);
+            let close_report = self.session_close(&session.session_id);
+            let disk_after = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
+            let volume_free_delta = match (disk_before, disk_after) {
+                (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                _ => None,
+            };
+
+            let mut receipt = exec_result?;
+            receipt.materialization_ms = session.materialization_ms;
+            receipt.duration_ms = total_start.elapsed().as_millis() as u64;
+            match close_report {
+                Ok(cr) => {
+                    receipt.cleanup_verdict = cr.cleanup_verdict;
+                    receipt.cleanup_ms = cr.cleanup_ms;
+                    receipt.retained_instances = cr.retained_instances;
+                    receipt.retention_reason = cr.retention_reason;
+                }
+                Err(e) => {
+                    receipt.cleanup_verdict = CleanupVerdict::FailedReclamation { reason: e.clone() };
+                    receipt.retention_reason = Some(e);
+                }
+            }
+
+            if let Some(rf) = receipt_file {
+                if let Some(parent) = rf.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let payload = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
+                ulvo_adapters::write_atomic(rf, payload.as_bytes())?;
+            }
+
+            let residual = if receipt.retained_instances.is_empty() {
+                None
+            } else {
+                receipt.retained_instances.first().cloned()
+            };
+            let active_state = if residual.is_none() {
+                EnvironmentLifecycleState::Reclaimed
+            } else {
+                receipt.lease_state
+            };
+
+            return Ok(RunExecutionResult {
+                schema_version: 1,
+                exit_code: receipt.native_exit_code,
+                duration_ms: receipt.duration_ms,
+                cleanup_verdict: receipt.cleanup_verdict,
+                residual_environment_path: residual,
+                active_lease_state: active_state,
+                physical_storage_delta_bytes: volume_free_delta,
+                session_id: Some(receipt.session_id),
+                instance_id: Some(receipt.instance_id),
+                portable_spec_hash: Some(receipt.portable_spec_hash),
+            });
+        }
+
+        // Mode 3: Narrow legacy persistent compatibility (--keep-env or explicit policy = "persistent")
+        let res = self.run_structured(path, command_args, keep_env)?;
+        if let Some(rf) = receipt_file {
+            let resolved_py = self.resolve_runtime_for_manifest(&manifest).unwrap_or_default();
+            let (spec, spec_hash) = self.compute_specification(&root, &manifest, &resolved_py)
+                .map(|(s, h)| (Some(s), h))
+                .unwrap_or((None, String::new()));
+            let receipt = NativeExecutionReceipt {
+                schema_version: NATIVE_EXECUTION_RECEIPT_SCHEMA.to_string(),
+                session_id: format!("legacy_persistent_{}", std::process::id()),
+                instance_id: self.compute_environment_id_with_spec(&root, &spec_hash),
+                project_id: manifest.project_name().unwrap_or("project").to_string(),
+                spec_hash,
+                portable_spec_hash: spec.as_ref().map(|s| s.portable_spec_hash.clone()).unwrap_or_default(),
+                resolved_resources: vec![format!("runtime:python:{resolved_py}")],
+                materialized_path: res.residual_environment_path.clone().unwrap_or_default(),
+                runtime_executable: resolved_py,
+                native_exit_code: res.exit_code,
+                duration_ms: res.duration_ms,
+                materialization_ms: 0,
+                execution_ms: res.duration_ms,
+                cleanup_ms: 0,
+                timed_out: false,
+                lease_state: res.active_lease_state,
+                cleanup_verdict: res.cleanup_verdict.clone(),
+                retained_resources: Vec::new(),
+                retained_instances: res.residual_environment_path.clone().into_iter().collect(),
+                retention_reason: Some("legacy_persistent_mode".to_string()),
+            };
+            if let Some(parent) = rf.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let payload = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
+            ulvo_adapters::write_atomic(rf, payload.as_bytes())?;
+        }
+        Ok(res)
     }
 
     pub fn run(

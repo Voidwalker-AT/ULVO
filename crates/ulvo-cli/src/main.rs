@@ -86,15 +86,26 @@ enum Commands {
     Run {
         /// Project directory path
         project_path: Option<PathBuf>,
-        /// Keep the environment after execution rather than reclaiming it (default: false, ephemeral)
+        /// Keep the environment after execution rather than reclaiming it (default: false, session-scoped dynamic)
         #[arg(long)]
         keep_env: bool,
+        /// Execute inside an existing active ULVO execution session
+        #[arg(long)]
+        session: Option<String>,
+        /// Write an authoritative out-of-band ulvo.execution_receipt.v1 JSON receipt to this path
+        #[arg(long)]
+        receipt_file: Option<PathBuf>,
         /// Legacy alias for explicit reclamation
         #[arg(long, hide = true)]
         reclaim: bool,
         /// Command and arguments to execute
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+    /// Session-scoped dynamic execution environment management
+    Session {
+        #[command(subcommand)]
+        subcommand: SessionCommands,
     },
     /// Environment lifecycle management commands
     Env {
@@ -153,6 +164,38 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum SessionCommands {
+    /// Materialize a temporary session-scoped execution environment in the scratch root
+    Start {
+        /// Project directory path
+        project_path: Option<PathBuf>,
+        /// Optional explicit session ID
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    /// Execute a command inside an existing active execution session
+    Exec {
+        /// Active session ID returned by `ulvo session start`
+        session_id: String,
+        /// Optional path to write an authoritative out-of-band ulvo.execution_receipt.v1 JSON receipt
+        #[arg(long)]
+        receipt_file: Option<PathBuf>,
+        /// Command and arguments to execute
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Close an active execution session and safely reclaim its temporary materialized environment
+    Close {
+        /// Session ID to close
+        session_id: String,
+    },
+    /// List active and retained execution sessions
+    Ls,
+    /// Reclaim stale dead-owner execution sessions from the scratch root
+    Prune,
 }
 
 #[derive(Subcommand)]
@@ -1335,15 +1378,86 @@ fn run(cli: Cli) -> Result<i32, String> {
                 }
             }
         }
-        Commands::Run { project_path, keep_env, reclaim: _, command } => {
-            let vault_path = ulvo_discovery::resolve_vault_root(None)?;
+        Commands::Run { project_path, keep_env, session, receipt_file, reclaim: _, command } => {
+            let vault_path = ulvo_discovery::resolve_vault_root(cli.vault_root.as_deref())?;
             let project_path = daily::project_path(&vault_path, project_path.as_deref())?;
             let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path)?;
-            let exec_res = orchestrator.run_structured(&project_path, &command, keep_env)?;
+            let exec_res = orchestrator.run_structured_with_options(
+                &project_path,
+                &command,
+                keep_env,
+                session.as_deref(),
+                receipt_file.as_deref(),
+            )?;
             if cli.json {
                 ui::json(serde_json::to_string_pretty(&exec_res).map_err(|e| e.to_string())?);
             }
             Ok(exec_res.exit_code)
+        }
+        Commands::Session { subcommand } => {
+            let vault_path = ulvo_discovery::resolve_vault_root(cli.vault_root.as_deref())?;
+            let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path.clone())?;
+            match subcommand {
+                SessionCommands::Start { project_path, session_id } => {
+                    let project_path = daily::project_path(&vault_path, project_path.as_deref())?;
+                    let rec = orchestrator.session_start(&project_path, session_id.as_deref())?;
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?);
+                    } else {
+                        ui::field("Session ID", &rec.session_id);
+                        ui::field("Instance ID", &rec.instance_id);
+                        ui::field("Portable Spec Hash", &rec.portable_spec_hash);
+                        ui::field("Materialized Path", &rec.materialized_path);
+                        ui::field("Materialization (ms)", rec.materialization_ms);
+                    }
+                    Ok(0)
+                }
+                SessionCommands::Exec { session_id, receipt_file, command } => {
+                    let receipt = orchestrator.session_exec(&session_id, &command, receipt_file.as_deref())?;
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?);
+                    }
+                    Ok(receipt.native_exit_code)
+                }
+                SessionCommands::Close { session_id } => {
+                    let rep = orchestrator.session_close(&session_id)?;
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+                    } else {
+                        ui::field("Session ID", &rep.session_id);
+                        ui::field("Cleanup Verdict", format!("{:?}", rep.cleanup_verdict));
+                        ui::field("Cleanup (ms)", rep.cleanup_ms);
+                    }
+                    Ok(0)
+                }
+                SessionCommands::Ls => {
+                    let list = orchestrator.session_list()?;
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+                    } else if list.is_empty() {
+                        ui::note("No active or retained execution sessions.");
+                    } else {
+                        let rows: Vec<Vec<String>> = list.iter().map(|s| vec![
+                            s.session_id.clone(),
+                            s.project_name.clone(),
+                            format!("{:?}", s.status),
+                            s.command_count.to_string(),
+                            s.materialized_path.clone(),
+                        ]).collect();
+                        ui::table(&["Session ID", "Project", "Status", "Commands", "Materialized Path"], rows);
+                    }
+                    Ok(0)
+                }
+                SessionCommands::Prune => {
+                    let count = orchestrator.session_reclaim_stale()?;
+                    if cli.json {
+                        ui::json(serde_json::json!({ "reclaimed_sessions": count }).to_string());
+                    } else {
+                        ui::field("Reclaimed Stale Sessions", count);
+                    }
+                    Ok(0)
+                }
+            }
         }
         Commands::Cache { subcommand } => {
             let vault_path = ulvo_discovery::resolve_vault_root(cli.vault_root.as_deref())?;
