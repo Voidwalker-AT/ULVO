@@ -225,8 +225,13 @@ pub fn discover_python_resources(vault_root: &Path) -> Result<Vec<Resource>, Str
 
         // 3. Discover uv cache store if present
         if let Some(cache_dir) = cache_dir_opt {
-            let is_vault_managed = cache_dir.starts_with(r"E:\Workspace\Active\ULVO\vault")
-                || std::env::var("ULVO_VAULT_ROOT").map(|vr| cache_dir.starts_with(&vr)).unwrap_or(false);
+            let norm_cache = ulvo_core::strip_unc_prefix(
+                &cache_dir.canonicalize().unwrap_or_else(|_| cache_dir.clone())
+            );
+            let norm_vault = ulvo_core::strip_unc_prefix(
+                &vault_root.canonicalize().unwrap_or_else(|_| vault_root.to_path_buf())
+            );
+            let is_vault_managed = norm_cache.starts_with(&norm_vault);
             let ownership = if is_vault_managed {
                 Ownership::Managed
             } else {
