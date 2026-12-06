@@ -459,6 +459,8 @@ pub struct PortableResourceMap {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeExecutionReceipt {
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
     pub session_id: String,
     pub instance_id: String,
     pub project_id: String,

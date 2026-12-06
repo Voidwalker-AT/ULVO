@@ -95,6 +95,9 @@ enum Commands {
         /// Write an authoritative out-of-band ulvo.execution_receipt.v1 JSON receipt to this path
         #[arg(long)]
         receipt_file: Option<PathBuf>,
+        /// Optional caller-supplied execution request nonce bound into the native receipt
+        #[arg(long)]
+        execution_id: Option<String>,
         /// Legacy alias for explicit reclamation
         #[arg(long, hide = true)]
         reclaim: bool,
@@ -183,6 +186,9 @@ enum SessionCommands {
         /// Optional path to write an authoritative out-of-band ulvo.execution_receipt.v1 JSON receipt
         #[arg(long)]
         receipt_file: Option<PathBuf>,
+        /// Optional caller-supplied execution request nonce bound into the native receipt
+        #[arg(long)]
+        execution_id: Option<String>,
         /// Command and arguments to execute
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -1378,7 +1384,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 }
             }
         }
-        Commands::Run { project_path, keep_env, session, receipt_file, reclaim: _, command } => {
+        Commands::Run { project_path, keep_env, session, receipt_file, execution_id, reclaim: _, command } => {
             let vault_path = ulvo_discovery::resolve_vault_root(cli.vault_root.as_deref())?;
             let project_path = daily::project_path(&vault_path, project_path.as_deref())?;
             let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path)?;
@@ -1388,6 +1394,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 keep_env,
                 session.as_deref(),
                 receipt_file.as_deref(),
+                execution_id.as_deref(),
             )?;
             if cli.json {
                 ui::json(serde_json::to_string_pretty(&exec_res).map_err(|e| e.to_string())?);
@@ -1412,8 +1419,8 @@ fn run(cli: Cli) -> Result<i32, String> {
                     }
                     Ok(0)
                 }
-                SessionCommands::Exec { session_id, receipt_file, command } => {
-                    let receipt = orchestrator.session_exec(&session_id, &command, receipt_file.as_deref())?;
+                SessionCommands::Exec { session_id, receipt_file, execution_id, command } => {
+                    let receipt = orchestrator.session_exec_with_id(&session_id, &command, receipt_file.as_deref(), execution_id.as_deref())?;
                     if cli.json {
                         ui::json(serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?);
                     }

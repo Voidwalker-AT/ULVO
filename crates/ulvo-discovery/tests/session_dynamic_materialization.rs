@@ -151,6 +151,7 @@ fn session_scoped_dynamic_materialization_concurrent_isolation_and_native_receip
             false,
             None,
             Some(&receipt_path),
+            Some("exec_nonce_42"),
         )
         .unwrap();
     assert_eq!(run_res.exit_code, 7);
@@ -161,6 +162,9 @@ fn session_scoped_dynamic_materialization_concurrent_isolation_and_native_receip
         serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
     assert_eq!(receipt.schema_version, NATIVE_EXECUTION_RECEIPT_SCHEMA);
     assert_eq!(receipt.native_exit_code, 7);
+    assert_eq!(receipt.execution_id.as_deref(), Some("exec_nonce_42"));
+    // Path traversal on receipt path must be blocked
+    assert!(orch.run_structured_with_options(&proj, &["python".into(), "-c".into(), "print(1)".into()], false, None, Some(std::path::Path::new("../evil.json")), None).is_err());
     assert_eq!(receipt.cleanup_verdict, CleanupVerdict::ReclaimedSuccess);
     assert!(receipt.retained_instances.is_empty());
 

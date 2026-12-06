@@ -168,10 +168,13 @@ impl UvManager {
                 .arg(&env_python)
                 .arg("--cache-dir")
                 .arg(&self.paths.uv_cache_dir)
+                .arg("--link-mode")
+                .arg("copy")
                 .arg("--index-strategy")
                 .arg("unsafe-best-match");
             cmd.env("UV_CACHE_DIR", &self.paths.uv_cache_dir);
             cmd.env("UV_PYTHON_INSTALL_DIR", &self.paths.runtimes_dir);
+            cmd.env("UV_LINK_MODE", "copy");
 
             let out = cmd.output().map_err(|e| format!("failed to execute uv pip install: {e}"))?;
             if !out.status.success() {
@@ -203,9 +206,12 @@ impl UvManager {
             .arg(&env_python)
             .arg("--cache-dir")
             .arg(&self.paths.uv_cache_dir)
+            .arg("--link-mode")
+            .arg("copy")
             .arg("--no-deps");
         cmd.env("UV_CACHE_DIR", &self.paths.uv_cache_dir);
         cmd.env("UV_PYTHON_INSTALL_DIR", &self.paths.runtimes_dir);
+        cmd.env("UV_LINK_MODE", "copy");
         let out = cmd.output().map_err(|e| format!("failed to execute uv pip install project: {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);

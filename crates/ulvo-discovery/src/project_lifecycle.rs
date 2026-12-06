@@ -683,6 +683,15 @@ impl ProjectOrchestrator {
         command_args: &[String],
         keep_env: bool,
     ) -> Result<RunExecutionResult, String> {
+        self.run_structured_with_options(path, command_args, keep_env, None, None, None)
+    }
+
+    fn run_legacy_persistent(
+        &self,
+        path: &Path,
+        command_args: &[String],
+        keep_env: bool,
+    ) -> Result<RunExecutionResult, String> {
         let start_time = std::time::Instant::now();
         let root = self.resolve_project_root(path)?;
         self.enforce_connector_contract(&root)?;
@@ -1092,12 +1101,64 @@ impl ProjectOrchestrator {
         materialize_res
     }
 
+    fn validate_receipt_path(rf: &Path) -> Result<(), String> {
+        let s = rf.to_string_lossy();
+        if s.contains("..") {
+            return Err(format!("BLOCKED: receipt path traversal rejected: '{s}'"));
+        }
+        if rf.exists() && ulvo_adapters::is_reparse_point(rf) {
+            return Err(format!("BLOCKED: receipt path is a symlink/reparse point: '{s}'"));
+        }
+        Ok(())
+    }
+
+    pub fn validate_portable_resource_map(
+        &self,
+        project_root: &Path,
+        expected_spec: &EnvironmentSpecification,
+    ) -> Result<Option<PortableResourceMap>, String> {
+        let map_path = project_root.join(".ulvo").join("resource-map.json");
+        if !map_path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&map_path)
+            .map_err(|e| format!("failed to read .ulvo/resource-map.json: {e}"))?;
+        let map: PortableResourceMap = serde_json::from_str(&raw)
+            .map_err(|e| format!("malformed .ulvo/resource-map.json: {e}"))?;
+        if map.schema_version != PORTABLE_RESOURCE_MAP_SCHEMA {
+            return Err(format!(
+                "unsupported .ulvo/resource-map.json schema_version '{}', expected '{}'",
+                map.schema_version, PORTABLE_RESOURCE_MAP_SCHEMA
+            ));
+        }
+        if map.portable_spec_hash != expected_spec.portable_spec_hash {
+            return Err(format!(
+                "stale_resource_map: .ulvo/resource-map.json hash '{}' != resolved spec hash '{}'",
+                map.portable_spec_hash, expected_spec.portable_spec_hash
+            ));
+        }
+        Ok(Some(map))
+    }
+
     pub fn session_exec(
         &self,
         session_id: &str,
         command_args: &[String],
         receipt_file: Option<&Path>,
     ) -> Result<NativeExecutionReceipt, String> {
+        self.session_exec_with_id(session_id, command_args, receipt_file, None)
+    }
+
+    pub fn session_exec_with_id(
+        &self,
+        session_id: &str,
+        command_args: &[String],
+        receipt_file: Option<&Path>,
+        execution_id: Option<&str>,
+    ) -> Result<NativeExecutionReceipt, String> {
+        if let Some(rf) = receipt_file {
+            Self::validate_receipt_path(rf)?;
+        }
         let total_start = std::time::Instant::now();
         Self::validate_session_id(session_id)?;
         let scratch_root = self.uv.vault_paths().scratch_sessions_dir.clone();
@@ -1195,6 +1256,7 @@ impl ProjectOrchestrator {
         let native_exit_code = exec_res?;
         let receipt = NativeExecutionReceipt {
             schema_version: NATIVE_EXECUTION_RECEIPT_SCHEMA.to_string(),
+            execution_id: execution_id.map(str::to_string),
             session_id: record.session_id.clone(),
             instance_id: record.instance_id.clone(),
             project_id: record.project_name.clone(),
@@ -1352,10 +1414,14 @@ impl ProjectOrchestrator {
         keep_env: bool,
         session_id: Option<&str>,
         receipt_file: Option<&Path>,
+        execution_id: Option<&str>,
     ) -> Result<RunExecutionResult, String> {
+        if let Some(rf) = receipt_file {
+            Self::validate_receipt_path(rf)?;
+        }
         // Mode 1: Execute inside an existing active scoped session
         if let Some(sid) = session_id {
-            let receipt = self.session_exec(sid, command_args, receipt_file)?;
+            let receipt = self.session_exec_with_id(sid, command_args, receipt_file, execution_id)?;
             return Ok(RunExecutionResult {
                 schema_version: 1,
                 exit_code: receipt.native_exit_code,
@@ -1386,7 +1452,7 @@ impl ProjectOrchestrator {
             let total_start = std::time::Instant::now();
             let disk_before = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
             let session = self.session_start(&root, None)?;
-            let exec_result = self.session_exec(&session.session_id, command_args, None);
+            let exec_result = self.session_exec_with_id(&session.session_id, command_args, None, execution_id);
             let close_report = self.session_close(&session.session_id);
             let disk_after = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
             let volume_free_delta = match (disk_before, disk_after) {
@@ -1444,7 +1510,7 @@ impl ProjectOrchestrator {
         }
 
         // Mode 3: Narrow legacy persistent compatibility (--keep-env or explicit policy = "persistent")
-        let res = self.run_structured(path, command_args, keep_env)?;
+        let res = self.run_legacy_persistent(path, command_args, keep_env)?;
         if let Some(rf) = receipt_file {
             let resolved_py = self.resolve_runtime_for_manifest(&manifest).unwrap_or_default();
             let (spec, spec_hash) = self.compute_specification(&root, &manifest, &resolved_py)
@@ -1452,6 +1518,7 @@ impl ProjectOrchestrator {
                 .unwrap_or((None, String::new()));
             let receipt = NativeExecutionReceipt {
                 schema_version: NATIVE_EXECUTION_RECEIPT_SCHEMA.to_string(),
+                execution_id: execution_id.map(str::to_string),
                 session_id: format!("legacy_persistent_{}", std::process::id()),
                 instance_id: self.compute_environment_id_with_spec(&root, &spec_hash),
                 project_id: manifest.project_name().unwrap_or("project").to_string(),
