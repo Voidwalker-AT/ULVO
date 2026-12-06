@@ -1704,24 +1704,31 @@ impl ProjectOrchestrator {
                     let mut proj_path = None;
                     let mut spec_hash = None;
 
-                    if let Ok(content) = std::fs::read_to_string(&ownership_file) {
-                        if let Ok(rec) = serde_json::from_str::<EnvironmentOwnershipRecord>(&content) {
-                            proj_path = Some(rec.project_canonical_path);
-                            spec_hash = Some(rec.specification_hash);
+                    let mut own_ok = false;
+                    if let Ok(c) = std::fs::read_to_string(&ownership_file) {
+                        if let Ok(rec) = serde_json::from_str::<EnvironmentOwnershipRecord>(&c) {
+                            if rec.sentinel == ulvo_core::EPHEMERAL_OWNERSHIP_SENTINEL {
+                                proj_path = Some(rec.project_canonical_path);
+                                spec_hash = Some(rec.specification_hash);
+                                own_ok = true;
+                            }
                         }
                     }
-
-                    if lease_file.is_file() {
-                        if let Ok(content) = std::fs::read_to_string(&lease_file) {
-                            if let Ok(mut lease) = serde_json::from_str::<EnvironmentLease>(&content) {
+                    if !own_ok {
+                        is_quiescent = false;
+                        state = EnvironmentLifecycleState::Failed;
+                    }
+                    if is_quiescent && lease_file.is_file() {
+                        match std::fs::read_to_string(&lease_file).ok().and_then(|c| serde_json::from_str::<EnvironmentLease>(&c).ok()) {
+                            Some(mut lease) => {
                                 self.clean_dead_processes(&mut lease);
                                 is_quiescent = lease.leased_processes.is_empty() && lease.active_pids.is_empty();
                                 active_pids = lease.active_pids.clone();
-                                state = if !is_quiescent {
-                                    EnvironmentLifecycleState::Executing
-                                } else {
-                                    EnvironmentLifecycleState::Reclaimable
-                                };
+                                state = if !is_quiescent { EnvironmentLifecycleState::Executing } else { EnvironmentLifecycleState::Reclaimable };
+                            }
+                            None => {
+                                is_quiescent = false;
+                                state = EnvironmentLifecycleState::Failed;
                             }
                         }
                     }
