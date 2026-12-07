@@ -124,6 +124,8 @@ pub struct ExecutionConfig {
     pub test_command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +163,10 @@ pub struct ProjectManifest {
     pub execution: Option<ExecutionConfig>,
     #[serde(default)]
     pub gpu: Option<GpuManifestConfig>,
+    #[serde(default)]
+    pub persistent_data: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 impl ProjectManifest {

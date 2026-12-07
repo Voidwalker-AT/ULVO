@@ -1512,6 +1512,43 @@ impl ProjectOrchestrator {
         // Permanent environment creation is retired for ordinary `ulvo run`; legacy manifest hints no longer
         // silently warehouse permanent environments unless the caller explicitly opts in with `--keep-env`.
         if !keep_env {
+            let native_hint = manifest.python.is_none()
+                && (manifest.node.is_some()
+                    || manifest.runtimes.contains_key("node")
+                    || manifest.runtimes.contains_key("dotnet"));
+            if native_hint {
+                if let Some(kind) = crate::native_ecosystem_session::detect_native_ecosystem(&root) {
+                    let (receipt, _out, _err) =
+                        crate::native_ecosystem_session::run_native_ephemeral_session_with_options(
+                            &self.vault_root,
+                            &root,
+                            kind,
+                            command_args,
+                            execution_id,
+                            std::time::Duration::from_secs(300),
+                        )?;
+                    if let Some(rf) = receipt_file {
+                        if let Some(parent) = rf.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let payload = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
+                        ulvo_adapters::write_atomic(rf, payload.as_bytes())?;
+                    }
+                    let residual = receipt.retained_instances.first().cloned();
+                    return Ok(RunExecutionResult {
+                        schema_version: 1,
+                        exit_code: receipt.native_exit_code,
+                        duration_ms: receipt.duration_ms,
+                        cleanup_verdict: receipt.cleanup_verdict,
+                        residual_environment_path: residual,
+                        active_lease_state: receipt.lease_state,
+                        physical_storage_delta_bytes: None,
+                        session_id: Some(receipt.session_id),
+                        instance_id: Some(receipt.instance_id),
+                        portable_spec_hash: Some(receipt.portable_spec_hash),
+                    });
+                }
+            }
             let total_start = std::time::Instant::now();
             let disk_before = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
             let session = self.session_start(&root, None)?;

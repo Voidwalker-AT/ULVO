@@ -479,6 +479,29 @@ pub fn run_native_ephemeral_session_with_options(
             let npm_cache = vault_root.join("packages").join("node").join("npm-cache");
             let _ = std::fs::create_dir_all(&npm_cache);
             resolved_resources.push(format!("cache:npm:{}", npm_cache.display()));
+            // If project is dematerialized (no node_modules) and has package-lock.json,
+            // materialize locked dependencies from canonical npm-cache before running non-npm commands.
+            if first_arg != "npm"
+                && work_dir.join("package-lock.json").is_file()
+                && !work_dir.join("node_modules").exists()
+            {
+                if let Some((npm_exe, _)) = &resolved.package_manager {
+                    let mut ci_cmd = Command::new(npm_exe);
+                    ci_cmd
+                        .args(["ci", "--prefer-offline", "--no-audit", "--no-fund"])
+                        .current_dir(&work_dir)
+                        .env("npm_config_cache", &npm_cache)
+                        .env("npm_config_tmp", ctx_dir.join("npm_tmp"))
+                        .env("ULVO_NATIVE_SESSION_ID", &sid);
+                    let (ci_rc, ci_to, _, ci_err) = run_bounded_child(ci_cmd, timeout)?;
+                    if ci_to || ci_rc != 0 {
+                        let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
+                        return Err(format!(
+                            "npm ci materialization failed (rc={ci_rc}, timed_out={ci_to}): {ci_err}"
+                        ));
+                    }
+                }
+            }
             cmd.env("npm_config_cache", &npm_cache);
             cmd.env("npm_config_tmp", ctx_dir.join("npm_tmp"));
             cmd.env("ULVO_NATIVE_SESSION_ID", &sid);
