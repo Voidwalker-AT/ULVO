@@ -393,6 +393,7 @@ pub const PORTABLE_RESOURCE_MAP_SCHEMA: &str = "ulvo.resource_map.v1";
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SessionStatus {
+    Materializing,
     Active,
     Closed,
     FailedReclamation,

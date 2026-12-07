@@ -1,3 +1,4 @@
+pub mod native_ecosystem_session;
 pub mod vault;
 pub use vault::*;
 pub mod workspace_audit;

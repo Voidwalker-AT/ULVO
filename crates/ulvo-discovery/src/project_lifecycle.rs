@@ -978,9 +978,60 @@ impl ProjectOrchestrator {
             req_files.push(root.join("requirements.txt"));
         }
 
+        let pre_now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let pre_pid = std::process::id();
+        let pre_creation = ulvo_adapters::get_process_creation_time(pre_pid);
+        let pre_canon_proj = root.canonicalize().unwrap_or_else(|_| root.clone()).to_string_lossy().into_owned();
+        let pre_canon_scratch = scratch_root.canonicalize().unwrap_or_else(|_| scratch_root.clone()).to_string_lossy().into_owned();
+
         let materialize_res = (|| -> Result<SessionRecord, String> {
             std::fs::create_dir_all(&session_dir)
                 .map_err(|e| format!("failed to create session dir: {e}"))?;
+
+            // Crash-recovery invariant: establish session ownership & Materializing metadata BEFORE
+            // starting environment materialization so interrupted startups are discoverable and recoverable.
+            let pre_ownership = EnvironmentOwnershipRecord::new(
+                instance_id.clone(),
+                pre_canon_proj.clone(),
+                pre_canon_scratch.clone(),
+                spec_hash.clone(),
+                pre_pid,
+                pre_now,
+            );
+            ulvo_adapters::write_atomic(
+                &session_dir.join(".ulvo_session_ownership.json"),
+                serde_json::to_string_pretty(&pre_ownership).map_err(|e| e.to_string())?.as_bytes(),
+            )?;
+            let pre_record = SessionRecord {
+                schema_version: 1,
+                session_id: session_id.clone(),
+                instance_id: instance_id.clone(),
+                project_root: pre_canon_proj.clone(),
+                project_name: manifest.project_name().map(str::to_string).unwrap_or_else(|| {
+                    root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".to_string())
+                }),
+                spec_hash: spec_hash.clone(),
+                portable_spec_hash: spec.portable_spec_hash.clone(),
+                runtime_executable: strip_unc_prefix(Path::new(&resolved_py)).to_string_lossy().into_owned(),
+                materialized_path: strip_unc_prefix(&env_path).to_string_lossy().into_owned(),
+                scratch_root: strip_unc_prefix(&scratch_root).to_string_lossy().into_owned(),
+                owner_pid: pre_pid,
+                owner_pid_creation_time: pre_creation,
+                created_at_unix: pre_now,
+                updated_at_unix: pre_now,
+                status: SessionStatus::Materializing,
+                command_count: 0,
+                materialization_ms: 0,
+                resolved_resources: Vec::new(),
+            };
+            ulvo_adapters::write_atomic(
+                &session_dir.join(".ulvo_session.json"),
+                serde_json::to_string_pretty(&pre_record).map_err(|e| e.to_string())?.as_bytes(),
+            )?;
+
             self.uv.materialize_environment(&env_path, Some(&resolved_py))?;
 
             if let Some(ref gpu_cfg) = manifest.gpu {
@@ -1306,8 +1357,13 @@ impl ProjectOrchestrator {
         ).map_err(|e| format!("corrupted session metadata: {e}"))?;
 
         let env_path = session_dir.join("env");
-        let lock_file = env_path.join(".ulvo_lease.lock");
-        let ownership_file = env_path.join(".ulvo_ownership.json");
+        let session_ownership_file = session_dir.join(".ulvo_session_ownership.json");
+        let env_ownership_file = env_path.join(".ulvo_ownership.json");
+        let ownership_file = if session_ownership_file.is_file() {
+            session_ownership_file
+        } else {
+            env_ownership_file
+        };
 
         // Fail closed on missing or invalid ownership sentinel
         let ownership_raw = std::fs::read_to_string(&ownership_file)
@@ -1318,8 +1374,13 @@ impl ProjectOrchestrator {
             return Err("BLOCKED: session ownership sentinel or instance_id mismatch".to_string());
         }
 
-        // Check active leases before reclamation
-        let has_live_leases = {
+        // Crash-recovery path: if session was interrupted during Materializing, verify owner PID is dead
+        // (protecting active in-flight materializations) and allow safe cleanup even without env/.ulvo_lease.json.
+        let has_live_leases = if record.status == SessionStatus::Materializing {
+            let owner_live = ulvo_adapters::check_process_liveness(record.owner_pid, record.owner_pid_creation_time);
+            owner_live.blocks_reclamation()
+        } else {
+            let lock_file = env_path.join(".ulvo_lease.lock");
             let _lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_file, 15000)?;
             let mut lease = self.read_or_create_lease(&env_path, Path::new(&record.project_root));
             self.clean_dead_processes(&mut lease);
