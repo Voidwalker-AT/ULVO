@@ -587,6 +587,8 @@ impl AgentIpcServer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod tcp_wire { include!("agent_tcp_wire_tests.rs"); }
     use super::*;
 
     #[test]

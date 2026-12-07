@@ -29,6 +29,8 @@ pub struct DiagnosticEvent {
     pub project_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_changes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_resolution: Option<ulvo_adapters::shadow_resolution::ShadowDiagnostic>,
 }
 
 pub struct DiagnosticStore { root: PathBuf }
@@ -92,13 +94,31 @@ pub fn redact(input: &str) -> String {
 impl DiagnosticStore {
     pub fn new(config_root: PathBuf) -> Self { Self { root: config_root.join("logs") } }
     pub fn record(&self, component: &str, classification: &str, message: &str) -> Result<String, String> {
+        self.record_message(component, classification, message, None)
+    }
+
+    pub fn record_shadow(
+        &self, observation: ulvo_adapters::shadow_resolution::ShadowDiagnostic,
+    ) -> Result<String, String> {
+        self.record_message(
+            "shadow_resolution", "SHADOW_COMPARISON", "Read-only compatibility comparison", Some(observation),
+        )
+    }
+
+    fn record_message(
+        &self, component: &str, classification: &str, message: &str,
+        shadow_resolution: Option<ulvo_adapters::shadow_resolution::ShadowDiagnostic>,
+    ) -> Result<String, String> {
         reject_links(&self.root)?;
         let _lock = EnvironmentFileLock::acquire(&self.root.join("logs.lock"), 1000)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
         let id = format!("op_{}_{}_{}", now.as_secs(), std::process::id(), now.subsec_nanos());
-        let event = DiagnosticEvent { schema_version: 1, operation_id: id.clone(), component: redact(component).trim().chars().take(40).collect(), timestamp: now.as_secs(), classification: redact(classification).trim().chars().take(40).collect(), message: redact(message), duration_ms: None, exit_code: None, command: None, arguments: None, vault_path: None, project_path: None, resource_changes: None };
+        let event = DiagnosticEvent { schema_version: 1, operation_id: id.clone(), component: redact(component).trim().chars().take(40).collect(), timestamp: now.as_secs(), classification: redact(classification).trim().chars().take(40).collect(), message: redact(message), duration_ms: None, exit_code: None, command: None, arguments: None, vault_path: None, project_path: None, resource_changes: None, shadow_resolution };
         let bytes = serde_json::to_vec_pretty(&event).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_RECORD_BYTES { return Err("diagnostic event exceeds record budget".into()); }
+        // Refuse admission if prior retention cannot be completed, including
+        // an overfull directory. Otherwise every failed rotation would grow it.
+        self.rotate(now.as_secs())?;
         write_atomic(&self.root.join(format!("{id}.json")), &bytes)?;
         self.rotate(now.as_secs())?;
         Ok(id)
@@ -176,9 +196,11 @@ impl DiagnosticStore {
             vault_path: vault_path.map(|p| mask_user_home(&p.to_string_lossy())),
             project_path: project_path.map(|p| mask_user_home(&p.to_string_lossy())),
             resource_changes: sanitized_changes,
+            shadow_resolution: None,
         };
         let bytes = serde_json::to_vec_pretty(&event).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_RECORD_BYTES { return Err("diagnostic event exceeds record budget".into()); }
+        self.rotate(now.as_secs())?;
         write_atomic(&self.root.join(format!("{id}.json")), &bytes)?;
         self.rotate(now.as_secs())?;
         Ok(id)

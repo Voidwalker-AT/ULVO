@@ -1438,17 +1438,19 @@ impl ProjectOrchestrator {
 
         let root = self.resolve_project_root(path)?;
         let manifest = self.load_manifest(&root)?;
-        let is_persistent = manifest.lifecycle.as_ref()
+        let _legacy_persistent_hint = manifest.lifecycle.as_ref()
             .and_then(|l| l.policy.as_deref())
             .map(|p| p.eq_ignore_ascii_case("persistent"))
             .unwrap_or(false);
-        let explicit_no_reclaim = manifest.lifecycle.as_ref()
+        let _legacy_no_reclaim_hint = manifest.lifecycle.as_ref()
             .and_then(|l| l.allow_reclaim_on_quiescence)
             .map(|allow| !allow)
             .unwrap_or(false);
 
-        // Mode 2 (Default Dynamic Architecture): Session-scoped materialization in distinct scratch root
-        if !keep_env && !is_persistent && !explicit_no_reclaim {
+        // Mode 2 (Default Dynamic Architecture): Session-scoped materialization in distinct scratch root.
+        // Permanent environment creation is retired for ordinary `ulvo run`; legacy manifest hints no longer
+        // silently warehouse permanent environments unless the caller explicitly opts in with `--keep-env`.
+        if !keep_env {
             let total_start = std::time::Instant::now();
             let disk_before = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
             let session = self.session_start(&root, None)?;
@@ -2710,10 +2712,12 @@ impl ProjectOrchestrator {
     pub fn compute_reclamation_plan_id(plan: &ApprovedReclamationPlan) -> String {
         let mut canonical = String::new();
         canonical.push_str(&format!(
-            "schema={};vault={};created={};",
+            "schema={};vault={};created={};approver={};scope={};",
             plan.schema_version,
             plan.vault_root.trim(),
-            plan.created_at_unix
+            plan.created_at_unix,
+            plan.approved_by.as_deref().unwrap_or("").trim(),
+            plan.approval_scope.as_deref().unwrap_or("").trim(),
         ));
         for t in &plan.approved_targets {
             canonical.push_str(&format!(
@@ -2762,6 +2766,16 @@ impl ProjectOrchestrator {
                 "plan_id verification failed: plan declares '{}' but computed '{}' — refusing execution",
                 plan.plan_id, computed_plan_id
             ));
+        }
+
+        if !dry_run {
+            let approver_ok = plan.approved_by.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+            let scope_ok = plan.approval_scope.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+            if !approver_ok || !scope_ok {
+                return Err(
+                    "reclamation apply requires explicit non-empty approved_by and approval_scope (a content hash alone is not authorization)".to_string()
+                );
+            }
         }
 
         if !ulvo_core::canonical_paths_equal(&plan.vault_root, &self.vault_root.to_string_lossy()) {

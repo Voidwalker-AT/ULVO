@@ -660,6 +660,10 @@ pub struct ApprovedReclamationPlan {
     pub plan_id: String,
     pub vault_root: String,
     pub created_at_unix: u64,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default)]
+    pub approval_scope: Option<String>,
     pub approved_targets: Vec<ApprovedReclamationTarget>,
 }
 

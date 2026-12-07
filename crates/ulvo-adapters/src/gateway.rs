@@ -1,6 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+#[path = "gateway_coordination.rs"]
+pub mod coordination;
+use crate::shadow_resolution::{
+    ecosystem_label, resolve_compatibility, Availability, Candidate, DecisionClass, GatewayObservation,
+    LegacyComparison, Placement, Profile, ResourceRequest, VerificationEvidence,
+};
 use ulvo_core::{
     Backend, MemoryVaultRegistry, Ownership, Resource, ResourceKind, VaultRegistry,
     VerificationStatus,
@@ -89,7 +95,22 @@ impl<'a> GatewayResolver<'a> {
             }
             raw_exe = resolved;
         }
-        let exe_path = ulvo_core::strip_unc_prefix(&raw_exe);
+        let mut exe_path = ulvo_core::strip_unc_prefix(&raw_exe);
+        if !exe_path.is_file() {
+            // Fallback for Rust toolchains: if cargo/rustc under cargo/bin was specified but not found, check toolchains/1.96.0-x86_64-pc-windows-gnu/bin
+            if let Some(ref vr) = self.vault_root {
+                if resource.ecosystem == ulvo_core::Ecosystem::Rust {
+                    let toolchain_bin = vr.join("runtimes").join("rust").join("rustup")
+                        .join("toolchains").join("1.96.0-x86_64-pc-windows-gnu").join("bin");
+                    if let Some(file_name) = exe_path.file_name() {
+                        let fallback_candidate = toolchain_bin.join(file_name);
+                        if fallback_candidate.is_file() {
+                            exe_path = ulvo_core::strip_unc_prefix(&fallback_candidate);
+                        }
+                    }
+                }
+            }
+        }
         if !exe_path.is_file() {
             return Err(format!(
                 "resolved executable for '{}' does not exist at '{}'",
@@ -179,8 +200,26 @@ impl<'a> GatewayResolver<'a> {
                         let rust_root = PathBuf::from(&p_str[..pos]).join("runtimes").join("rust");
                         process_env.insert("CARGO_HOME".into(), rust_root.join("cargo").to_string_lossy().to_string());
                         process_env.insert("RUSTUP_HOME".into(), rust_root.join("rustup").to_string_lossy().to_string());
+                        process_env.insert("RUSTUP_TOOLCHAIN".into(), "1.96.0-x86_64-pc-windows-gnu".into());
                     }
                 }
+                // Companion MSYS2 UCRT64 toolchain directory for GCC/MinGW linker support on Windows GNU target
+                if let Some(ref vr) = self.vault_root {
+                    let msys_ucrt = vr.join("toolchains").join("msys2").join("ucrt64").join("bin");
+                    if msys_ucrt.is_dir() {
+                        let s = ulvo_core::strip_unc_prefix(&msys_ucrt).to_string_lossy().to_string();
+                        if !path_entries.contains(&s) { path_entries.push(s); }
+                    }
+                    let msys_usr = vr.join("toolchains").join("msys2").join("usr").join("bin");
+                    if msys_usr.is_dir() {
+                        let s = ulvo_core::strip_unc_prefix(&msys_usr).to_string_lossy().to_string();
+                        if !path_entries.contains(&s) { path_entries.push(s); }
+                    }
+                }
+                if let Ok(temp) = std::env::var("TEMP") { process_env.insert("TEMP".into(), temp); }
+                if let Ok(tmp) = std::env::var("TMP") { process_env.insert("TMP".into(), tmp); }
+                if let Ok(profile) = std::env::var("USERPROFILE") { process_env.insert("USERPROFILE".into(), profile); }
+                if let Ok(drive) = std::env::var("SystemDrive") { process_env.insert("SystemDrive".into(), drive); }
             }
             ulvo_core::Ecosystem::Ruby => {
                 if let Ok(temp) = std::env::var("TEMP") { process_env.insert("TEMP".into(), temp); }
@@ -386,18 +425,77 @@ impl<'a> GatewayResolver<'a> {
 
     /// Constructs a `std::process::Command` pre-configured with the process-local environment.
     pub fn build_command(&self, tool_query: &str, args: &[String]) -> Result<Command, String> {
-        let resolution = self.resolve_tool(tool_query)?;
-
-        let mut cmd = Command::new(&resolution.executable_path);
-        cmd.args(args);
-
-        // Apply constructed process-local environment variables
-        for (k, v) in &resolution.process_env {
-            cmd.env(k, v);
-        }
-
-        Ok(cmd)
+        self.resolve_tool(tool_query).map(|resolved| command_from_resolution(resolved, args))
     }
+
+    /// Report a comparison without using it to construct the command.
+    pub fn build_command_with_shadow(
+        &self, tool_query: &str, args: &[String],
+    ) -> (Result<Command, String>, GatewayObservation) {
+        let legacy = self.resolve_tool(tool_query);
+        let mut shadow = self.observe_resolution(tool_query, legacy.as_ref().ok());
+        if let (Ok(resolved),Some(vault),Ok(cwd)) = (&legacy,&self.vault_root,std::env::current_dir()) {
+            if let Some(resource)=self.registry.get(&ulvo_core::ResourceId(resolved.resolved_resource_id.clone())) {
+                if let Some((summary,decision))=crate::native_store::observe_gateway(
+                    resource,&resolved.executable_path,vault,args,&resolved.process_env,&cwd,
+                ) {
+                    shadow.duration_micros=shadow.duration_micros.saturating_add(summary.duration_micros);
+                    shadow.native=Some(summary);shadow.native_decision=Some(decision);
+                }
+            }
+        }
+        (legacy.map(|resolved| command_from_resolution(resolved, args)), shadow)
+    }
+
+    fn observe_resolution(
+        &self, query: &str, legacy: Option<&GatewayResolution>,
+    ) -> GatewayObservation {
+        let started = std::time::Instant::now();
+        let requested = self.registry.get(&ulvo_core::ResourceId(query.to_owned()));
+        let request = ResourceRequest {
+            query, required: requested, exact_id: requested.map(|r| r.resource_id.as_str()),
+            profile: Profile::Executable, facts: &[], content: None,
+        };
+        let decision = resolve_compatibility(&request, self.registry.list().into_iter().map(|resource| {
+            // The normal resolver already checked this exact path. Its fallback
+            // or a different path is not evidence for the registered location.
+            let registered_path_observed = legacy.is_some_and(|resolved| {
+                resolved.resolved_resource_id == resource.resource_id.as_str()
+                    && resource.installation_path.as_deref().is_some_and(|path| {
+                        std::path::Path::new(path) == resolved.executable_path
+                    })
+            });
+            Candidate {
+                resource, facts: &[], content: None, in_use: None,
+                availability: if registered_path_observed { Availability::Observed } else { Availability::Unknown },
+                verification: VerificationEvidence::Recorded,
+                placement: Placement::Unknown,
+            }
+        }));
+        let comparison = match (legacy.is_some(), decision.class) {
+            (true, DecisionClass::ExactCompatible) | (false, DecisionClass::NotFound) => LegacyComparison::Agree,
+            (true, DecisionClass::Incompatible | DecisionClass::NotFound)
+                | (false, DecisionClass::ExactCompatible | DecisionClass::CompatibleReuseCandidate) => LegacyComparison::Disagree,
+            _ => LegacyComparison::Inconclusive,
+        };
+        GatewayObservation {
+            ecosystem: requested.or_else(|| legacy.and_then(|r|
+                self.registry.get(&ulvo_core::ResourceId(r.resolved_resource_id.clone()))
+            )).map(|r| ecosystem_label(&r.ecosystem)),
+            legacy_resolved: legacy.is_some(), comparison, decision,
+            native:None,native_decision:None,
+            duration_micros: started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        }
+    }
+}
+
+fn command_from_resolution(resolution: GatewayResolution, args: &[String]) -> Command {
+    let mut cmd = Command::new(resolution.executable_path);
+    cmd.args(args);
+    for (key, value) in resolution.process_env {
+        cmd.env(key, value);
+    }
+    cmd
 }
 
 #[cfg(test)]

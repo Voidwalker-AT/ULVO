@@ -12,6 +12,10 @@ pub mod migration_ops;
 pub use migration_ops::*;
 pub mod gateway;
 pub use gateway::*;
+pub mod shadow_resolution;
+pub mod native_store;
+pub mod immutable_protection;
+pub mod coordinated_acquisition;
 pub mod vault_msys2;
 pub use vault_msys2::*;
 pub mod cas_storage;
@@ -117,6 +121,7 @@ pub fn probe(path: &Path, tool: &str, backend: &Backend) -> Result<String, Strin
     // Only fixed installation roots may be probed; PATH does not confer trust.
     let trusted = if cfg!(windows) {
         text.starts_with("c:/program files/") || text.starts_with("c:/windows/")
+            || std::env::var("ULVO_VAULT_ROOT").ok().is_some_and(|v| text.starts_with(&v.replace('\\', "/").to_lowercase()))
     } else {
         text.starts_with("/usr/bin/") || text.starts_with("/usr/lib/") ||
         std::env::var("HOME").ok().is_some_and(|h| text.starts_with(&format!("{h}/.rustup/toolchains/")))
@@ -158,7 +163,18 @@ pub fn run_bounded_with_env(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<String, String> {
+    run_bounded_in_directory(path, args, envs, None, timeout)
+}
+
+pub fn run_bounded_in_directory(
+    path: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    directory: Option<&Path>,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut cmd = Command::new(path);
+    if let Some(directory) = directory { cmd.current_dir(directory); }
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, v) in envs {
         cmd.env(k, v);

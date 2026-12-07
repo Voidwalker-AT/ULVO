@@ -4122,6 +4122,7 @@ name = "ulvo-core"
 version = "1.2.0"
 dependencies = [
  "serde",
+ "serde_json",
  "toml 0.8.2",
 ]
 

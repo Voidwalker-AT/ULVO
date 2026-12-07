@@ -8,6 +8,8 @@ pub(crate) fn path_key(path: &Path) -> String {
 #[cfg(windows)]
 mod native {
     use super::*;
+    #[cfg(test)]
+    mod diagnostics { include!("agent_tcp_diagnostics.rs"); }
     use std::{ffi::c_void, os::windows::{ffi::OsStringExt, io::{OwnedHandle, FromRawHandle, AsRawHandle}}};
     #[link(name = "kernel32")]
     extern "system" {
@@ -21,6 +23,80 @@ mod native {
     extern "system" {
         fn GetExtendedTcpTable(table: *mut c_void, size: *mut u32, order: i32, family: u32, class: u32, reserved: u32) -> u32;
     }
+    // We verify an established connection, not listener/bound socket entries.
+    // OWNER_PID_ALL can report a non-ESTAB state for a live accepted flow on
+    // the qualified host; the connections view supplies the exact native row.
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+
+    #[repr(C)]
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub(crate) struct MibTcpRowOwnerPid {
+        pub dw_state: u32,
+        pub dw_local_addr: u32,
+        pub dw_local_port: u32,
+        pub dw_remote_addr: u32,
+        pub dw_remote_port: u32,
+        pub dw_owning_pid: u32,
+    }
+
+    #[repr(C)]
+    pub(crate) struct MibTcpTableOwnerPid {
+        pub dw_num_entries: u32,
+        pub table: [MibTcpRowOwnerPid; 1],
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<MibTcpRowOwnerPid>() == 24);
+        assert!(std::mem::align_of::<MibTcpRowOwnerPid>() == 4);
+        assert!(std::mem::size_of::<MibTcpTableOwnerPid>() == 28);
+        assert!(std::mem::align_of::<MibTcpTableOwnerPid>() == 4);
+        assert!(core::mem::offset_of!(MibTcpTableOwnerPid, dw_num_entries) == 0);
+        assert!(core::mem::offset_of!(MibTcpTableOwnerPid, table) == 4);
+        assert!(core::mem::offset_of!(MibTcpRowOwnerPid, dw_state) == 0);
+        assert!(core::mem::offset_of!(MibTcpRowOwnerPid, dw_local_addr) == 4);
+        assert!(core::mem::offset_of!(MibTcpRowOwnerPid, dw_local_port) == 8);
+        assert!(core::mem::offset_of!(MibTcpRowOwnerPid, dw_remote_addr) == 12);
+        assert!(core::mem::offset_of!(MibTcpRowOwnerPid, dw_remote_port) == 16);
+        assert!(core::mem::offset_of!(MibTcpRowOwnerPid, dw_owning_pid) == 20);
+    };
+
+    pub(crate) fn parse_tcp_table_owner_pid(bytes: &[u8]) -> Result<(u32, &[MibTcpRowOwnerPid]), String> {
+        if (bytes.as_ptr() as usize) % std::mem::align_of::<u32>() != 0 {
+            return Err("TCP table buffer is not aligned to 4-byte boundary".into());
+        }
+        if bytes.len() < std::mem::size_of::<u32>() {
+            return Err("TCP table buffer is truncated: smaller than header".into());
+        }
+        let num_entries = unsafe { *(bytes.as_ptr() as *const u32) };
+        let row_count = num_entries as usize;
+        let header_size = std::mem::size_of::<u32>();
+        let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+        let required_bytes = row_count
+            .checked_mul(row_size)
+            .and_then(|r| r.checked_add(header_size))
+            .ok_or_else(|| "TCP table entry count causes integer overflow".to_string())?;
+
+        if bytes.len() < required_bytes {
+            return Err(format!(
+                "TCP table buffer is truncated: contains {} bytes, but {row_count} entries require {required_bytes} bytes",
+                bytes.len()
+            ));
+        }
+
+        let table_ptr = unsafe { bytes.as_ptr().add(header_size) as *const MibTcpRowOwnerPid };
+        let rows = unsafe { std::slice::from_raw_parts(table_ptr, row_count) };
+        Ok((num_entries, rows))
+    }
+
+    fn owns_row(row: &MibTcpRowOwnerPid, local: std::net::SocketAddrV4, peer: std::net::SocketAddrV4, pid: u32) -> bool {
+        row.dw_state == 5
+            && row.dw_local_addr == u32::from_ne_bytes(peer.ip().octets())
+            && u16::from_be((row.dw_local_port & 0xffff) as u16) == peer.port()
+            && row.dw_remote_addr == u32::from_ne_bytes(local.ip().octets())
+            && u16::from_be((row.dw_remote_port & 0xffff) as u16) == local.port()
+            && row.dw_owning_pid == pid
+    }
+
     pub(crate) struct AgentProcess { handle: OwnedHandle, pub pid: u32, pub created: u64, pub executable: PathBuf }
     impl AgentProcess {
         pub fn open(pid: u32) -> Result<Self, String> {
@@ -74,25 +150,38 @@ mod native {
         fn owns_connection_snapshot(&self, stream: &std::net::TcpStream) -> Result<(), String> {
             let std::net::SocketAddr::V4(local) = stream.local_addr().map_err(|e| e.to_string())? else { return Err("agent client address is not IPv4".into()); };
             let std::net::SocketAddr::V4(peer) = stream.peer_addr().map_err(|e| e.to_string())? else { return Err("agent endpoint is not IPv4".into()); };
+            #[cfg(test)] diagnostics::attempt(self,local,peer);
             if !peer.ip().is_loopback() || self.exited(Duration::ZERO)? { return Err("agent endpoint lifetime is uncertain".into()); }
             let mut size = 0u32;
-            let first = unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, 2, 5, 0) };
+            let first = unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, 2, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) };
+            #[cfg(test)] diagnostics::size_query(first,size);
             if first != 122 { return Err(format!("TCP ownership inspection is uncertain: error {first}")); }
             for _ in 0..3 {
                 if !(4..=16 * 1024 * 1024).contains(&size) { return Err("TCP ownership table size is invalid".into()); }
                 let mut words = vec![0u32; (size as usize).div_ceil(4)];
-                let result = unsafe { GetExtendedTcpTable(words.as_mut_ptr() as *mut _, &mut size, 0, 2, 5, 0) };
+                #[cfg(test)] let allocated=size;
+                let result = unsafe { GetExtendedTcpTable(words.as_mut_ptr() as *mut _, &mut size, 0, 2, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) };
+                #[cfg(test)] diagnostics::table_query(result,allocated,size);
                 if result == 122 { continue; }
                 if result != 0 { return Err(format!("TCP ownership inspection is uncertain: error {result}")); }
-                let count = words[0] as usize;
-                if count > (words.len() - 1) / 6 { return Err("TCP ownership table is truncated".into()); }
-                for row in words[1..1 + count * 6].chunks_exact(6) {
-                    if row[0] == 5 && row[1] == u32::from_ne_bytes(peer.ip().octets())
-                        && u16::from_be(row[2] as u16) == peer.port()
-                        && row[3] == u32::from_ne_bytes(local.ip().octets())
-                        && u16::from_be(row[4] as u16) == local.port() && row[5] == self.pid {
-                        return if self.exited(Duration::ZERO)? { Err("agent exited during TCP ownership verification".into()) } else { Ok(()) };
+
+                let byte_slice = unsafe {
+                    std::slice::from_raw_parts(words.as_ptr() as *const u8, size as usize)
+                };
+                let (_count, rows) = parse_tcp_table_owner_pid(byte_slice)?;
+                #[cfg(test)] diagnostics::rows(_count,rows,local,peer,self.pid);
+
+                let mut found = false;
+                for row in rows {
+                    if owns_row(row, local, peer, self.pid) {
+                        found = true;
+                        break;
                     }
+                }
+
+                if found {
+                    #[cfg(test)] diagnostics::before_final_liveness();
+                    return if self.exited(Duration::ZERO)? { Err("agent exited during TCP ownership verification".into()) } else { Ok(()) };
                 }
                 return Err("connected endpoint is not owned by the verified agent process; token not sent".into());
             }
@@ -102,6 +191,7 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
         #[test]
         fn process_lifetime_child() {
             if std::env::var_os("ULVO_NATIVE_HANDLE_TEST_CHILD").is_some() {
@@ -109,6 +199,7 @@ mod native {
                 std::io::stdin().read_exact(&mut [0u8; 1]).unwrap();
             }
         }
+
         #[test]
         fn handle_observes_original_lifetime_after_exit() {
             use std::{process::{Command, Stdio}, io::Write};
@@ -124,9 +215,116 @@ mod native {
             assert_eq!(process.exit_code().unwrap(), Some(0));
             assert!(child.wait().unwrap().success());
         }
+
         #[test]
         fn inaccessible_identity_is_error_not_ownership() {
             assert!(AgentProcess::open(u32::MAX).is_err());
+        }
+
+        #[test]
+        fn owns_connection_verifies_local_listener() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let process = AgentProcess::open(std::process::id()).unwrap();
+            let (ownership,report)=diagnostics::observe(&process,&client,Duration::from_secs(1));
+            println!("tcp_ownership_trace={report}");
+            assert!(ownership.is_ok(), "self-listener ownership: {ownership:?}");
+            drop(server);
+            drop(client);
+            drop(listener);
+        }
+
+        #[test]
+        fn owns_connection_rejects_unrelated_genuine_process() {
+            use std::{process::{Command, Stdio}, io::Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (server, _) = listener.accept().unwrap();
+
+            // Spawn a genuine separate child process; PID arithmetic is strictly prohibited
+            let mut unrelated_child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "agent_process::native::tests::process_lifetime_child", "--test-threads=1"])
+                .env("ULVO_NATIVE_HANDLE_TEST_CHILD", "1")
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let unrelated_process = AgentProcess::open(unrelated_child.id()).unwrap();
+
+            // Verify that querying ownership against this genuine external process fails closed
+            assert!(unrelated_process.owns_connection(&client, Duration::from_millis(50)).is_err());
+
+            // Clean up child process
+            unrelated_child.stdin.take().unwrap().write_all(b"done\n").unwrap();
+            let _ = unrelated_child.wait();
+            drop(server);
+            drop(client);
+            drop(listener);
+        }
+
+        #[test]
+        fn tcp_table_parser_rejects_unaligned_buffer() {
+            let buffer = [0u8; 64];
+            let unaligned = &buffer[1..];
+            assert!(parse_tcp_table_owner_pid(unaligned).is_err());
+        }
+
+        #[test]
+        fn tcp_table_parser_rejects_truncated_header() {
+            assert!(parse_tcp_table_owner_pid(&[]).is_err());
+            let small = [0u8; 3];
+            assert!(parse_tcp_table_owner_pid(&small).is_err());
+        }
+
+        #[test]
+        fn tcp_table_parser_rejects_truncated_rows() {
+            let mut words = [0u32; 7]; // 28 bytes
+            words[0] = 3; // Declares 3 entries (requires 4 + 72 = 76 bytes)
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+            assert!(parse_tcp_table_owner_pid(bytes).is_err());
+        }
+
+        #[test]
+        fn tcp_table_parser_rejects_overflowing_entry_count() {
+            let mut words = [0u32; 4];
+            words[0] = u32::MAX;
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+            assert!(parse_tcp_table_owner_pid(bytes).is_err());
+        }
+
+        #[test]
+        fn tcp_table_parser_accepts_valid_buffer_with_exact_layout() {
+            // 1 header + 2 rows of 6 DWORDs = 13 DWORDs = 52 bytes
+            let mut words = [0u32; 13];
+            words[0] = 2; // 2 rows
+            // Row 0
+            words[1] = 5; // state ESTABLISHED
+            words[2] = 0x0100007F; // 127.0.0.1
+            words[3] = 0x0000FEBD; // port 48590 in network byte order
+            words[4] = 0x0100007F; // 127.0.0.1
+            words[5] = 0x00003412; // port 0x1234
+            words[6] = 1234; // pid
+            // Row 1
+            words[7] = 2; // state LISTEN
+            words[8] = 0;
+            words[9] = 0x00005000; // port 80
+            words[10] = 0;
+            words[11] = 0;
+            words[12] = 5678; // pid
+
+            let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+            let (count, rows) = parse_tcp_table_owner_pid(bytes).unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].dw_state, 5);
+            assert_eq!(rows[0].dw_local_addr, 0x0100007F);
+            assert_eq!(rows[0].dw_local_port, 0x0000FEBD);
+            assert_eq!(rows[0].dw_remote_addr, 0x0100007F);
+            assert_eq!(rows[0].dw_remote_port, 0x00003412);
+            assert_eq!(rows[0].dw_owning_pid, 1234);
+
+            assert_eq!(rows[1].dw_state, 2);
+            assert_eq!(rows[1].dw_owning_pid, 5678);
         }
     }
 }

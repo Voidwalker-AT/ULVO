@@ -246,6 +246,8 @@ fn plan_bound_reclamation_enforces_plan_id_leases_and_journals_in_disposable_vau
         plan_id: String::new(),
         vault_root: v.to_string_lossy().into_owned(),
         created_at_unix: now,
+        approved_by: Some("operator:test".into()),
+        approval_scope: Some("disposable_vault_test_only".into()),
         approved_targets: vec![
             ApprovedReclamationTarget {
                 environment_id: "env_plan_ok".into(),
@@ -305,6 +307,105 @@ fn plan_bound_reclamation_enforces_plan_id_leases_and_journals_in_disposable_vau
     assert!(e_nolease.join("keep_nolease.bin").is_file(), "missing lease must remain protected");
     assert!(e_active.join("keep_active.bin").is_file(), "active PID lease must remain protected");
     assert!(e_unapproved.join("keep_unapproved.bin").is_file(), "unapproved sibling must remain untouched");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+
+#[test]
+fn plan_bound_reclamation_adversarial_auth_dup_vault_and_lock_contention() {
+    use ulvo_core::{ApprovedReclamationPlan, ApprovedReclamationTarget, PlanReclamationStatus};
+
+    let base = mk_vault("plan_adversarial");
+    let v = base.join("vault");
+    let ep = v.join("environments").join("python");
+    let now = 1_765_000_000u64;
+
+    let e1 = ep.join("env_adv_1");
+    fs::create_dir_all(&e1).unwrap();
+    let o1 = EnvironmentOwnershipRecord::new(
+        "env_adv_1".into(),
+        base.join("p1").to_string_lossy().into(),
+        v.to_string_lossy().into(),
+        "spec_adv".into(),
+        999_999,
+        now - 3600,
+    );
+    fs::write(e1.join(".ulvo_ownership.json"), serde_json::to_string(&o1).unwrap()).unwrap();
+    let l1 = EnvironmentLease {
+        lease_id: "l_adv".into(),
+        environment_id: "env_adv_1".into(),
+        project_path: base.join("p1").to_string_lossy().into(),
+        environment_path: e1.to_string_lossy().into(),
+        state: EnvironmentLifecycleState::Reclaimable,
+        active_pids: vec![],
+        leased_processes: vec![],
+        created_at_unix: now - 3600,
+        updated_at_unix: now - 3600,
+        lease_timeout_seconds: 300,
+        owner_token: "adv".into(),
+        python_version: None,
+        specification_hash: Some("spec_adv".into()),
+    };
+    fs::write(e1.join(".ulvo_lease.json"), serde_json::to_string(&l1).unwrap()).unwrap();
+    fs::write(e1.join("payload.bin"), vec![9u8; 16384]).unwrap();
+
+    let orch = ProjectOrchestrator::new(v.clone()).unwrap();
+
+    // 1. Valid content hash WITHOUT explicit approval_scope/approved_by -> MUST FAIL on apply!
+    let mut unauth_plan = ApprovedReclamationPlan {
+        schema_version: 1,
+        plan_id: String::new(),
+        vault_root: v.to_string_lossy().into_owned(),
+        created_at_unix: now,
+        approved_by: None,
+        approval_scope: None,
+        approved_targets: vec![ApprovedReclamationTarget {
+            environment_id: "env_adv_1".into(),
+            environment_path: e1.to_string_lossy().into_owned(),
+            expected_project_path: None,
+            expected_specification_hash: Some("spec_adv".into()),
+        }],
+    };
+    unauth_plan.plan_id = ProjectOrchestrator::compute_reclamation_plan_id(&unauth_plan);
+    let unauth_path = base.join("unauth_plan.json");
+    fs::write(&unauth_path, serde_json::to_string_pretty(&unauth_plan).unwrap()).unwrap();
+    let unauth_err = orch.reclaim_approved_plan(&unauth_path, false).unwrap_err();
+    assert!(unauth_err.contains("not authorization"), "hash alone must not authorize apply: {unauth_err}");
+    assert!(e1.exists(), "unauthorized plan must not delete target");
+
+    // 2. Duplicate target IDs -> MUST FAIL CLOSED
+    let mut dup_plan = unauth_plan.clone();
+    dup_plan.approved_by = Some("op".into());
+    dup_plan.approval_scope = Some("scope".into());
+    dup_plan.approved_targets.push(dup_plan.approved_targets[0].clone());
+    dup_plan.plan_id = ProjectOrchestrator::compute_reclamation_plan_id(&dup_plan);
+    let dup_path = base.join("dup_plan.json");
+    fs::write(&dup_path, serde_json::to_string_pretty(&dup_plan).unwrap()).unwrap();
+    assert!(orch.reclaim_approved_plan(&dup_path, false).unwrap_err().contains("duplicate"));
+
+    // 3. Wrong vault_root -> MUST FAIL CLOSED
+    let mut wrong_v = unauth_plan.clone();
+    wrong_v.approved_by = Some("op".into());
+    wrong_v.approval_scope = Some("scope".into());
+    wrong_v.vault_root = base.join("other_vault").to_string_lossy().into_owned();
+    wrong_v.plan_id = ProjectOrchestrator::compute_reclamation_plan_id(&wrong_v);
+    let wv_path = base.join("wrong_vault.json");
+    fs::write(&wv_path, serde_json::to_string_pretty(&wrong_v).unwrap()).unwrap();
+    assert!(orch.reclaim_approved_plan(&wv_path, false).unwrap_err().contains("vault_root mismatch"));
+
+    // 4. Changed specification_hash after approval -> BLOCKED (target preserved)
+    let mut spec_mismatch = unauth_plan.clone();
+    spec_mismatch.approved_by = Some("op".into());
+    spec_mismatch.approval_scope = Some("scope".into());
+    spec_mismatch.approved_targets[0].expected_specification_hash = Some("different_spec".into());
+    spec_mismatch.plan_id = ProjectOrchestrator::compute_reclamation_plan_id(&spec_mismatch);
+    let sm_path = base.join("spec_mismatch.json");
+    fs::write(&sm_path, serde_json::to_string_pretty(&spec_mismatch).unwrap()).unwrap();
+    let sm_j = orch.reclaim_approved_plan(&sm_path, false).unwrap();
+    assert_eq!(sm_j.blocked_count, 1);
+    assert_eq!(sm_j.entries[0].status, PlanReclamationStatus::Blocked);
+    assert!(e1.exists(), "specification_hash mismatch must preserve target");
 
     let _ = fs::remove_dir_all(&base);
 }
