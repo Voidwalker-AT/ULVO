@@ -1,17 +1,26 @@
 //! Native ephemeral execution contexts for Node.js/TypeScript and .NET/C# projects.
 //!
-//! Coordinates host-installed native toolchains (`node`/`npm`, `dotnet`) with session-scoped
-//! temporary scratch directories under `<vault>/scratch/sessions/<session_id>` and shared
-//! `EnvironmentOwnershipRecord` / `NativeExecutionReceipt` contracts — without creating
-//! permanent per-project environments or forcing non-Python stacks into Python venvs.
+//! Enforces:
+//! - Authoritative unique session IDs (millis + pid + atomic seq + spec hash prefix)
+//! - Canonical host runtime resolution (executable path + version)
+//! - Transitive dependency specification fingerprinting
+//! - Isolated session workspace / MSBuild output redirection so original project
+//!   `node_modules`, `package-lock.json`, `bin`, and `obj` are never mutated
+//! - Bounded process execution (explicit timeout + child termination + bounded output)
+//! - Receipt consistency (`lease_state`, `timed_out`, `retained_instances`, `retention_reason`)
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ulvo_core::{
-    CleanupVerdict, EnvironmentLifecycleState, EnvironmentOwnershipRecord, NativeExecutionReceipt, SessionRecord,
-    SessionStatus,
+    CleanupVerdict, EnvironmentLifecycleState, EnvironmentOwnershipRecord, NativeExecutionReceipt,
+    SessionRecord, SessionStatus,
 };
+
+static NATIVE_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 262_144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeEcosystemKind {
@@ -28,6 +37,13 @@ impl NativeEcosystemKind {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedNativeRuntime {
+    pub executable: PathBuf,
+    pub version: String,
+    pub package_manager: Option<(PathBuf, String)>,
+}
+
 /// Detect native ecosystem from project root files (lockfile/manifest authority).
 pub fn detect_native_ecosystem(project_root: &Path) -> Option<NativeEcosystemKind> {
     if project_root.join("package.json").is_file() {
@@ -36,7 +52,11 @@ pub fn detect_native_ecosystem(project_root: &Path) -> Option<NativeEcosystemKin
     if let Ok(entries) = std::fs::read_dir(project_root) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_lowercase();
-            if name.ends_with(".csproj") || name.ends_with(".sln") || name.ends_with(".slnx") || name == "global.json" {
+            if name.ends_with(".csproj")
+                || name.ends_with(".sln")
+                || name.ends_with(".slnx")
+                || name == "global.json"
+            {
                 return Some(NativeEcosystemKind::DotNetCSharp);
             }
         }
@@ -44,74 +64,312 @@ pub fn detect_native_ecosystem(project_root: &Path) -> Option<NativeEcosystemKin
     None
 }
 
-/// Compute a deterministic SHA-256 fingerprint over native dependency authority files.
-pub fn compute_native_spec_hash(project_root: &Path, kind: NativeEcosystemKind) -> Result<String, String> {
-    let mut payload = format!("ecosystem={};", kind.label());
-    let candidates: Vec<PathBuf> = match kind {
-        NativeEcosystemKind::NodeTypeScript => vec![
-            project_root.join("package.json"),
-            project_root.join("package-lock.json"),
-            project_root.join("tsconfig.json"),
-        ],
-        NativeEcosystemKind::DotNetCSharp => {
-            let mut v = vec![
-                project_root.join("global.json"),
-                project_root.join("packages.lock.json"),
-                project_root.join("NuGet.Config"),
-            ];
-            if let Ok(entries) = std::fs::read_dir(project_root) {
-                let mut extras: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-                        n.ends_with(".csproj") || n.ends_with(".sln") || n.ends_with(".slnx")
-                    })
-                    .collect();
-                extras.sort();
-                v.extend(extras);
-            }
-            v
-        }
+fn find_in_path(tool: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![
+            format!("{tool}.exe"),
+            format!("{tool}.cmd"),
+            tool.to_string(),
+        ]
+    } else {
+        vec![tool.to_string()]
     };
-    for p in candidates {
-        if p.is_file() {
-            let bytes = std::fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?;
-            let h = ulvo_adapters::sha256_hex(&bytes);
-            payload.push_str(&format!("{}={};", p.file_name().unwrap_or_default().to_string_lossy(), h));
+    for dir in std::env::split_paths(&path_var) {
+        for c in &candidates {
+            let p = dir.join(c);
+            if p.is_file() {
+                return Some(ulvo_core::strip_unc_prefix(
+                    &p.canonicalize().unwrap_or(p),
+                ));
+            }
         }
+    }
+    None
+}
+
+fn probe_version(exe: &Path) -> Result<String, String> {
+    let out = Command::new(exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed probing version of {}: {e}", exe.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "version probe for {} exited with {:?}",
+            exe.display(),
+            out.status.code()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Resolve canonical native runtime executable path and version (never raw PATH string alone).
+pub fn resolve_native_runtime(kind: NativeEcosystemKind) -> Result<ResolvedNativeRuntime, String> {
+    match kind {
+        NativeEcosystemKind::NodeTypeScript => {
+            let node = find_in_path("node")
+                .ok_or_else(|| "canonical node executable not found on PATH".to_string())?;
+            let node_ver = probe_version(&node)?;
+            let pm = find_in_path("npm").and_then(|npm| {
+                probe_version(&npm).ok().map(|v| (npm, v))
+            });
+            Ok(ResolvedNativeRuntime {
+                executable: node,
+                version: node_ver,
+                package_manager: pm,
+            })
+        }
+        NativeEcosystemKind::DotNetCSharp => {
+            let dotnet = find_in_path("dotnet")
+                .ok_or_else(|| "canonical dotnet SDK executable not found on PATH".to_string())?;
+            let ver = probe_version(&dotnet)?;
+            Ok(ResolvedNativeRuntime {
+                executable: dotnet,
+                version: ver,
+                package_manager: None,
+            })
+        }
+    }
+}
+
+fn collect_transitive_spec_files(project_root: &Path, kind: NativeEcosystemKind) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(project_root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 || ulvo_adapters::is_reparse_point(&dir) {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if ulvo_adapters::is_reparse_point(&p) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                let lower = name.to_lowercase();
+                if p.is_dir() {
+                    if matches!(
+                        lower.as_str(),
+                        ".git" | "node_modules" | "bin" | "obj" | "target" | ".ulvo"
+                    ) {
+                        continue;
+                    }
+                    stack.push((p, depth + 1));
+                } else if p.is_file() {
+                    let is_spec = match kind {
+                        NativeEcosystemKind::NodeTypeScript => matches!(
+                            lower.as_str(),
+                            "package.json" | "package-lock.json" | "tsconfig.json" | ".npmrc"
+                        ),
+                        NativeEcosystemKind::DotNetCSharp => {
+                            lower.ends_with(".csproj")
+                                || lower.ends_with(".sln")
+                                || lower.ends_with(".slnx")
+                                || matches!(
+                                    lower.as_str(),
+                                    "global.json"
+                                        | "packages.lock.json"
+                                        | "nuget.config"
+                                        | "directory.build.props"
+                                        | "directory.build.targets"
+                                        | "directory.packages.props"
+                                )
+                        }
+                    };
+                    if is_spec {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Compute a deterministic SHA-256 fingerprint over transitive native dependency authority files.
+pub fn compute_native_spec_hash(
+    project_root: &Path,
+    kind: NativeEcosystemKind,
+) -> Result<String, String> {
+    let mut payload = format!(
+        "ecosystem={};os={};arch={};",
+        kind.label(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let specs = collect_transitive_spec_files(project_root, kind);
+    for p in specs {
+        let rel = p.strip_prefix(project_root).unwrap_or(&p);
+        let bytes =
+            std::fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?;
+        let h = ulvo_adapters::sha256_hex(&bytes);
+        payload.push_str(&format!("{}={};", rel.to_string_lossy(), h));
     }
     Ok(ulvo_adapters::sha256_hex(payload.as_bytes()))
 }
 
-/// Execute a command inside a session-scoped temporary native context for Node/TS or .NET/C#,
-/// automatically cleaning up the scratch session directory on completion.
+fn generate_unique_native_session_id(spec_hash: &str) -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = NATIVE_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prefix: String = spec_hash.chars().take(8).collect();
+    format!("sess_{}_{}_{}_{}", millis, std::process::id(), seq, prefix)
+}
+
+fn copy_project_for_isolated_session(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("failed creating {}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| format!("failed reading {}: {e}", src.display()))?
+        .flatten()
+    {
+        let p = entry.path();
+        if ulvo_adapters::is_reparse_point(&p) {
+            continue;
+        }
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_lowercase();
+        if matches!(lower.as_str(), ".git" | "node_modules" | "bin" | "obj" | "target") {
+            continue;
+        }
+        let target = dst.join(&name);
+        if p.is_dir() {
+            copy_project_for_isolated_session(&p, &target)?;
+        } else if p.is_file() {
+            std::fs::copy(&p, &target)
+                .map_err(|e| format!("failed copying {} -> {}: {e}", p.display(), target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> (String, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() + n <= limit {
+                    buf.extend_from_slice(&chunk[..n]);
+                } else {
+                    let rem = limit.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..rem]);
+                    truncated = true;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+fn run_bounded_child(mut cmd: Command, timeout: Duration) -> Result<(i32, bool, String, String), String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning native command: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|r| read_bounded(r, MAX_CAPTURED_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_bounded(r, MAX_CAPTURED_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let (stdout, _) = out_handle.join().unwrap_or_default();
+    let (stderr, _) = err_handle.join().unwrap_or_default();
+    let exit_code = if timed_out {
+        124
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(1)
+    };
+    Ok((exit_code, timed_out, stdout, stderr))
+}
+
+/// Execute a command inside a session-scoped, isolated native context for Node/TS or .NET/C#.
 pub fn run_native_ephemeral_session(
     vault_root: &Path,
     project_root: &Path,
     kind: NativeEcosystemKind,
     command_args: &[String],
 ) -> Result<(NativeExecutionReceipt, String, String), String> {
+    run_native_ephemeral_session_with_options(
+        vault_root,
+        project_root,
+        kind,
+        command_args,
+        None,
+        Duration::from_secs(60),
+    )
+}
+
+pub fn run_native_ephemeral_session_with_options(
+    vault_root: &Path,
+    project_root: &Path,
+    kind: NativeEcosystemKind,
+    command_args: &[String],
+    execution_id: Option<&str>,
+    timeout: Duration,
+) -> Result<(NativeExecutionReceipt, String, String), String> {
     if command_args.is_empty() {
         return Err("command_args cannot be empty".to_string());
     }
     let total_start = Instant::now();
+    let resolved = resolve_native_runtime(kind)?;
     let spec_hash = compute_native_spec_hash(project_root, kind)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let pid = std::process::id();
-    let sid = format!("sess_native_{}_{}_{}", kind.label(), pid, &spec_hash[..8]);
+    let sid = generate_unique_native_session_id(&spec_hash);
     let instance_id = format!("inst_{sid}");
 
     let scratch_root = vault_root.join("scratch").join("sessions");
     std::fs::create_dir_all(&scratch_root)
         .map_err(|e| format!("failed to create scratch sessions dir: {e}"))?;
     let session_dir = scratch_root.join(&sid);
-    let temp_ctx = session_dir.join("ctx");
-    std::fs::create_dir_all(&temp_ctx)
+    let work_dir = session_dir.join("work");
+    let ctx_dir = session_dir.join("ctx");
+    std::fs::create_dir_all(&ctx_dir)
         .map_err(|e| format!("failed to create native session ctx dir: {e}"))?;
 
-    // Establish crash-recoverable ownership & Materializing metadata before execution
-    let canon_proj = project_root.canonicalize().unwrap_or_else(|_| project_root.to_path_buf());
+    // Crash-recovery invariant: establish ownership & Materializing metadata BEFORE staging work
+    let canon_proj = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
     let own = EnvironmentOwnershipRecord::new(
         instance_id.clone(),
         canon_proj.to_string_lossy().into_owned(),
@@ -122,99 +380,176 @@ pub fn run_native_ephemeral_session(
     );
     ulvo_adapters::write_atomic(
         &session_dir.join(".ulvo_session_ownership.json"),
-        serde_json::to_string_pretty(&own).map_err(|e| e.to_string())?.as_bytes(),
+        serde_json::to_string_pretty(&own)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
     )?;
+
+    let mut resolved_resources = vec![format!(
+        "runtime:{}:{}@{}",
+        kind.label(),
+        resolved.executable.display(),
+        resolved.version
+    )];
+    if let Some((ref pm_exe, ref pm_ver)) = resolved.package_manager {
+        resolved_resources.push(format!(
+            "package_manager:npm:{}@{}",
+            pm_exe.display(),
+            pm_ver
+        ));
+    }
 
     let mut rec = SessionRecord {
         schema_version: 1,
         session_id: sid.clone(),
         instance_id: instance_id.clone(),
         project_root: canon_proj.to_string_lossy().into_owned(),
-        project_name: project_root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into()),
+        project_name: project_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".into()),
         spec_hash: spec_hash.clone(),
         portable_spec_hash: spec_hash.clone(),
-        runtime_executable: command_args[0].clone(),
-        materialized_path: temp_ctx.to_string_lossy().into_owned(),
+        runtime_executable: resolved.executable.to_string_lossy().into_owned(),
+        materialized_path: work_dir.to_string_lossy().into_owned(),
         scratch_root: scratch_root.to_string_lossy().into_owned(),
         owner_pid: pid,
         owner_pid_creation_time: ulvo_adapters::get_process_creation_time(pid),
         created_at_unix: now,
         updated_at_unix: now,
-        status: SessionStatus::Active,
-        command_count: 1,
-        materialization_ms: total_start.elapsed().as_millis() as u64,
-        resolved_resources: vec![format!("native_ecosystem:{}", kind.label())],
+        status: SessionStatus::Materializing,
+        command_count: 0,
+        materialization_ms: 0,
+        resolved_resources: resolved_resources.clone(),
     };
     ulvo_adapters::write_atomic(
         &session_dir.join(".ulvo_session.json"),
-        serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())?.as_bytes(),
+        serde_json::to_string_pretty(&rec)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
     )?;
 
-    let mat_ms = rec.materialization_ms;
-    let exec_start = Instant::now();
-    let mut cmd = Command::new(&command_args[0]);
-    cmd.args(&command_args[1..]).current_dir(project_root);
+    // Copy project source into isolated session workspace so original project node_modules/bin/obj are NEVER mutated
+    copy_project_for_isolated_session(project_root, &work_dir)?;
+
+    let mat_ms = total_start.elapsed().as_millis() as u64;
+    rec.status = SessionStatus::Active;
+    rec.command_count = 1;
+    rec.materialization_ms = mat_ms;
+    ulvo_adapters::write_atomic(
+        &session_dir.join(".ulvo_session.json"),
+        serde_json::to_string_pretty(&rec)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+    )?;
+
+    // Resolve command executable canonically when caller passes "node", "npm", or "dotnet"
+    let first_arg = command_args[0].as_str();
+    let exe_to_run: PathBuf = match (kind, first_arg) {
+        (NativeEcosystemKind::NodeTypeScript, "node") => resolved.executable.clone(),
+        (NativeEcosystemKind::NodeTypeScript, "npm") => resolved
+            .package_manager
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| PathBuf::from(first_arg)),
+        (NativeEcosystemKind::DotNetCSharp, "dotnet") => resolved.executable.clone(),
+        _ => PathBuf::from(first_arg),
+    };
+
+    let mut cmd = Command::new(&exe_to_run);
+    cmd.args(&command_args[1..]).current_dir(&work_dir);
+
     match kind {
         NativeEcosystemKind::NodeTypeScript => {
-            // Isolate temporary npm cache/tmp inside session context without polluting project node_modules
-            cmd.env("npm_config_tmp", temp_ctx.join("npm_tmp"));
+            let npm_cache = vault_root.join("packages").join("node").join("npm-cache");
+            let _ = std::fs::create_dir_all(&npm_cache);
+            resolved_resources.push(format!("cache:npm:{}", npm_cache.display()));
+            cmd.env("npm_config_cache", &npm_cache);
+            cmd.env("npm_config_tmp", ctx_dir.join("npm_tmp"));
             cmd.env("ULVO_NATIVE_SESSION_ID", &sid);
         }
         NativeEcosystemKind::DotNetCSharp => {
-            // Isolate DOTNET_CLI_HOME & TEMP inside session context while reusing canonical NuGet cache
-            cmd.env("DOTNET_CLI_HOME", temp_ctx.join("dotnet_home"));
+            let nuget_cache = vault_root.join("packages").join("dotnet").join("nuget");
+            let _ = std::fs::create_dir_all(&nuget_cache);
+            resolved_resources.push(format!("cache:nuget:{}", nuget_cache.display()));
+            let appdata_dir = ctx_dir.join("appdata");
+            let localappdata_dir = ctx_dir.join("localappdata");
+            let _ = std::fs::create_dir_all(&appdata_dir);
+            let _ = std::fs::create_dir_all(&localappdata_dir);
+            cmd.env("APPDATA", &appdata_dir);
+            cmd.env("LOCALAPPDATA", &localappdata_dir);
+            if cfg!(windows) {
+                if std::env::var_os("ProgramData").is_none() {
+                    cmd.env("ProgramData", r"C:\ProgramData");
+                }
+                if std::env::var_os("ProgramFiles(x86)").is_none() {
+                    cmd.env("ProgramFiles(x86)", r"C:\Program Files (x86)");
+                }
+            }
+            cmd.env("NUGET_PACKAGES", &nuget_cache);
+            cmd.env("DOTNET_CLI_HOME", ctx_dir.join("dotnet_home"));
             cmd.env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
             cmd.env("DOTNET_NOLOGO", "1");
             cmd.env("ULVO_NATIVE_SESSION_ID", &sid);
         }
     }
 
-    let output = cmd.output().map_err(|e| {
-        let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
-        format!("failed executing native {} command '{}': {e}", kind.label(), command_args[0])
-    })?;
+    let exec_start = Instant::now();
+    let (exit_code, timed_out, stdout, stderr) = run_bounded_child(cmd, timeout)?;
     let exec_ms = exec_start.elapsed().as_millis() as u64;
-    let exit_code = output.status.code().unwrap_or(1);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    // Safe bottom-up session cleanup
+    // Safe bottom-up session cleanup with truthful lease_state & retention reporting
     let clean_start = Instant::now();
-    let cleanup_verdict = match ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root) {
-        Ok(_) => CleanupVerdict::ReclaimedSuccess,
-        Err(e) => {
-            rec.status = SessionStatus::FailedReclamation;
-            let _ = ulvo_adapters::write_atomic(
-                &session_dir.join(".ulvo_session.json"),
-                serde_json::to_string_pretty(&rec).unwrap_or_default().as_bytes(),
-            );
-            CleanupVerdict::FailedReclamation { reason: e }
-        }
-    };
+    let (cleanup_verdict, lease_state, retained_instances, retention_reason) =
+        match ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root) {
+            Ok(_) => (
+                CleanupVerdict::ReclaimedSuccess,
+                EnvironmentLifecycleState::Reclaimed,
+                Vec::new(),
+                None,
+            ),
+            Err(e) => {
+                rec.status = SessionStatus::FailedReclamation;
+                let _ = ulvo_adapters::write_atomic(
+                    &session_dir.join(".ulvo_session.json"),
+                    serde_json::to_string_pretty(&rec)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                (
+                    CleanupVerdict::FailedReclamation { reason: e.clone() },
+                    EnvironmentLifecycleState::Ready,
+                    vec![session_dir.to_string_lossy().into_owned()],
+                    Some(format!("failed_reclamation: {e}")),
+                )
+            }
+        };
     let clean_ms = clean_start.elapsed().as_millis() as u64;
 
     let receipt = NativeExecutionReceipt {
         schema_version: "1.0".to_string(),
-        execution_id: Some(format!("exec_{sid}")),
+        execution_id: execution_id
+            .map(str::to_string)
+            .or_else(|| Some(format!("exec_{sid}"))),
         session_id: sid,
         instance_id,
         project_id: canon_proj.to_string_lossy().into_owned(),
         spec_hash: spec_hash.clone(),
         portable_spec_hash: spec_hash,
-        resolved_resources: vec![format!("native_ecosystem:{}", kind.label())],
-        materialized_path: temp_ctx.to_string_lossy().into_owned(),
-        runtime_executable: command_args[0].clone(),
+        resolved_resources,
+        materialized_path: work_dir.to_string_lossy().into_owned(),
+        runtime_executable: resolved.executable.to_string_lossy().into_owned(),
         native_exit_code: exit_code,
         duration_ms: total_start.elapsed().as_millis() as u64,
         materialization_ms: mat_ms,
         execution_ms: exec_ms,
         cleanup_ms: clean_ms,
-        timed_out: false,
-        lease_state: EnvironmentLifecycleState::Reclaimed,
+        timed_out,
+        lease_state,
         cleanup_verdict,
         retained_resources: Vec::new(),
-        retained_instances: Vec::new(),
-        retention_reason: None,
+        retained_instances,
+        retention_reason,
     };
 
     Ok((receipt, stdout, stderr))
