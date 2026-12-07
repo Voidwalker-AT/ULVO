@@ -150,3 +150,51 @@ fn dotnet_session_fingerprints_transitive_props_and_isolates_real_csharp_build()
 
     let _ = fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn node_session_kills_grandchild_process_tree_on_timeout_and_reuses_canonical_npm_cache() {
+    let base = std::env::temp_dir().join(format!("ulvo_ne_tree_cache_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let vault = base.join("vault");
+    let proj = base.join("tree_app");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("package.json"), r#"{"name":"tree_app","version":"1.0.0"}"#).unwrap();
+
+    // Spawn a child node process that spawns a grandchild node process and prints grandchild PID
+    let marker_file = base.join("grandchild_pid.txt");
+    let script = format!(
+        "const {{spawn}}=require('child_process'), fs=require('fs'); const gc=spawn(process.execPath,['-e','setTimeout(()=>{{}},30000)'],{{stdio:'ignore'}}); fs.writeFileSync({}, String(gc.pid)); setTimeout(()=>{{}},30000);",
+        serde_json::to_string(&marker_file.to_string_lossy().into_owned()).unwrap()
+    );
+
+    let (receipt, _, _) = run_native_ephemeral_session_with_options(
+        &vault,
+        &proj,
+        NativeEcosystemKind::NodeTypeScript,
+        &["node".into(), "-e".into(), script],
+        Some("exec_tree_kill"),
+        Duration::from_millis(1200),
+    )
+    .unwrap();
+
+    assert!(receipt.timed_out);
+    assert_eq!(receipt.native_exit_code, 124);
+    assert_eq!(receipt.cleanup_verdict, CleanupVerdict::ReclaimedSuccess);
+
+    if marker_file.is_file() {
+        if let Ok(gc_pid) = fs::read_to_string(&marker_file).unwrap_or_default().trim().parse::<u32>() {
+            std::thread::sleep(Duration::from_millis(150));
+            let liveness = ulvo_adapters::check_process_liveness(gc_pid, None);
+            assert!(!liveness.is_alive(), "grandchild PID {gc_pid} must be terminated on timeout");
+        }
+    }
+
+    // Verify canonical npm cache path in vault (shared across sessions, NOT session-local)
+    let expected_cache = vault.join("packages").join("node").join("npm-cache");
+    assert!(expected_cache.is_dir(), "canonical npm cache must live under vault/packages/node/npm-cache");
+    assert!(receipt.resolved_resources.iter().any(|r| r.starts_with("cache:npm:")));
+
+    let _ = fs::remove_dir_all(&base);
+}
