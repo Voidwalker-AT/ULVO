@@ -1518,7 +1518,7 @@ impl ProjectOrchestrator {
                     || manifest.runtimes.contains_key("dotnet"));
             if native_hint {
                 if let Some(kind) = crate::native_ecosystem_session::detect_native_ecosystem(&root) {
-                    let (receipt, _out, _err) =
+                    let (receipt, out, err) =
                         crate::native_ecosystem_session::run_native_ephemeral_session_with_options(
                             &self.vault_root,
                             &root,
@@ -1527,6 +1527,16 @@ impl ProjectOrchestrator {
                             execution_id,
                             std::time::Duration::from_secs(300),
                         )?;
+                    if !out.is_empty() {
+                        use std::io::Write;
+                        let _ = std::io::stdout().write_all(out.as_bytes());
+                        let _ = std::io::stdout().flush();
+                    }
+                    if !err.is_empty() {
+                        use std::io::Write;
+                        let _ = std::io::stderr().write_all(err.as_bytes());
+                        let _ = std::io::stderr().flush();
+                    }
                     if let Some(rf) = receipt_file {
                         if let Some(parent) = rf.parent() {
                             let _ = std::fs::create_dir_all(parent);

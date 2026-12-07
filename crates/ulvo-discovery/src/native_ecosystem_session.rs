@@ -210,6 +210,89 @@ pub fn compute_native_spec_hash(
     Ok(ulvo_adapters::sha256_hex(payload.as_bytes()))
 }
 
+
+
+fn strip_win_unc(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+fn validate_relative_subpath(rel: &str) -> Result<PathBuf, String> {
+    if rel.trim().is_empty() || rel.contains('\0') {
+        return Err("manifest relative path must not be empty or contain NUL".to_string());
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(format!("manifest path '{rel}' must be relative to project root"));
+    }
+    let mut first_comp: Option<String> = None;
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!("manifest path '{rel}' escapes project containment"));
+            }
+            std::path::Component::Normal(s) => {
+                if first_comp.is_none() {
+                    first_comp = Some(s.to_string_lossy().to_lowercase());
+                }
+            }
+            std::path::Component::CurDir => {}
+        }
+    }
+    if first_comp.as_deref() == Some(".ulvo") {
+        return Err(format!("manifest path '{rel}' must not target .ulvo metadata directory"));
+    }
+    Ok(p.to_path_buf())
+}
+
+fn sync_persistent_entry_back(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.exists() || ulvo_adapters::is_reparse_point(src) {
+        return Ok(());
+    }
+    if dst.exists() && ulvo_adapters::is_reparse_point(dst) {
+        return Err(format!("persistent_data destination {} is a reparse point", dst.display()));
+    }
+    if src.is_file() {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        let bytes = std::fs::read(src).map_err(|e| format!("failed reading {}: {e}", src.display()))?;
+        ulvo_adapters::write_atomic(dst, &bytes)?;
+    } else if src.is_dir() {
+        std::fs::create_dir_all(dst).map_err(|e| format!("failed creating {}: {e}", dst.display()))?;
+        for entry in std::fs::read_dir(src).map_err(|e| format!("failed reading {}: {e}", src.display()))?.flatten() {
+            sync_persistent_entry_back(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+fn is_npm_dep_mgmt_or_meta(command_args: &[String]) -> bool {
+    let first = command_args.first().map(|s| s.as_str()).unwrap_or("");
+    if !first.eq_ignore_ascii_case("npm") {
+        return false;
+    }
+    match command_args.get(1).map(|s| s.as_str()) {
+        Some("ci" | "install" | "i" | "uninstall" | "rm" | "update" | "up" | "audit" | "cache" | "--version" | "-v" | "version" | "help" | "-h" | "--help") => true,
+        None => true,
+        _ => false,
+    }
+}
+
+fn package_json_has_deps(pkg_json: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(pkg_json) else { return false; };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return false; };
+    let has_dep = v.get("dependencies").and_then(|d| d.as_object()).map(|m| !m.is_empty()).unwrap_or(false);
+    let has_dev = v.get("devDependencies").and_then(|d| d.as_object()).map(|m| !m.is_empty()).unwrap_or(false);
+    has_dep || has_dev
+}
+
 fn generate_unique_native_session_id(spec_hash: &str) -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -444,6 +527,27 @@ pub fn run_native_ephemeral_session_with_options(
             .as_bytes(),
     )?;
 
+    // Validate optional .ulvo/manifest.toml persistent_data & execution.working_dir upfront (fail closed)
+    let opt_manifest: Option<ulvo_core::ProjectManifest> = {
+        let mp = canon_proj.join(".ulvo").join("manifest.toml");
+        if mp.is_file() {
+            let raw = std::fs::read_to_string(&mp).map_err(|e| format!("failed reading manifest: {e}"))?;
+            Some(toml::from_str::<ulvo_core::ProjectManifest>(&raw).map_err(|e| format!("invalid manifest: {e}"))?)
+        } else {
+            None
+        }
+    };
+    let mut validated_persistent: Vec<PathBuf> = Vec::new();
+    let mut validated_workdir: Option<PathBuf> = None;
+    if let Some(m) = &opt_manifest {
+        for p in &m.persistent_data {
+            validated_persistent.push(validate_relative_subpath(p)?);
+        }
+        if let Some(wd) = m.execution.as_ref().and_then(|e| e.working_dir.as_deref()) {
+            validated_workdir = Some(validate_relative_subpath(wd)?);
+        }
+    }
+
     // Copy project source into isolated session workspace so original project node_modules/bin/obj are NEVER mutated
     copy_project_for_isolated_session(project_root, &work_dir)?;
 
@@ -471,47 +575,59 @@ pub fn run_native_ephemeral_session_with_options(
         _ => PathBuf::from(first_arg),
     };
 
+    let effective_cwd = if let Some(rel_wd) = &validated_workdir {
+        let candidate = work_dir.join(rel_wd);
+        if !candidate.is_dir() {
+            let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
+            return Err(format!("execution.working_dir '{}' does not exist in project", rel_wd.display()));
+        }
+        candidate
+    } else {
+        work_dir.clone()
+    };
     let mut cmd = Command::new(&exe_to_run);
-    cmd.args(&command_args[1..]).current_dir(&work_dir);
+    cmd.args(&command_args[1..]).current_dir(strip_win_unc(&effective_cwd));
 
     match kind {
         NativeEcosystemKind::NodeTypeScript => {
-            let npm_cache = vault_root.join("packages").join("node").join("npm-cache");
+            let npm_cache = strip_win_unc(&vault_root.join("packages").join("node").join("npm-cache"));
             let _ = std::fs::create_dir_all(&npm_cache);
             resolved_resources.push(format!("cache:npm:{}", npm_cache.display()));
-            // If project is dematerialized (no node_modules) and has package-lock.json,
-            // materialize locked dependencies from canonical npm-cache before running non-npm commands.
-            if first_arg != "npm"
-                && work_dir.join("package-lock.json").is_file()
-                && !work_dir.join("node_modules").exists()
-            {
-                if let Some((npm_exe, _)) = &resolved.package_manager {
-                    let mut ci_cmd = Command::new(npm_exe);
-                    ci_cmd
-                        .args(["ci", "--prefer-offline", "--no-audit", "--no-fund"])
-                        .current_dir(&work_dir)
-                        .env("npm_config_cache", &npm_cache)
-                        .env("npm_config_tmp", ctx_dir.join("npm_tmp"))
-                        .env("ULVO_NATIVE_SESSION_ID", &sid);
-                    let (ci_rc, ci_to, _, ci_err) = run_bounded_child(ci_cmd, timeout)?;
-                    if ci_to || ci_rc != 0 {
-                        let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
-                        return Err(format!(
-                            "npm ci materialization failed (rc={ci_rc}, timed_out={ci_to}): {ci_err}"
-                        ));
+            // Prevent silent fallback to any global node_modules installation
+            cmd.env("NODE_PATH", "");
+            if !is_npm_dep_mgmt_or_meta(command_args) && !work_dir.join("node_modules").exists() {
+                if work_dir.join("package-lock.json").is_file() {
+                    if let Some((npm_exe, _)) = &resolved.package_manager {
+                        let mut ci_cmd = Command::new(npm_exe);
+                        ci_cmd
+                            .args(["ci", "--prefer-offline", "--no-audit", "--no-fund"])
+                            .current_dir(strip_win_unc(&work_dir))
+                            .env("npm_config_cache", &npm_cache)
+                            .env("npm_config_tmp", strip_win_unc(&ctx_dir.join("npm_tmp")))
+                            .env("ULVO_NATIVE_SESSION_ID", &sid);
+                        let (ci_rc, ci_to, _, ci_err) = run_bounded_child(ci_cmd, timeout)?;
+                        if ci_to || ci_rc != 0 {
+                            let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
+                            return Err(format!(
+                                "npm ci materialization failed (rc={ci_rc}, timed_out={ci_to}): {ci_err}"
+                            ));
+                        }
                     }
+                } else if package_json_has_deps(&work_dir.join("package.json")) {
+                    let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
+                    return Err("missing package-lock.json for dematerialized Node project; lockfile required (global node_modules fallback disabled)".to_string());
                 }
             }
             cmd.env("npm_config_cache", &npm_cache);
-            cmd.env("npm_config_tmp", ctx_dir.join("npm_tmp"));
+            cmd.env("npm_config_tmp", strip_win_unc(&ctx_dir.join("npm_tmp")));
             cmd.env("ULVO_NATIVE_SESSION_ID", &sid);
         }
         NativeEcosystemKind::DotNetCSharp => {
-            let nuget_cache = vault_root.join("packages").join("dotnet").join("nuget");
+            let nuget_cache = strip_win_unc(&vault_root.join("packages").join("dotnet").join("nuget"));
             let _ = std::fs::create_dir_all(&nuget_cache);
             resolved_resources.push(format!("cache:nuget:{}", nuget_cache.display()));
-            let appdata_dir = ctx_dir.join("appdata");
-            let localappdata_dir = ctx_dir.join("localappdata");
+            let appdata_dir = strip_win_unc(&ctx_dir.join("appdata"));
+            let localappdata_dir = strip_win_unc(&ctx_dir.join("localappdata"));
             let _ = std::fs::create_dir_all(&appdata_dir);
             let _ = std::fs::create_dir_all(&localappdata_dir);
             cmd.env("APPDATA", &appdata_dir);
@@ -525,7 +641,7 @@ pub fn run_native_ephemeral_session_with_options(
                 }
             }
             cmd.env("NUGET_PACKAGES", &nuget_cache);
-            cmd.env("DOTNET_CLI_HOME", ctx_dir.join("dotnet_home"));
+            cmd.env("DOTNET_CLI_HOME", strip_win_unc(&ctx_dir.join("dotnet_home")));
             cmd.env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
             cmd.env("DOTNET_NOLOGO", "1");
             cmd.env("ULVO_NATIVE_SESSION_ID", &sid);
@@ -533,7 +649,12 @@ pub fn run_native_ephemeral_session_with_options(
     }
 
     let exec_start = Instant::now();
-    let (exit_code, timed_out, stdout, stderr) = run_bounded_child(cmd, timeout)?;
+    let run_res = run_bounded_child(cmd, timeout);
+    // Always preserve declared persistent_data back to project_root even on failure/timeout
+    for rel in &validated_persistent {
+        sync_persistent_entry_back(&work_dir.join(rel), &canon_proj.join(rel))?;
+    }
+    let (exit_code, timed_out, stdout, stderr) = run_res?;
     let exec_ms = exec_start.elapsed().as_millis() as u64;
 
     // Safe bottom-up session cleanup with truthful lease_state & retention reporting
