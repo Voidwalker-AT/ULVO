@@ -269,28 +269,20 @@ fn read_bounded<R: Read>(mut reader: R, limit: usize) -> (String, bool) {
     (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
-fn kill_process_tree(child: &mut std::process::Child) {
-    let pid = child.id();
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn run_bounded_child(mut cmd: Command, timeout: Duration) -> Result<(i32, bool, String, String), String> {
+    let job = ulvo_adapters::JobSupervisor::new()
+        .map_err(|e| format!("failed initializing JobSupervisor: {e}"))?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed spawning native command: {e}"))?;
+    if let Err(e) = job.assign_process(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed assigning native process to JobSupervisor: {e}"));
+    }
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -307,13 +299,18 @@ fn run_bounded_child(mut cmd: Command, timeout: Duration) -> Result<(i32, bool, 
 
     let start = Instant::now();
     let mut timed_out = false;
+    let mut job_opt = Some(job);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
-                    kill_process_tree(&mut child);
+                    // Dropping JobSupervisor closes the Windows Job Object handle with
+                    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, atomically terminating parent + all descendants.
+                    drop(job_opt.take());
+                    let _ = child.kill();
+                    let _ = child.wait();
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(20));

@@ -183,13 +183,15 @@ fn node_session_kills_grandchild_process_tree_on_timeout_and_reuses_canonical_np
     assert_eq!(receipt.native_exit_code, 124);
     assert_eq!(receipt.cleanup_verdict, CleanupVerdict::ReclaimedSuccess);
 
-    if marker_file.is_file() {
-        if let Ok(gc_pid) = fs::read_to_string(&marker_file).unwrap_or_default().trim().parse::<u32>() {
-            std::thread::sleep(Duration::from_millis(150));
-            let liveness = ulvo_adapters::check_process_liveness(gc_pid, None);
-            assert!(!liveness.is_alive(), "grandchild PID {gc_pid} must be terminated on timeout");
-        }
-    }
+    assert!(marker_file.is_file(), "grandchild PID marker file must be written before timeout");
+    let gc_pid: u32 = fs::read_to_string(&marker_file)
+        .expect("read grandchild marker")
+        .trim()
+        .parse()
+        .expect("parse grandchild PID");
+    std::thread::sleep(Duration::from_millis(150));
+    let liveness = ulvo_adapters::check_process_liveness(gc_pid, None);
+    assert!(!liveness.blocks_reclamation(), "grandchild PID {gc_pid} must be terminated on timeout (got {liveness:?})");
 
     // Verify canonical npm cache path in vault (shared across sessions, NOT session-local)
     let expected_cache = vault.join("packages").join("node").join("npm-cache");
