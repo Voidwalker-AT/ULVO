@@ -319,6 +319,10 @@ fn run_bounded_child(mut cmd: Command, timeout: Duration) -> Result<(i32, bool, 
         }
     };
 
+    // Drop JobSupervisor immediately on child exit so any orphaned descendants
+    // retaining inherited stdout/stderr pipe handles are terminated before join().
+    drop(job_opt.take());
+
     let (stdout, _) = out_handle.join().unwrap_or_default();
     let (stderr, _) = err_handle.join().unwrap_or_default();
     let exit_code = if timed_out {

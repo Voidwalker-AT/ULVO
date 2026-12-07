@@ -200,3 +200,57 @@ fn node_session_kills_grandchild_process_tree_on_timeout_and_reuses_canonical_np
 
     let _ = fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn node_session_parent_exit_with_descendant_retaining_stdout_does_not_hang_and_kills_tree() {
+    let base = std::env::temp_dir().join(format!("ulvo_ne_adv_stdout_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let vault = base.join("vault");
+    let proj = base.join("adv_app");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("package.json"), r#"{"name":"adv_app","version":"1.0.0"}"#).unwrap();
+
+    // 1. Immediate child exit
+    let (imm_receipt, _, _) = run_native_ephemeral_session_with_options(
+        &vault,
+        &proj,
+        NativeEcosystemKind::NodeTypeScript,
+        &["node".into(), "-e".into(), "process.exit(0)".into()],
+        Some("exec_imm_exit"),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(!imm_receipt.timed_out);
+    assert_eq!(imm_receipt.native_exit_code, 0);
+    assert_eq!(imm_receipt.cleanup_verdict, CleanupVerdict::ReclaimedSuccess);
+
+    // 2. Parent spawns descendant inheriting stdout/stderr and exits immediately
+    let marker_file = base.join("retained_gc_pid.txt");
+    let script = format!(
+        "const {{spawn}}=require('child_process'), fs=require('fs'); const gc=spawn(process.execPath,['-e','setTimeout(()=>{{}},15000)'],{{stdio:'inherit'}}); fs.writeFileSync({}, String(gc.pid)); process.exit(0);",
+        serde_json::to_string(&marker_file.to_string_lossy().into_owned()).unwrap()
+    );
+    let start = std::time::Instant::now();
+    let (receipt, _, _) = run_native_ephemeral_session_with_options(
+        &vault,
+        &proj,
+        NativeEcosystemKind::NodeTypeScript,
+        &["node".into(), "-e".into(), script],
+        Some("exec_parent_exit_retained_stdout"),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5), "parent exit must not hang waiting on descendant stdout handle");
+    assert!(!receipt.timed_out);
+    assert_eq!(receipt.native_exit_code, 0);
+    assert_eq!(receipt.cleanup_verdict, CleanupVerdict::ReclaimedSuccess);
+    assert!(marker_file.is_file(), "descendant PID marker must be written");
+    let gc_pid: u32 = fs::read_to_string(&marker_file).unwrap().trim().parse().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let liveness = ulvo_adapters::check_process_liveness(gc_pid, None);
+    assert!(!liveness.blocks_reclamation(), "descendant PID {gc_pid} must be terminated on parent exit (got {liveness:?})");
+
+    let _ = fs::remove_dir_all(&base);
+}
