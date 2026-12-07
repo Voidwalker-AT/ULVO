@@ -145,3 +145,166 @@ fn reclamation_blocks_invalid_sentinel_and_cleans_dead_pid_stale_lease() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn plan_bound_reclamation_enforces_plan_id_leases_and_journals_in_disposable_vault() {
+    use ulvo_core::{ApprovedReclamationPlan, ApprovedReclamationTarget, LeasedProcess, PlanReclamationStatus};
+
+    let base = mk_vault("plan_bound");
+    let v = base.join("vault");
+    let ep = v.join("environments").join("python");
+    let pid = std::process::id();
+    let now = 1_765_000_000u64;
+
+    // Target 1: Valid reclaimable env (dead PID in leased_processes -> cleaned & reclaimed)
+    let e_ok = ep.join("env_plan_ok");
+    fs::create_dir_all(&e_ok).unwrap();
+    let o_ok = EnvironmentOwnershipRecord::new(
+        "env_plan_ok".into(),
+        base.join("proj_ok").to_string_lossy().into(),
+        v.to_string_lossy().into(),
+        "spec_ok".into(),
+        999_999,
+        now - 3600,
+    );
+    fs::write(e_ok.join(".ulvo_ownership.json"), serde_json::to_string(&o_ok).unwrap()).unwrap();
+    let l_ok = EnvironmentLease {
+        lease_id: "l_ok".into(),
+        environment_id: "env_plan_ok".into(),
+        project_path: base.join("proj_ok").to_string_lossy().into(),
+        environment_path: e_ok.to_string_lossy().into(),
+        state: EnvironmentLifecycleState::Reclaimable,
+        active_pids: vec![999_999],
+        leased_processes: vec![LeasedProcess {
+            pid: 999_999,
+            process_creation_time: Some(12345),
+            owner_token: "dead_tok".into(),
+            registered_at_unix: now - 3600,
+        }],
+        created_at_unix: now - 3600,
+        updated_at_unix: now - 3600,
+        lease_timeout_seconds: 300,
+        owner_token: "dead_tok".into(),
+        python_version: None,
+        specification_hash: Some("spec_ok".into()),
+    };
+    fs::write(e_ok.join(".ulvo_lease.json"), serde_json::to_string(&l_ok).unwrap()).unwrap();
+    fs::write(e_ok.join("payload_ok.bin"), vec![11u8; 65536]).unwrap();
+
+    // Target 2: Missing .ulvo_lease.json -> MUST BLOCK (fail-closed)
+    let e_nolease = ep.join("env_plan_no_lease");
+    fs::create_dir_all(&e_nolease).unwrap();
+    let o_nolease = EnvironmentOwnershipRecord::new(
+        "env_plan_no_lease".into(),
+        base.join("proj_nolease").to_string_lossy().into(),
+        v.to_string_lossy().into(),
+        "spec_nl".into(),
+        pid,
+        now,
+    );
+    fs::write(e_nolease.join(".ulvo_ownership.json"), serde_json::to_string(&o_nolease).unwrap()).unwrap();
+    fs::write(e_nolease.join("keep_nolease.bin"), vec![22u8; 4096]).unwrap();
+
+    // Target 3: Active legacy active_pids (current live PID) -> MUST BLOCK
+    let e_active = ep.join("env_plan_active_pid");
+    fs::create_dir_all(&e_active).unwrap();
+    let o_active = EnvironmentOwnershipRecord::new(
+        "env_plan_active_pid".into(),
+        base.join("proj_active").to_string_lossy().into(),
+        v.to_string_lossy().into(),
+        "spec_act".into(),
+        pid,
+        now,
+    );
+    fs::write(e_active.join(".ulvo_ownership.json"), serde_json::to_string(&o_active).unwrap()).unwrap();
+    let l_active = EnvironmentLease {
+        lease_id: "l_act".into(),
+        environment_id: "env_plan_active_pid".into(),
+        project_path: base.join("proj_active").to_string_lossy().into(),
+        environment_path: e_active.to_string_lossy().into(),
+        state: EnvironmentLifecycleState::Executing,
+        active_pids: vec![pid],
+        leased_processes: vec![],
+        created_at_unix: now,
+        updated_at_unix: now,
+        lease_timeout_seconds: 300,
+        owner_token: "live_tok".into(),
+        python_version: None,
+        specification_hash: Some("spec_act".into()),
+    };
+    fs::write(e_active.join(".ulvo_lease.json"), serde_json::to_string(&l_active).unwrap()).unwrap();
+    fs::write(e_active.join("keep_active.bin"), vec![33u8; 4096]).unwrap();
+
+    // Sibling NOT in plan -> MUST NEVER BE TOUCHED
+    let e_unapproved = ep.join("env_not_in_plan");
+    fs::create_dir_all(&e_unapproved).unwrap();
+    fs::write(e_unapproved.join("keep_unapproved.bin"), vec![44u8; 4096]).unwrap();
+
+    let mut plan = ApprovedReclamationPlan {
+        schema_version: 1,
+        plan_id: String::new(),
+        vault_root: v.to_string_lossy().into_owned(),
+        created_at_unix: now,
+        approved_targets: vec![
+            ApprovedReclamationTarget {
+                environment_id: "env_plan_ok".into(),
+                environment_path: e_ok.to_string_lossy().into_owned(),
+                expected_project_path: None,
+                expected_specification_hash: Some("spec_ok".into()),
+            },
+            ApprovedReclamationTarget {
+                environment_id: "env_plan_no_lease".into(),
+                environment_path: e_nolease.to_string_lossy().into_owned(),
+                expected_project_path: None,
+                expected_specification_hash: None,
+            },
+            ApprovedReclamationTarget {
+                environment_id: "env_plan_active_pid".into(),
+                environment_path: e_active.to_string_lossy().into_owned(),
+                expected_project_path: None,
+                expected_specification_hash: None,
+            },
+        ],
+    };
+
+    let orch = ProjectOrchestrator::new(v.clone()).unwrap();
+
+    // 1. Tampered plan_id MUST fail closed
+    plan.plan_id = "0000000000000000000000000000000000000000000000000000000000000000".into();
+    let bad_plan_path = base.join("bad_plan.json");
+    fs::write(&bad_plan_path, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
+    let bad_res = orch.reclaim_approved_plan(&bad_plan_path, false);
+    assert!(bad_res.is_err(), "tampered plan_id must fail closed");
+    assert!(e_ok.exists(), "tampered plan must not delete anything");
+
+    // 2. Valid plan_id dry-run MUST NOT delete anything
+    plan.plan_id = ProjectOrchestrator::compute_reclamation_plan_id(&plan);
+    let good_plan_path = base.join("good_plan.json");
+    fs::write(&good_plan_path, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
+
+    let dry_journal = orch.reclaim_approved_plan(&good_plan_path, true).unwrap();
+    assert!(dry_journal.dry_run);
+    assert_eq!(dry_journal.would_reclaim_count, 1);
+    assert_eq!(dry_journal.blocked_count, 2);
+    assert_eq!(dry_journal.reclaimed_count, 0);
+    assert!(e_ok.exists(), "dry-run must preserve target");
+
+    // 3. Valid plan_id apply reclaims ONLY env_plan_ok, blocks missing-lease and active-pid, preserves unapproved sibling
+    let apply_journal = orch.reclaim_approved_plan(&good_plan_path, false).unwrap();
+    assert!(!apply_journal.dry_run);
+    assert_eq!(apply_journal.reclaimed_count, 1);
+    assert_eq!(apply_journal.blocked_count, 2);
+    assert!(apply_journal.total_allocated_bytes_reclaimed >= 65536);
+    assert_eq!(apply_journal.entries[0].status, PlanReclamationStatus::Reclaimed);
+    assert_eq!(apply_journal.entries[1].status, PlanReclamationStatus::Blocked);
+    assert_eq!(apply_journal.entries[2].status, PlanReclamationStatus::Blocked);
+    assert!(apply_journal.journal_path.as_ref().map(|p| PathBuf::from(p).is_file()).unwrap_or(false));
+
+    assert!(!e_ok.exists(), "valid approved target should be reclaimed");
+    assert!(e_nolease.join("keep_nolease.bin").is_file(), "missing lease must remain protected");
+    assert!(e_active.join("keep_active.bin").is_file(), "active PID lease must remain protected");
+    assert!(e_unapproved.join("keep_unapproved.bin").is_file(), "unapproved sibling must remain untouched");
+
+    let _ = fs::remove_dir_all(&base);
+}

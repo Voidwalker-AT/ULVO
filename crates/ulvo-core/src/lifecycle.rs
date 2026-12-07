@@ -642,6 +642,80 @@ pub struct CleanupReceipt {
     pub receipt_sha256: Option<String>,
 }
 
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovedReclamationTarget {
+    pub environment_id: String,
+    pub environment_path: String,
+    #[serde(default)]
+    pub expected_project_path: Option<String>,
+    #[serde(default)]
+    pub expected_specification_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovedReclamationPlan {
+    #[serde(default = "default_schema_version_1")]
+    pub schema_version: u32,
+    pub plan_id: String,
+    pub vault_root: String,
+    pub created_at_unix: u64,
+    pub approved_targets: Vec<ApprovedReclamationTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PlanReclamationStatus {
+    Reclaimed,
+    WouldReclaim,
+    Blocked,
+    SkippedMissing,
+}
+
+impl std::fmt::Display for PlanReclamationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reclaimed => write!(f, "RECLAIMED"),
+            Self::WouldReclaim => write!(f, "WOULD_RECLAIM"),
+            Self::Blocked => write!(f, "BLOCKED"),
+            Self::SkippedMissing => write!(f, "SKIPPED_MISSING"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanReclamationJournalEntry {
+    pub environment_id: String,
+    pub environment_path: String,
+    pub status: PlanReclamationStatus,
+    pub reason: String,
+    pub allocated_bytes_reclaimed: u64,
+    pub logical_bytes_reclaimed: u64,
+    pub file_count_reclaimed: usize,
+    pub started_at_unix: u64,
+    pub finished_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanReclamationJournal {
+    pub schema_version: u32,
+    pub plan_id: String,
+    pub computed_plan_id: String,
+    pub dry_run: bool,
+    pub vault_root: String,
+    pub total_approved: usize,
+    pub reclaimed_count: usize,
+    pub would_reclaim_count: usize,
+    pub blocked_count: usize,
+    pub skipped_missing_count: usize,
+    pub total_allocated_bytes_reclaimed: u64,
+    pub total_logical_bytes_reclaimed: u64,
+    pub total_files_reclaimed: usize,
+    pub volume_free_bytes_delta: Option<i64>,
+    pub entries: Vec<PlanReclamationJournalEntry>,
+    pub journal_path: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

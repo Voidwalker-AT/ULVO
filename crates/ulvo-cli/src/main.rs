@@ -549,6 +549,14 @@ enum EnvCommands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Execute a fail-closed, plan-bound reclamation against an approved reclamation plan JSON (dry-run unless --apply)
+    ReclaimPlan {
+        /// Path to the ApprovedReclamationPlan JSON file
+        plan_path: PathBuf,
+        /// Actually perform reclamation (default is safe dry-run preview)
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1804,6 +1812,35 @@ fn run(cli: Cli) -> Result<i32, String> {
                         for item in &gc_report.reclaimed_items {
                             let status = if item.reclaimed { "[RECLAIMED]" } else { "[BLOCKED]" };
                             ui::line(format!("  {} {} -> {}", status, item.environment_id, item.message));
+                        }
+                    }
+                    Ok(0)
+                }
+                EnvCommands::ReclaimPlan { plan_path, apply } => {
+                    let journal = orchestrator.reclaim_approved_plan(&plan_path, !apply)?;
+                    if cli.json {
+                        ui::json(serde_json::to_string_pretty(&journal).map_err(|e| e.to_string())?);
+                    } else {
+                        let mode = if journal.dry_run { "[DRY RUN] " } else { "" };
+                        ui::heading(format!("ULVO Plan-Bound Environment Reclamation {}", mode));
+                        ui::field("Plan ID", journal.plan_id.clone());
+                        ui::field("Vault Root", journal.vault_root.clone());
+                        ui::field("Approved Targets", format!("{}", journal.total_approved));
+                        ui::field("Reclaimed", format!("{}", journal.reclaimed_count));
+                        ui::field("Would Reclaim", format!("{}", journal.would_reclaim_count));
+                        ui::field("Blocked", format!("{}", journal.blocked_count));
+                        ui::field("Skipped (Missing)", format!("{}", journal.skipped_missing_count));
+                        ui::line(format!(
+                            "  Allocated Bytes: {} ({:.2} MB, {} files)",
+                            journal.total_allocated_bytes_reclaimed,
+                            journal.total_allocated_bytes_reclaimed as f64 / 1_048_576.0,
+                            journal.total_files_reclaimed
+                        ));
+                        if let Some(ref jp) = journal.journal_path {
+                            ui::field("Journal Path", jp.clone());
+                        }
+                        for entry in &journal.entries {
+                            ui::line(format!("  [{}] {} -> {}", entry.status, entry.environment_id, entry.reason));
                         }
                     }
                     Ok(0)
@@ -3241,6 +3278,8 @@ mod tests {
         assert!(Cli::try_parse_from(["ulvo", "run", "/fixture", "--reclaim", "--", "python", "app.py"]).is_ok());
         assert!(Cli::try_parse_from(["ulvo", "env", "status", "/fixture"]).is_ok());
         assert!(Cli::try_parse_from(["ulvo", "env", "reclaim", "/fixture"]).is_ok());
+        assert!(Cli::try_parse_from(["ulvo", "env", "reclaim-plan", "/plan.json"]).is_ok());
+        assert!(Cli::try_parse_from(["ulvo", "env", "reclaim-plan", "/plan.json", "--apply"]).is_ok());
         assert!(Cli::try_parse_from(["ulvo", "toolchain", "inventory"]).is_ok());
         assert!(Cli::try_parse_from(["ulvo", "toolchain", "inventory", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["ulvo", "toolchain", "plan", "python"]).is_ok());

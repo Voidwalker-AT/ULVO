@@ -1731,11 +1731,17 @@ impl ProjectOrchestrator {
             let mut lease = serde_json::from_str::<EnvironmentLease>(&lcontent)
                 .map_err(|e| format!("corrupted or malformed lease metadata in {}: refusing reclamation ({e})", lease_file.display()))?;
             self.clean_dead_processes(&mut lease);
-            if !lease.leased_processes.is_empty() {
+            if !lease.leased_processes.is_empty() || !lease.active_pids.is_empty() {
+                let mut pids: Vec<u32> = lease.leased_processes.iter().map(|p| p.pid).collect();
+                for &pid in &lease.active_pids {
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
                 return Err(format!(
-                    "cannot reclaim environment: {} active process(es) still running (PIDs: {:?})",
-                    lease.leased_processes.len(),
-                    lease.leased_processes.iter().map(|p| p.pid).collect::<Vec<_>>()
+                    "cannot reclaim environment: {} active process(es) (or uncertain liveness) block reclamation (PIDs: {:?})",
+                    pids.len(),
+                    pids
                 ));
             }
         } // Lock is dropped here before deletion so .ulvo_lease.lock is not held open!
@@ -2696,6 +2702,359 @@ impl ProjectOrchestrator {
             volume_free_bytes_delta: volume_free_delta,
             reclaimed_items,
         })
+    }
+
+    /// Deterministically computes the canonical SHA-256 plan binding ID for an
+    /// approved reclamation plan. Any modification to vault_root, created_at_unix,
+    /// schema_version, or approved_targets invalidates the plan_id.
+    pub fn compute_reclamation_plan_id(plan: &ApprovedReclamationPlan) -> String {
+        let mut canonical = String::new();
+        canonical.push_str(&format!(
+            "schema={};vault={};created={};",
+            plan.schema_version,
+            plan.vault_root.trim(),
+            plan.created_at_unix
+        ));
+        for t in &plan.approved_targets {
+            canonical.push_str(&format!(
+                "id={}|path={}|proj={}|spec={};",
+                t.environment_id.trim(),
+                t.environment_path.trim(),
+                t.expected_project_path.as_deref().unwrap_or("").trim(),
+                t.expected_specification_hash.as_deref().unwrap_or("").trim(),
+            ));
+        }
+        ulvo_adapters::sha256_hex(canonical.as_bytes())
+    }
+
+    /// Fail-closed, plan-bound reclamation pipeline for approved legacy environments.
+    ///
+    /// Guarantees:
+    /// 1. Strict SHA-256 plan_id verification and vault_root binding before touching disk.
+    /// 2. Rejects duplicate targets.
+    /// 3. For every target, enforces vault boundary, reparse-point rejection, ownership record
+    ///    validation (sentinel, schema, vault_root, environment_id, optional project & spec hash),
+    ///    `.ulvo_lease.lock` coordination, mandatory `.ulvo_lease.json` presence & schema,
+    ///    and fail-closed `ProcessLiveness` (`Alive | Unknown` blocks reclamation).
+    /// 4. Uses native allocated-byte measurement (`calculate_directory_sizes`) and
+    ///    `safe_reclaim_environment_hierarchy`.
+    /// 5. Persists a complete per-resource `PlanReclamationJournal` under `<vault_root>/receipts/`.
+    pub fn reclaim_approved_plan(
+        &self,
+        plan_path: &Path,
+        dry_run: bool,
+    ) -> Result<PlanReclamationJournal, String> {
+        let raw = std::fs::read_to_string(plan_path)
+            .map_err(|e| format!("failed to read reclamation plan {}: {e}", plan_path.display()))?;
+        let plan: ApprovedReclamationPlan = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse reclamation plan {}: {e}", plan_path.display()))?;
+
+        if plan.schema_version != 1 {
+            return Err(format!(
+                "unsupported reclamation plan schema_version {}: refusing execution",
+                plan.schema_version
+            ));
+        }
+
+        let computed_plan_id = Self::compute_reclamation_plan_id(&plan);
+        if plan.plan_id.trim().is_empty() || plan.plan_id.trim() != computed_plan_id {
+            return Err(format!(
+                "plan_id verification failed: plan declares '{}' but computed '{}' — refusing execution",
+                plan.plan_id, computed_plan_id
+            ));
+        }
+
+        if !ulvo_core::canonical_paths_equal(&plan.vault_root, &self.vault_root.to_string_lossy()) {
+            return Err(format!(
+                "plan vault_root mismatch: plan targets '{}' but active vault is '{}' — refusing execution",
+                plan.vault_root,
+                self.vault_root.display()
+            ));
+        }
+
+        let mut seen_ids = std::collections::HashSet::new();
+        for t in &plan.approved_targets {
+            if !seen_ids.insert(t.environment_id.clone()) {
+                return Err(format!(
+                    "duplicate environment_id '{}' in approved plan — refusing execution",
+                    t.environment_id
+                ));
+            }
+        }
+
+        let envs_dir = &self.uv.vault_paths().environments_dir;
+        let canon_envs_dir = envs_dir
+            .canonicalize()
+            .map_err(|e| format!("failed canonicalizing vault environments directory: {e}"))?;
+        let disk_before = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
+
+        let mut entries = Vec::with_capacity(plan.approved_targets.len());
+        let mut reclaimed_count = 0usize;
+        let mut would_reclaim_count = 0usize;
+        let mut blocked_count = 0usize;
+        let mut skipped_missing_count = 0usize;
+        let mut total_allocated = 0u64;
+        let mut total_logical = 0u64;
+        let mut total_files = 0usize;
+
+        let now_unix = || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        };
+
+        for target in &plan.approved_targets {
+            let started = now_unix();
+            let env_path = PathBuf::from(&target.environment_path);
+
+            if !env_path.exists() {
+                skipped_missing_count += 1;
+                entries.push(PlanReclamationJournalEntry {
+                    environment_id: target.environment_id.clone(),
+                    environment_path: target.environment_path.clone(),
+                    status: PlanReclamationStatus::SkippedMissing,
+                    reason: "target environment path does not exist".to_string(),
+                    allocated_bytes_reclaimed: 0,
+                    logical_bytes_reclaimed: 0,
+                    file_count_reclaimed: 0,
+                    started_at_unix: started,
+                    finished_at_unix: now_unix(),
+                });
+                continue;
+            }
+
+            // Pre-flight fail-closed validation (re-checked under lock)
+            let preflight = (|| -> Result<(u64, u64, usize), String> {
+                if is_reparse_point(&env_path) {
+                    return Err(format!("refusing reparse point: {}", env_path.display()));
+                }
+                let canon_env = env_path
+                    .canonicalize()
+                    .map_err(|e| format!("failed canonicalizing target path: {e}"))?;
+                if !canon_env.starts_with(&canon_envs_dir) || canon_env == canon_envs_dir {
+                    return Err(format!(
+                        "target path outside vault environments directory: {}",
+                        env_path.display()
+                    ));
+                }
+                let dir_name = env_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if dir_name != target.environment_id {
+                    return Err(format!(
+                        "target directory name '{}' does not match approved environment_id '{}'",
+                        dir_name, target.environment_id
+                    ));
+                }
+
+                // Ownership record validation
+                let ownership_file = env_path.join(".ulvo_ownership.json");
+                if !ownership_file.is_file() {
+                    return Err("missing .ulvo_ownership.json: refusing reclamation".to_string());
+                }
+                let ocontent = std::fs::read_to_string(&ownership_file)
+                    .map_err(|e| format!("cannot read .ulvo_ownership.json: {e}"))?;
+                let record = serde_json::from_str::<EnvironmentOwnershipRecord>(&ocontent)
+                    .map_err(|e| format!("corrupted .ulvo_ownership.json: {e}"))?;
+
+                if let Some(ref exp_proj) = target.expected_project_path {
+                    let exp_p = PathBuf::from(exp_proj);
+                    let canon_proj = exp_p.canonicalize().unwrap_or(exp_p);
+                    record
+                        .validate(
+                            &canon_proj.to_string_lossy(),
+                            &self.vault_root.to_string_lossy(),
+                            &target.environment_id,
+                        )
+                        .map_err(|e| format!("ownership validation failed: {e}"))?;
+                } else {
+                    if record.sentinel != ulvo_core::EPHEMERAL_OWNERSHIP_SENTINEL {
+                        return Err("ownership sentinel mismatch".to_string());
+                    }
+                    if record.schema_version != 1 {
+                        return Err(format!("unsupported ownership schema {}", record.schema_version));
+                    }
+                    if !ulvo_core::canonical_paths_equal(
+                        &record.vault_root,
+                        &self.vault_root.to_string_lossy(),
+                    ) {
+                        return Err("ownership vault_root mismatch".to_string());
+                    }
+                    if record.environment_id != target.environment_id {
+                        return Err("ownership environment_id mismatch".to_string());
+                    }
+                    if record.project_canonical_path.trim().is_empty()
+                        || record.specification_hash.trim().is_empty()
+                    {
+                        return Err("ownership metadata incomplete".to_string());
+                    }
+                }
+
+                if let Some(ref exp_spec) = target.expected_specification_hash {
+                    if record.specification_hash != *exp_spec {
+                        return Err(format!(
+                            "specification_hash mismatch (recorded '{}' != approved '{}')",
+                            record.specification_hash, exp_spec
+                        ));
+                    }
+                }
+
+                // Lease lock + mandatory .ulvo_lease.json + fail-closed liveness
+                let lock_file = env_path.join(".ulvo_lease.lock");
+                {
+                    let _lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_file, 5000)?;
+                    let lease_file = env_path.join(".ulvo_lease.json");
+                    if !lease_file.is_file() {
+                        return Err(format!(
+                            "missing mandatory lease file {}: refusing reclamation",
+                            lease_file.display()
+                        ));
+                    }
+                    let lcontent = std::fs::read_to_string(&lease_file)
+                        .map_err(|e| format!("cannot read lease file: {e}"))?;
+                    let mut lease = serde_json::from_str::<EnvironmentLease>(&lcontent)
+                        .map_err(|e| format!("corrupted lease metadata: {e}"))?;
+                    self.clean_dead_processes(&mut lease);
+                    if !lease.leased_processes.is_empty() || !lease.active_pids.is_empty() {
+                        let mut pids: Vec<u32> =
+                            lease.leased_processes.iter().map(|p| p.pid).collect();
+                        for &pid in &lease.active_pids {
+                            if !pids.contains(&pid) {
+                                pids.push(pid);
+                            }
+                        }
+                        return Err(format!(
+                            "active/uncertain leased process(es) block reclamation (PIDs: {:?})",
+                            pids
+                        ));
+                    }
+                }
+
+                Ok(ulvo_adapters::calculate_directory_sizes(&env_path))
+            })();
+
+            match preflight {
+                Err(reason) => {
+                    blocked_count += 1;
+                    entries.push(PlanReclamationJournalEntry {
+                        environment_id: target.environment_id.clone(),
+                        environment_path: target.environment_path.clone(),
+                        status: PlanReclamationStatus::Blocked,
+                        reason,
+                        allocated_bytes_reclaimed: 0,
+                        logical_bytes_reclaimed: 0,
+                        file_count_reclaimed: 0,
+                        started_at_unix: started,
+                        finished_at_unix: now_unix(),
+                    });
+                }
+                Ok((alloc_b, logic_b, files)) => {
+                    if dry_run {
+                        would_reclaim_count += 1;
+                        total_allocated += alloc_b;
+                        total_logical += logic_b;
+                        total_files += files;
+                        entries.push(PlanReclamationJournalEntry {
+                            environment_id: target.environment_id.clone(),
+                            environment_path: target.environment_path.clone(),
+                            status: PlanReclamationStatus::WouldReclaim,
+                            reason: format!(
+                                "[DRY RUN] Passed all safety gates; would reclaim {} allocated bytes ({} logical, {} files)",
+                                alloc_b, logic_b, files
+                            ),
+                            allocated_bytes_reclaimed: alloc_b,
+                            logical_bytes_reclaimed: logic_b,
+                            file_count_reclaimed: files,
+                            started_at_unix: started,
+                            finished_at_unix: now_unix(),
+                        });
+                    } else {
+                        let exp_proj = target.expected_project_path.as_ref().map(PathBuf::from);
+                        match self.reclaim_internal_with_project(&env_path, exp_proj.as_deref()) {
+                            Ok(()) => {
+                                reclaimed_count += 1;
+                                total_allocated += alloc_b;
+                                total_logical += logic_b;
+                                total_files += files;
+                                entries.push(PlanReclamationJournalEntry {
+                                    environment_id: target.environment_id.clone(),
+                                    environment_path: target.environment_path.clone(),
+                                    status: PlanReclamationStatus::Reclaimed,
+                                    reason: format!(
+                                        "Reclaimed {} allocated bytes ({} logical, {} files)",
+                                        alloc_b, logic_b, files
+                                    ),
+                                    allocated_bytes_reclaimed: alloc_b,
+                                    logical_bytes_reclaimed: logic_b,
+                                    file_count_reclaimed: files,
+                                    started_at_unix: started,
+                                    finished_at_unix: now_unix(),
+                                });
+                            }
+                            Err(e) => {
+                                blocked_count += 1;
+                                entries.push(PlanReclamationJournalEntry {
+                                    environment_id: target.environment_id.clone(),
+                                    environment_path: target.environment_path.clone(),
+                                    status: PlanReclamationStatus::Blocked,
+                                    reason: format!("Reclamation blocked during apply: {e}"),
+                                    allocated_bytes_reclaimed: 0,
+                                    logical_bytes_reclaimed: 0,
+                                    file_count_reclaimed: 0,
+                                    started_at_unix: started,
+                                    finished_at_unix: now_unix(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let disk_after = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
+        let volume_free_bytes_delta = match (disk_before, disk_after) {
+            (Some(b), Some(a)) => Some(a as i64 - b as i64),
+            _ => None,
+        };
+
+        let mut journal = PlanReclamationJournal {
+            schema_version: 1,
+            plan_id: plan.plan_id.clone(),
+            computed_plan_id,
+            dry_run,
+            vault_root: self.vault_root.to_string_lossy().into_owned(),
+            total_approved: plan.approved_targets.len(),
+            reclaimed_count,
+            would_reclaim_count,
+            blocked_count,
+            skipped_missing_count,
+            total_allocated_bytes_reclaimed: total_allocated,
+            total_logical_bytes_reclaimed: total_logical,
+            total_files_reclaimed: total_files,
+            volume_free_bytes_delta,
+            entries,
+            journal_path: None,
+        };
+
+        let receipts_dir = self.vault_root.join("receipts");
+        if std::fs::create_dir_all(&receipts_dir).is_ok() {
+            let prefix: String = journal.plan_id.chars().take(12).collect();
+            let mode_tag = if dry_run { "dryrun" } else { "apply" };
+            let jpath = receipts_dir.join(format!(
+                "reclaim_plan_{}_{}_{}.json",
+                prefix,
+                mode_tag,
+                now_unix()
+            ));
+            journal.journal_path = Some(jpath.to_string_lossy().into_owned());
+            if let Ok(serialized) = serde_json::to_string_pretty(&journal) {
+                let _ = ulvo_adapters::write_atomic(&jpath, serialized.as_bytes());
+            }
+        }
+
+        Ok(journal)
     }
 }
 
