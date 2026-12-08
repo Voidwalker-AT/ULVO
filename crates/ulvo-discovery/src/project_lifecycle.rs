@@ -3031,7 +3031,7 @@ impl ProjectOrchestrator {
         let mut decisions = Vec::new();
         let mut reclaimed_sessions = 0usize;
         let mut reclaimed_incomplete = 0usize;
-        let mut reclaimed_cold_entries = 0usize;
+        let reclaimed_cold_entries = 0usize;
         let mut reclaimed_build_contexts = 0usize;
         let mut pruned_receipts = 0usize;
         let mut phys_reclaimed = 0u64;
@@ -3041,7 +3041,7 @@ impl ProjectOrchestrator {
             for sess in sessions {
                 if sess.status == SessionStatus::Active {
                     let idle_secs = now.saturating_sub(sess.updated_at_unix);
-                    let allow_abandoned_active = matches!(trigger, ulvo_core::MaintenanceTrigger::StoragePressure) || idle_secs > 3600;
+                    let allow_abandoned_active = (matches!(trigger, ulvo_core::MaintenanceTrigger::StoragePressure) && idle_secs > 300) || idle_secs > 3600;
                     if !allow_abandoned_active {
                         decisions.push(ulvo_core::MaintenanceDecisionRecord {
                             path: sess.materialized_path,
