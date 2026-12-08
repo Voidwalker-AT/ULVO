@@ -878,19 +878,63 @@ impl ProjectOrchestrator {
         format!("sess_{ts}_{pid}_{seq}_{short_hash}")
     }
 
+    fn parse_py_version_tuple(s: &str) -> Option<(u32, u32, u32)> {
+        let clean = s.trim().trim_start_matches("cpython-");
+        let ver_part = clean.split('-').next().unwrap_or(clean);
+        let mut nums = ver_part.split('.').filter_map(|p| p.parse::<u32>().ok());
+        let maj = nums.next()?;
+        let min = nums.next().unwrap_or(0);
+        let pat = nums.next().unwrap_or(0);
+        Some((maj, min, pat))
+    }
+
     fn resolve_runtime_for_manifest(&self, manifest: &ProjectManifest) -> Result<String, String> {
         let py_req = manifest.runtimes.get("python")
             .cloned()
             .unwrap_or_else(|| ">=3.8".to_string());
-        let vault_managed_py = self.uv.vault_paths().runtimes_dir.join("cpython-3.11-windows-x86_64-none").join("python.exe");
-        let vault_managed_py_full = self.uv.vault_paths().runtimes_dir.join("cpython-3.11.16-windows-x86_64-none").join("python.exe");
-        if (py_req == ">=3.8" || py_req == ">=3.11" || py_req == "3.11" || py_req == "3.11.16") && vault_managed_py.is_file() {
-            Ok(vault_managed_py.to_string_lossy().into_owned())
-        } else if (py_req == ">=3.8" || py_req == ">=3.11" || py_req == "3.11" || py_req == "3.11.16") && vault_managed_py_full.is_file() {
-            Ok(vault_managed_py_full.to_string_lossy().into_owned())
-        } else {
-            self.uv.resolve_python_runtime(&py_req)
+        let runtimes_dir = &self.uv.vault_paths().runtimes_dir;
+        if runtimes_dir.is_dir() {
+            let req_trim = py_req.trim();
+            let mut candidates: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(runtimes_dir) {
+                for entry in entries.flatten() {
+                    let ep = entry.path();
+                    if !ep.is_dir() {
+                        continue;
+                    }
+                    let dir_name = entry.file_name().to_string_lossy().into_owned();
+                    let Some(ver) = Self::parse_py_version_tuple(&dir_name) else {
+                        continue;
+                    };
+                    let exe = if cfg!(windows) {
+                        let p = ep.join("python.exe");
+                        if p.is_file() { p } else { ep.join("Scripts").join("python.exe") }
+                    } else {
+                        ep.join("bin").join("python3")
+                    };
+                    if !exe.is_file() {
+                        continue;
+                    }
+                    let matches = if let Some(min_s) = req_trim.strip_prefix(">=") {
+                        Self::parse_py_version_tuple(min_s).map(|m| ver >= m).unwrap_or(false)
+                    } else if let Some(exact_s) = req_trim.strip_prefix("==") {
+                        Self::parse_py_version_tuple(exact_s).map(|m| ver.0 == m.0 && ver.1 == m.1 && (m.2 == 0 || ver.2 == m.2)).unwrap_or(false)
+                    } else if let Some(m) = Self::parse_py_version_tuple(req_trim) {
+                        ver.0 == m.0 && ver.1 == m.1 && (m.2 == 0 || ver.2 == m.2)
+                    } else {
+                        false
+                    };
+                    if matches {
+                        candidates.push((ver, exe));
+                    }
+                }
+            }
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, best_exe)) = candidates.into_iter().next() {
+                return Ok(best_exe.to_string_lossy().into_owned());
+            }
         }
+        self.uv.resolve_python_runtime(&py_req)
     }
 
     pub fn write_portable_resource_map(

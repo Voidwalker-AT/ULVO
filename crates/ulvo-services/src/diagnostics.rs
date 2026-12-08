@@ -118,9 +118,8 @@ impl DiagnosticStore {
         if bytes.len() > MAX_RECORD_BYTES { return Err("diagnostic event exceeds record budget".into()); }
         // Refuse admission if prior retention cannot be completed, including
         // an overfull directory. Otherwise every failed rotation would grow it.
-        self.rotate(now.as_secs())?;
         write_atomic(&self.root.join(format!("{id}.json")), &bytes)?;
-        self.rotate(now.as_secs())?;
+        self.rotate_fast(now.as_secs())?;
         Ok(id)
     }
 
@@ -200,11 +199,52 @@ impl DiagnosticStore {
         };
         let bytes = serde_json::to_vec_pretty(&event).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_RECORD_BYTES { return Err("diagnostic event exceeds record budget".into()); }
-        self.rotate(now.as_secs())?;
         write_atomic(&self.root.join(format!("{id}.json")), &bytes)?;
-        self.rotate(now.as_secs())?;
+        self.rotate_fast(now.as_secs())?;
         Ok(id)
     }
+    fn rotate_fast(&self, now: u64) -> Result<(), String> {
+        if !self.root.exists() {
+            return Ok(());
+        }
+        reject_links(&self.root)?;
+        let mut count = 0usize;
+        let mut total = 0u64;
+        let mut any_expired = false;
+        for (index, entry) in fs::read_dir(&self.root).map_err(|e| e.to_string())?.take(1001).enumerate() {
+            if index == 1000 {
+                return Err("diagnostic directory entry limit exceeded; retain files for manual review".into());
+            }
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if path.extension().and_then(|s| s.to_str()) != Some("json") || !Self::valid_id(id) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let size = meta.len();
+                if size > MAX_RECORD_BYTES as u64 {
+                    continue;
+                }
+                count += 1;
+                total = total.saturating_add(size);
+                if let Ok(mod_t) = meta.modified() {
+                    if let Ok(age) = mod_t.duration_since(UNIX_EPOCH) {
+                        if now.saturating_sub(age.as_secs()) > RETENTION_SECONDS {
+                            any_expired = true;
+                        }
+                    }
+                }
+            }
+        }
+        if count <= MAX_OPERATIONS && total <= MAX_TOTAL_BYTES && !any_expired {
+            return Ok(());
+        }
+        self.rotate(now)
+    }
+
     fn rotate(&self, now: u64) -> Result<(), String> {
         let mut files = self.owned_files()?;
         files.sort_by_key(|(_, e, _)| e.timestamp);
