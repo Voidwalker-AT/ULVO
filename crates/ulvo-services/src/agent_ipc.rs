@@ -3,7 +3,11 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static AGENT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_ACTIVE_JOBS: usize = 16;
+const MAX_COMPLETED_JOBS: usize = 100;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
@@ -735,18 +739,32 @@ impl AgentIpcServer {
                     Err(e) => Self::err_resp("session_close_failed", e),
                 }
             }
-            AgentAction::JobSubmit { project_path, command, mode, timeout_secs, session_id } => {
+            AgentAction::JobSubmit { project_path, command, mode, timeout_secs: _, session_id } => {
                 if command.is_empty() {
                     return Self::err_resp("invalid_params", "command cannot be empty");
                 }
-                let job_id = format!("job_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis());
+                let seq = AGENT_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+                let job_id = format!(
+                    "job_{}_{}_{}",
+                    std::process::id(),
+                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+                    seq
+                );
                 let mode_str = mode.unwrap_or_else(|| "auto".into());
+                let exec_mode = match mode_str.to_ascii_lowercase().as_str() {
+                    "runtime_only" | "runtime-only" => ulvo_core::ExecutionMode::RuntimeOnly,
+                    "dependency_dependent" | "dependency-dependent" => ulvo_core::ExecutionMode::DependencyDependent,
+                    "build" => ulvo_core::ExecutionMode::Build,
+                    "interactive_session" | "interactive-session" => ulvo_core::ExecutionMode::InteractiveSession,
+                    "persistent_app" | "persistent-app" => ulvo_core::ExecutionMode::PersistentApp,
+                    _ => ulvo_core::ExecutionMode::Auto,
+                };
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 let entry = AgentJobRecord {
                     job_id: job_id.clone(),
                     project_path: project_path.clone(),
                     command: command.clone(),
-                    mode: mode_str.clone(),
+                    mode: mode_str,
                     status: "running".into(),
                     exit_code: None,
                     output: String::new(),
@@ -757,14 +775,21 @@ impl AgentIpcServer {
                     cancel_flag: cancel_flag.clone(),
                 };
                 if let Ok(mut map) = self.jobs.lock() {
-                    // Enforce bounded completed-job retention (max 100 completed entries)
+                    let active_count = map.values().filter(|r| r.status == "running").count();
+                    if active_count >= MAX_ACTIVE_JOBS {
+                        return Self::err_resp(
+                            "concurrency_limit",
+                            format!("Active job limit ({MAX_ACTIVE_JOBS}) reached; wait for running jobs to finish"),
+                        );
+                    }
                     let mut completed: Vec<(String, u64)> = map.values()
                         .filter(|r| r.status != "running")
                         .map(|r| (r.job_id.clone(), r.finished_unix.unwrap_or(0)))
                         .collect();
-                    if completed.len() >= 100 {
+                    if completed.len() >= MAX_COMPLETED_JOBS {
                         completed.sort_by_key(|x| x.1);
-                        for (old_id, _) in completed.into_iter().take(map.len().saturating_sub(99)) {
+                        let drop_n = completed.len() - (MAX_COMPLETED_JOBS - 1);
+                        for (old_id, _) in completed.into_iter().take(drop_n) {
                             map.remove(&old_id);
                         }
                     }
@@ -773,113 +798,43 @@ impl AgentIpcServer {
                 let jobs_arc = self.jobs.clone();
                 let vr = self.vault_root.clone();
                 let jid = job_id.clone();
-                let ulvo_cli_exe = std::env::current_exe().ok()
-                    .and_then(|p| p.parent().map(|d| d.join("ulvo.exe")))
-                    .filter(|p| p.is_file())
-                    .unwrap_or_else(|| PathBuf::from("ulvo.exe"));
-                let timeout = Duration::from_secs(timeout_secs.unwrap_or(300));
                 std::thread::spawn(move || {
-                    use std::process::{Command, Stdio};
-                    let mut cmd = Command::new(&ulvo_cli_exe);
-                    cmd.arg("--vault-root").arg(&vr).arg("--json").arg("run")
-                        .arg("--mode").arg(mode_str.replace('_', "-"))
-                        .arg("--execution-id").arg(&jid);
-                    if let Some(ref sid) = session_id {
-                        cmd.arg("--session").arg(sid);
-                    }
-                    cmd.arg(&project_path).arg("--");
-                    for a in &command { cmd.arg(a); }
-                    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-
-                    let mut final_status = "failed".to_string();
-                    let mut final_rc: Option<i32> = None;
-                    let mut final_out = String::new();
-                    let mut final_err: Option<String> = None;
-                    let mut final_receipt: Option<serde_json::Value> = None;
-
-                    match ulvo_adapters::JobSupervisor::new().and_then(|job| {
-                        let mut child = cmd.spawn().map_err(|e| format!("spawn job failed: {e}"))?;
-                        if let Err(e) = job.assign_process(&child) {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(format!("assign job supervisor failed: {e}"));
+                    let res = ProjectOrchestrator::new(vr).and_then(|o| {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            return Err("cancelled_before_start".into());
                         }
-                        let out_p = child.stdout.take();
-                        let err_p = child.stderr.take();
-                        let t_out = std::thread::spawn(move || {
-                            let mut b = Vec::new();
-                            if let Some(mut r) = out_p { let _ = r.take(262_144).read_to_end(&mut b); }
-                            String::from_utf8_lossy(&b).into_owned()
-                        });
-                        let t_err = std::thread::spawn(move || {
-                            let mut b = Vec::new();
-                            if let Some(mut r) = err_p { let _ = r.take(65_536).read_to_end(&mut b); }
-                            String::from_utf8_lossy(&b).into_owned()
-                        });
-                        let start = Instant::now();
-                        let mut job_opt = Some(job);
-                        let mut cancelled = false;
-                        let mut timed_out = false;
-                        let exit_st = loop {
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                cancelled = true;
-                                drop(job_opt.take());
-                                let _ = child.kill();
-                                break child.wait().ok();
-                            }
-                            match child.try_wait() {
-                                Ok(Some(st)) => break Some(st),
-                                Ok(None) => {
-                                    if start.elapsed() >= timeout {
-                                        timed_out = true;
-                                        drop(job_opt.take());
-                                        let _ = child.kill();
-                                        break child.wait().ok();
-                                    }
-                                    std::thread::sleep(Duration::from_millis(20));
-                                }
-                                Err(_) => break None,
-                            }
-                        };
-                        drop(job_opt.take());
-                        let s_out = t_out.join().unwrap_or_default();
-                        let s_err = t_err.join().unwrap_or_default();
-                        Ok((cancelled, timed_out, exit_st.and_then(|s| s.code()), s_out, s_err))
-                    }) {
-                        Ok((cancelled, timed_out, rc, s_out, s_err)) => {
-                            final_rc = rc;
-                            final_out = if s_err.is_empty() { s_out.clone() } else { format!("{s_out}
-[stderr]
-{s_err}") };
-                            if let Some(idx) = s_out.rfind('{') {
-                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s_out[idx..]) {
-                                    final_receipt = Some(v);
-                                }
-                            }
-                            if cancelled {
-                                final_status = "cancelled".into();
-                            } else if timed_out {
-                                final_status = "timed_out".into();
-                            } else if rc == Some(0) {
-                                final_status = "completed".into();
-                            } else {
-                                final_status = "failed".into();
-                            }
-                        }
-                        Err(e) => {
-                            final_err = Some(e);
-                        }
-                    }
-
+                        o.run_structured_for_agent(
+                            Path::new(&project_path),
+                            &command,
+                            session_id.as_deref(),
+                            Some(&jid),
+                            exec_mode,
+                            Some(&cancel_flag),
+                        )
+                    });
                     let fin = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
                     if let Ok(mut map) = jobs_arc.lock() {
                         if let Some(rec) = map.get_mut(&jid) {
                             rec.finished_unix = Some(fin);
-                            rec.status = final_status;
-                            rec.exit_code = final_rc;
-                            rec.output = final_out;
-                            rec.receipt = final_receipt;
-                            rec.error = final_err;
+                            if rec.cancel_flag.load(Ordering::SeqCst) {
+                                rec.status = "cancelled".into();
+                            } else {
+                                match res {
+                                    Ok((r, nat_rec)) => {
+                                        rec.status = if r.exit_code == 0 { "completed" } else { "failed" }.into();
+                                        rec.exit_code = Some(r.exit_code);
+                                        rec.receipt = Some(
+                                            nat_rec
+                                                .and_then(|nr| serde_json::to_value(&nr).ok())
+                                                .unwrap_or_else(|| serde_json::to_value(&r).unwrap_or_default()),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        rec.status = "failed".into();
+                                        rec.error = Some(e);
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -892,9 +847,17 @@ impl AgentIpcServer {
                 let Some(rec) = map.get(&job_id) else {
                     return Self::err_resp("not_found", format!("Job '{job_id}' not found"));
                 };
-                let off = offset.unwrap_or(0).min(rec.output.len());
+                let total_bytes = rec.output.len();
+                let mut start = offset.unwrap_or(0).min(total_bytes);
+                while start < total_bytes && !rec.output.is_char_boundary(start) {
+                    start += 1;
+                }
                 let max_b = max_bytes.unwrap_or(4096).min(65536);
-                let slice: String = rec.output.chars().skip(off).take(max_b).collect();
+                let mut end = start.saturating_add(max_b).min(total_bytes);
+                while end > start && !rec.output.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let slice = &rec.output[start..end];
                 Self::ok_resp(
                     "Job status",
                     Some(serde_json::json!({
@@ -902,7 +865,10 @@ impl AgentIpcServer {
                         "status": rec.status,
                         "exit_code": rec.exit_code,
                         "output_excerpt": slice,
-                        "total_output_bytes": rec.output.len(),
+                        "offset": start,
+                        "next_offset": end,
+                        "total_output_bytes": total_bytes,
+                        "truncated": end < total_bytes,
                         "receipt": rec.receipt,
                         "error": rec.error
                     })),
@@ -1025,6 +991,74 @@ mod tests {
         let missing = server.handle_action(AgentAction::JobStatus { job_id: "nonexistent".into(), offset: None, max_bytes: None });
         assert!(!missing.success);
         assert_eq!(missing.error_code.as_deref(), Some("not_found"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+
+    #[test]
+    fn test_job_id_uniqueness_utf8_byte_offsets_and_concurrency_cap() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_m1_ipc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let server = AgentIpcServer::new(&tmp);
+
+        // 1. UTF-8 multi-byte byte-offset slicing (3 bytes per '€')
+        {
+            let mut map = server.jobs.lock().unwrap();
+            map.insert("utf8_job".into(), AgentJobRecord {
+                job_id: "utf8_job".into(),
+                project_path: ".".into(),
+                command: vec!["echo".into()],
+                mode: "auto".into(),
+                status: "completed".into(),
+                exit_code: Some(0),
+                output: "€€€hello".into(),
+                started_unix: 1,
+                finished_unix: Some(2),
+                receipt: None,
+                error: None,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        let st = server.handle_action(AgentAction::JobStatus {
+            job_id: "utf8_job".into(),
+            offset: Some(3),
+            max_bytes: Some(3),
+        });
+        let d = st.data.unwrap();
+        assert_eq!(d["output_excerpt"], "€");
+        assert_eq!(d["next_offset"], 6);
+        assert_eq!(d["total_output_bytes"], 14);
+
+        // 2. Active concurrency cap enforcement
+        {
+            let mut map = server.jobs.lock().unwrap();
+            for i in 0..MAX_ACTIVE_JOBS {
+                map.insert(format!("run_{i}"), AgentJobRecord {
+                    job_id: format!("run_{i}"),
+                    project_path: ".".into(),
+                    command: vec!["sleep".into()],
+                    mode: "auto".into(),
+                    status: "running".into(),
+                    exit_code: None,
+                    output: String::new(),
+                    started_unix: 1,
+                    finished_unix: None,
+                    receipt: None,
+                    error: None,
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                });
+            }
+        }
+        let capped = server.handle_action(AgentAction::JobSubmit {
+            project_path: ".".into(),
+            command: vec!["python".into(), "--version".into()],
+            mode: Some("runtime_only".into()),
+            timeout_secs: None,
+            session_id: None,
+        });
+        assert!(!capped.success);
+        assert_eq!(capped.error_code.as_deref(), Some("concurrency_limit"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

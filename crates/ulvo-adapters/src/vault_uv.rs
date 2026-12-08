@@ -1591,3 +1591,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp);
     }
 }
+
+
+#[derive(Debug, Clone)]
+pub struct SupervisedCommandOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_total_bytes: usize,
+    pub stderr_total_bytes: usize,
+}
+
+fn drain_bounded_pipe<R: std::io::Read>(mut reader: R, max_retain: usize) -> (Vec<u8>, usize) {
+    let mut retained = Vec::new();
+    let mut total = 0usize;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if retained.len() < max_retain {
+                    let take = (max_retain - retained.len()).min(n);
+                    retained.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (retained, total)
+}
+
+/// Shared supervised command runner: assigns child to JobSupervisor, drains stdout/stderr to EOF
+/// without blocking/breaking pipes past `max_capture_bytes`, and enforces timeout + cancellation.
+pub fn run_supervised_command(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    max_capture_bytes: usize,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<SupervisedCommandOutput, String> {
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    let job = JobSupervisor::new()?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("failed spawning supervised command: {e}"))?;
+    if let Err(e) = job.assign_process(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed assigning process to JobSupervisor: {e}"));
+    }
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        out_pipe.map(|r| drain_bounded_pipe(r, max_capture_bytes)).unwrap_or_default()
+    });
+    let t_err = std::thread::spawn(move || {
+        err_pipe.map(|r| drain_bounded_pipe(r, max_capture_bytes)).unwrap_or_default()
+    });
+
+    let start = std::time::Instant::now();
+    let mut job_opt = Some(job);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let status = loop {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            cancelled = true;
+            drop(job_opt.take());
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    drop(job_opt.take());
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    drop(job_opt.take());
+    let (stdout, stdout_total_bytes) = t_out.join().unwrap_or_default();
+    let (stderr, stderr_total_bytes) = t_err.join().unwrap_or_default();
+    Ok(SupervisedCommandOutput {
+        exit_code: status.and_then(|s| s.code()),
+        timed_out,
+        cancelled,
+        stdout,
+        stderr,
+        stdout_total_bytes,
+        stderr_total_bytes,
+    })
+}
+
+#[cfg(test)]
+mod supervised_command_tests {
+    use super::*;
+
+    #[test]
+    fn drain_bounded_pipe_consumes_all_bytes_beyond_retention_cap() {
+        let data = vec![b'x'; 512 * 1024];
+        let (retained, total) = drain_bounded_pipe(std::io::Cursor::new(data), 16 * 1024);
+        assert_eq!(retained.len(), 16 * 1024);
+        assert_eq!(total, 512 * 1024);
+    }
+}

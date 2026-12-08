@@ -9,7 +9,6 @@
 //! - Bounded process execution (explicit timeout + child termination + bounded output)
 //! - Receipt consistency (`lease_state`, `timed_out`, `retained_instances`, `retention_reason`)
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -329,91 +328,29 @@ fn copy_project_for_isolated_session(src: &Path, dst: &Path) -> Result<(), Strin
     Ok(())
 }
 
-fn read_bounded<R: Read>(mut reader: R, limit: usize) -> (String, bool) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() + n <= limit {
-                    buf.extend_from_slice(&chunk[..n]);
-                } else {
-                    let rem = limit.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..rem]);
-                    truncated = true;
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+fn run_bounded_child(cmd: Command, timeout: Duration) -> Result<(i32, bool, String, String), String> {
+    run_bounded_child_cancel(cmd, timeout, None)
 }
 
-fn run_bounded_child(mut cmd: Command, timeout: Duration) -> Result<(i32, bool, String, String), String> {
-    let job = ulvo_adapters::JobSupervisor::new()
-        .map_err(|e| format!("failed initializing JobSupervisor: {e}"))?;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed spawning native command: {e}"))?;
-    if let Err(e) = job.assign_process(&child) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("failed assigning native process to JobSupervisor: {e}"));
-    }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let out_handle = std::thread::spawn(move || {
-        stdout_pipe
-            .map(|r| read_bounded(r, MAX_CAPTURED_OUTPUT_BYTES))
-            .unwrap_or_default()
-    });
-    let err_handle = std::thread::spawn(move || {
-        stderr_pipe
-            .map(|r| read_bounded(r, MAX_CAPTURED_OUTPUT_BYTES))
-            .unwrap_or_default()
-    });
-
-    let start = Instant::now();
-    let mut timed_out = false;
-    let mut job_opt = Some(job);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    timed_out = true;
-                    // Dropping JobSupervisor closes the Windows Job Object handle with
-                    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, atomically terminating parent + all descendants.
-                    drop(job_opt.take());
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => break None,
-        }
-    };
-
-    // Drop JobSupervisor immediately on child exit so any orphaned descendants
-    // retaining inherited stdout/stderr pipe handles are terminated before join().
-    drop(job_opt.take());
-
-    let (stdout, _) = out_handle.join().unwrap_or_default();
-    let (stderr, _) = err_handle.join().unwrap_or_default();
-    let exit_code = if timed_out {
+fn run_bounded_child_cancel(
+    cmd: Command,
+    timeout: Duration,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(i32, bool, String, String), String> {
+    let out = ulvo_adapters::run_supervised_command(cmd, timeout, MAX_CAPTURED_OUTPUT_BYTES, cancel_flag)?;
+    let exit_code = if out.timed_out {
         124
+    } else if out.cancelled {
+        130
     } else {
-        status.and_then(|s| s.code()).unwrap_or(1)
+        out.exit_code.unwrap_or(1)
     };
-    Ok((exit_code, timed_out, stdout, stderr))
+    Ok((
+        exit_code,
+        out.timed_out,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
 }
 
 /// Execute a command inside a session-scoped, isolated native context for Node/TS or .NET/C#.
@@ -510,6 +447,19 @@ pub fn run_native_ephemeral_session_with_mode(
     timeout: Duration,
     mode: ExecutionMode,
 ) -> Result<(NativeExecutionReceipt, String, String), String> {
+    run_native_ephemeral_session_with_cancel(vault_root, project_root, kind, command_args, execution_id, timeout, mode, None)
+}
+
+pub fn run_native_ephemeral_session_with_cancel(
+    vault_root: &Path,
+    project_root: &Path,
+    kind: NativeEcosystemKind,
+    command_args: &[String],
+    execution_id: Option<&str>,
+    timeout: Duration,
+    mode: ExecutionMode,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(NativeExecutionReceipt, String, String), String> {
     if command_args.is_empty() {
         return Err("command_args cannot be empty".to_string());
     }
@@ -527,7 +477,7 @@ pub fn run_native_ephemeral_session_with_mode(
                 .ok_or_else(|| "canonical npm executable not found on PATH".to_string())?,
             (NativeEcosystemKind::DotNetCSharp, "dotnet") => find_in_path("dotnet")
                 .ok_or_else(|| "canonical dotnet SDK executable not found on PATH".to_string())?,
-            _ => find_in_path(first_arg).unwrap_or_else(|| PathBuf::from(first_arg)),
+            _ => find_in_path(first_arg).ok_or_else(|| format!("canonical runtime '{first_arg}' not resolved; host PATH fallback disabled"))?,
         };
         let spec_hash = ulvo_adapters::sha256_hex(
             format!("rtonly:{}:{}", kind.label(), exe_to_run.display()).as_bytes(),
@@ -540,7 +490,7 @@ pub fn run_native_ephemeral_session_with_mode(
             .env("NODE_PATH", "")
             .env("ULVO_EXECUTION_MODE", "runtime_only");
         let exec_start = Instant::now();
-        let (exit_code, timed_out, stdout, stderr) = run_bounded_child(cmd, timeout)?;
+        let (exit_code, timed_out, stdout, stderr) = run_bounded_child_cancel(cmd, timeout, cancel_flag)?;
         let exec_ms = exec_start.elapsed().as_millis() as u64;
         let receipt = NativeExecutionReceipt {
             schema_version: "1.0".to_string(),
@@ -706,9 +656,9 @@ pub fn run_native_ephemeral_session_with_mode(
             .package_manager
             .as_ref()
             .map(|(p, _)| p.clone())
-            .unwrap_or_else(|| PathBuf::from(first_arg)),
+            .ok_or_else(|| format!("canonical runtime '{first_arg}' not resolved; host PATH fallback disabled"))?,
         (NativeEcosystemKind::DotNetCSharp, "dotnet") => resolved.executable.clone(),
-        _ => PathBuf::from(first_arg),
+        _ => find_in_path(first_arg).ok_or_else(|| format!("canonical executable '{first_arg}' not found"))?,
     };
 
     let effective_cwd = if let Some(rel_wd) = &validated_workdir {

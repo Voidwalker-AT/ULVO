@@ -1506,6 +1506,20 @@ impl ProjectOrchestrator {
         execution_id: Option<&str>,
         mode: ulvo_core::ExecutionMode,
     ) -> Result<RunExecutionResult, String> {
+        self.run_structured_with_cancel(path, command_args, keep_env, session_id, receipt_file, execution_id, mode, None)
+    }
+
+    pub fn run_structured_with_cancel(
+        &self,
+        path: &Path,
+        command_args: &[String],
+        keep_env: bool,
+        session_id: Option<&str>,
+        receipt_file: Option<&Path>,
+        execution_id: Option<&str>,
+        mode: ulvo_core::ExecutionMode,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<RunExecutionResult, String> {
         if let Some(rf) = receipt_file {
             Self::validate_receipt_path(rf)?;
         }
@@ -1558,17 +1572,28 @@ impl ProjectOrchestrator {
             if !is_node_or_dotnet {
                 let t0 = std::time::Instant::now();
                 let exe_path = if matches!(first, "python" | "python3") {
-                    self.resolve_runtime_for_manifest(&manifest).unwrap_or_else(|_| first.to_string())
+                    self.resolve_runtime_for_manifest(&manifest)?
                 } else {
-                    first.to_string()
+                    let scanner = crate::UniversalToolchainScanner::new(self.vault_root.clone());
+                    scanner
+                        .scan_all()
+                        .into_iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(first))
+                        .map(|t| t.executable_path.to_string_lossy().into_owned())
+                        .ok_or_else(|| format!("canonical toolchain '{first}' not resolved; silent host PATH fallback disabled"))?
                 };
                 let mut cmd = std::process::Command::new(&exe_path);
                 cmd.args(&command_args[1..]).current_dir(&root);
-                let out = cmd.output().map_err(|e| format!("runtime-only exec failed: {e}"))?;
+                let out = ulvo_adapters::run_supervised_command(
+                    cmd,
+                    std::time::Duration::from_secs(60),
+                    262_144,
+                    cancel_flag,
+                )?;
                 use std::io::Write;
                 if !out.stdout.is_empty() { let _ = std::io::stdout().write_all(&out.stdout); }
                 if !out.stderr.is_empty() { let _ = std::io::stderr().write_all(&out.stderr); }
-                let rc = out.status.code().unwrap_or(1);
+                let rc = if out.timed_out { 124 } else { out.exit_code.unwrap_or(1) };
                 let dur = t0.elapsed().as_millis() as u64;
                 let sid = format!("rtonly_{}", std::process::id());
                 let receipt = NativeExecutionReceipt {
@@ -2352,6 +2377,45 @@ impl ProjectOrchestrator {
             is_dry_run: dry_run,
             reclaimed_packages,
         })
+    }
+
+
+    /// Authoritative shared execution entrypoint for both CLI and in-process AgentIPC.
+    /// Returns (RunExecutionResult, optional NativeExecutionReceipt, bounded_stdout, bounded_stderr)
+    /// without launching an external `ulvo.exe` subprocess or scraping stdout for JSON.
+    pub fn run_structured_for_agent(
+        &self,
+        path: &Path,
+        command_args: &[String],
+        session_id: Option<&str>,
+        execution_id: Option<&str>,
+        mode: ulvo_core::ExecutionMode,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(RunExecutionResult, Option<NativeExecutionReceipt>), String> {
+        let receipt_dir = self.vault_root.join("scratch").join("agent_receipts");
+        let _ = std::fs::create_dir_all(&receipt_dir);
+        let nonce = execution_id.unwrap_or("agent_exec");
+        let rf = receipt_dir.join(format!("{nonce}.receipt.json"));
+        let res = self.run_structured_with_cancel(
+            path,
+            command_args,
+            false,
+            session_id,
+            Some(&rf),
+            execution_id,
+            mode,
+            cancel_flag,
+        );
+        let receipt = if rf.is_file() {
+            let r = std::fs::read_to_string(&rf)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<NativeExecutionReceipt>(&raw).ok());
+            let _ = std::fs::remove_file(&rf);
+            r
+        } else {
+            None
+        };
+        res.map(|r| (r, receipt))
     }
 
     pub fn load_budget_policy(&self) -> ulvo_core::StorageBudgetPolicy {
@@ -4291,6 +4355,28 @@ lockfile = "pnpm-lock.yaml"
         // Idempotent second run
         let rep2 = orch.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::Manual, false).unwrap();
         assert_eq!(rep2.reclaimed_build_contexts, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_runtime_only_fails_closed_when_canonical_runtime_missing() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_fail_closed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault_root = tmp.join("vault");
+        let project_root = tmp.join("proj");
+        std::fs::create_dir_all(&vault_root).unwrap();
+        std::fs::create_dir_all(project_root.join(".ulvo")).unwrap();
+
+        let manifest_json = r#"{"schema_version":"1","project":"fail_closed_test","name":"fail_closed_test","runtimes":{"python":"99.99.99"}}"#;
+        std::fs::write(project_root.join(".ulvo").join("manifest.json"), manifest_json).unwrap();
+
+        let orch = ProjectOrchestrator::new(vault_root).unwrap();
+        let cmd = vec!["python".to_string(), "--version".to_string()];
+        let err = orch.run_structured(&project_root, &cmd, false).unwrap_err();
+        assert!(
+            !err.is_empty(),
+            "missing canonical runtime must fail closed rather than falling back to host PATH"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
