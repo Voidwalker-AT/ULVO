@@ -11,6 +11,35 @@ pub struct ProjectOrchestrator {
     vault_root: PathBuf,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CapacityReservationEntry {
+    reservation_id: String,
+    pid: u32,
+    pid_creation_time: Option<u64>,
+    estimated_bytes: u64,
+}
+
+pub struct CapacityReservationGuard {
+    lock_path: PathBuf,
+    ledger_path: PathBuf,
+    reservation_id: String,
+}
+
+impl Drop for CapacityReservationGuard {
+    fn drop(&mut self) {
+        if let Ok(_lock) = ulvo_adapters::EnvironmentFileLock::acquire(&self.lock_path, 3000) {
+            if let Ok(raw) = std::fs::read_to_string(&self.ledger_path) {
+                if let Ok(mut entries) = serde_json::from_str::<Vec<CapacityReservationEntry>>(&raw) {
+                    entries.retain(|e| e.reservation_id != self.reservation_id);
+                    if let Ok(bytes) = serde_json::to_vec(&entries) {
+                        let _ = ulvo_adapters::write_atomic(&self.ledger_path, &bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl ProjectOrchestrator {
     pub fn new(vault_root: PathBuf) -> Result<Self, String> {
         let canon_vault = vault_root.canonicalize().unwrap_or(vault_root);
@@ -1022,7 +1051,7 @@ impl ProjectOrchestrator {
         if req_files.is_empty() && root.join("requirements.txt").is_file() {
             req_files.push(root.join("requirements.txt"));
         }
-        let _ = self.pre_materialization_storage_guard(
+        let (_cap_est, _cap_guard) = self.acquire_capacity_reservation(
             if req_files.is_empty() { 32 * 1024 * 1024 } else { 128 * 1024 * 1024 },
             false,
             "python_session_materialization",
@@ -1257,6 +1286,20 @@ impl ProjectOrchestrator {
         receipt_file: Option<&Path>,
         execution_id: Option<&str>,
     ) -> Result<NativeExecutionReceipt, String> {
+        self.session_exec_with_cancel(session_id, command_args, receipt_file, execution_id, None)
+    }
+
+    pub fn session_exec_with_cancel(
+        &self,
+        session_id: &str,
+        command_args: &[String],
+        receipt_file: Option<&Path>,
+        execution_id: Option<&str>,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<NativeExecutionReceipt, String> {
+        if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Err("execution cancelled before scoped session start".to_string());
+        }
         if let Some(rf) = receipt_file {
             Self::validate_receipt_path(rf)?;
         }
@@ -1309,7 +1352,7 @@ impl ProjectOrchestrator {
         let env_path_clone = env_path.clone();
         let lock_file_clone = lock_file.clone();
         let root_clone = root.clone();
-        let exec_res = self.uv.execute_in_environment_with_callback(&env_path, &root, command_args, |child_pid| {
+        let exec_res = self.uv.execute_in_environment_with_callback_and_cancel(&env_path, &root, command_args, cancel_flag, |child_pid| {
             let child_creation = ulvo_adapters::get_process_creation_time(child_pid);
             let _lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_file_clone, 5000)
                 .map_err(|e| format!("failed to acquire session lease lock: {e}"))?;
@@ -1505,6 +1548,49 @@ impl ProjectOrchestrator {
         Ok(sessions)
     }
 
+    /// Strict fail-closed session inventory inspection for destructive maintenance.
+    /// Rejects enumeration errors, unreadable/malformed metadata, and unknown session directories.
+    pub fn session_list_strict(&self) -> Result<Vec<SessionRecord>, String> {
+        let scratch_root = &self.uv.vault_paths().scratch_sessions_dir;
+        match std::fs::symlink_metadata(scratch_root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("FAIL_CLOSED_SESSIONS: cannot stat {}: {e}", scratch_root.display())),
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("FAIL_CLOSED_SESSIONS: {} is a symlink", scratch_root.display()));
+            }
+            Ok(m) if !m.is_dir() => {
+                return Err(format!("FAIL_CLOSED_SESSIONS: {} is not a directory", scratch_root.display()));
+            }
+            Ok(_) => {}
+        }
+        let mut sessions = Vec::new();
+        let rd = std::fs::read_dir(scratch_root)
+            .map_err(|e| format!("FAIL_CLOSED_SESSIONS: cannot enumerate {}: {e}", scratch_root.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("FAIL_CLOSED_SESSIONS: dir entry error: {e}"))?;
+            let ep = entry.path();
+            let em = std::fs::symlink_metadata(&ep)
+                .map_err(|e| format!("FAIL_CLOSED_SESSIONS: cannot stat {}: {e}", ep.display()))?;
+            if em.file_type().is_symlink() || !em.is_dir() {
+                return Err(format!("FAIL_CLOSED_SESSIONS: unexpected non-dir/symlink entry {}", ep.display()));
+            }
+            let meta = ep.join(".ulvo_session.json");
+            let mm = std::fs::symlink_metadata(&meta).map_err(|e| {
+                format!("FAIL_CLOSED_SESSIONS: missing or inaccessible session metadata {}: {e}", meta.display())
+            })?;
+            if mm.file_type().is_symlink() || !mm.is_file() {
+                return Err(format!("FAIL_CLOSED_SESSIONS: invalid metadata file {}", meta.display()));
+            }
+            let raw = std::fs::read_to_string(&meta)
+                .map_err(|e| format!("FAIL_CLOSED_SESSIONS: unreadable {}: {e}", meta.display()))?;
+            let rec: SessionRecord = serde_json::from_str(&raw)
+                .map_err(|e| format!("FAIL_CLOSED_SESSIONS: malformed {}: {e}", meta.display()))?;
+            sessions.push(rec);
+        }
+        sessions.sort_by(|a, b| a.created_at_unix.cmp(&b.created_at_unix));
+        Ok(sessions)
+    }
+
     pub fn session_reclaim_stale(&self) -> Result<usize, String> {
         let mut reclaimed = 0usize;
         for sess in self.session_list()? {
@@ -1569,7 +1655,7 @@ impl ProjectOrchestrator {
         }
         // Mode 1: Execute inside an existing active scoped session
         if let Some(sid) = session_id {
-            let receipt = self.session_exec_with_id(sid, command_args, receipt_file, execution_id)?;
+            let receipt = self.session_exec_with_cancel(sid, command_args, receipt_file, execution_id, cancel_flag)?;
             return Ok(RunExecutionResult {
                 schema_version: 1,
                 exit_code: receipt.native_exit_code,
@@ -1741,7 +1827,7 @@ impl ProjectOrchestrator {
             let exec_result = if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
                 Err("execution cancelled before Python session command execution".to_string())
             } else {
-                self.session_exec_with_id(&session.session_id, command_args, None, execution_id)
+                self.session_exec_with_cancel(&session.session_id, command_args, None, execution_id, cancel_flag)
             };
             let close_report = self.session_close(&session.session_id);
             let disk_after = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
@@ -2331,9 +2417,7 @@ impl ProjectOrchestrator {
     }
 
     fn has_active_vault_acquisition_or_lease(&self) -> Result<bool, String> {
-        let sessions = self
-            .session_list()
-            .map_err(|e| format!("FAIL_CLOSED_SESSIONS: unable to inspect session inventory: {e}"))?;
+        let sessions = self.session_list_strict()?;
         for sess in sessions {
             if matches!(sess.status, SessionStatus::Materializing | SessionStatus::Active) {
                 let live_owner = ulvo_adapters::check_process_liveness(
@@ -2346,7 +2430,10 @@ impl ProjectOrchestrator {
                 }
             }
             let lease_path = Path::new(&sess.materialized_path).join(".ulvo_lease.json");
-            if lease_path.exists() {
+            match std::fs::symlink_metadata(&lease_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("FAIL_CLOSED_LEASE: cannot stat {}: {e}", lease_path.display())),
+                Ok(_) => {
                 let raw = std::fs::read_to_string(&lease_path)
                     .map_err(|e| format!("FAIL_CLOSED_LEASE: unreadable {}: {e}", lease_path.display()))?;
                 let lease: ulvo_core::EnvironmentLease = serde_json::from_str(&raw)
@@ -2357,6 +2444,7 @@ impl ProjectOrchestrator {
                     ulvo_adapters::check_process_liveness(apid, None).blocks_reclamation()
                 }) {
                     return Ok(true);
+                }
                 }
             }
         }
@@ -2440,28 +2528,57 @@ impl ProjectOrchestrator {
                 }
             }
             let uv_lock = root.join("uv.lock");
-            if uv_lock.exists() {
-                let raw = std::fs::read_to_string(&uv_lock)
-                    .map_err(|e| format!("FAIL_CLOSED_LOCKFILE: unreadable {}: {e}", uv_lock.display()))?;
-                for line in raw.lines() {
-                    if let Some(rest) = line.trim().strip_prefix("name = ") {
-                        let clean = rest.trim().trim_matches('"').trim_matches('\'');
-                        if !clean.is_empty() { reqs.insert(Self::normalize_pep503(clean)); }
+            match std::fs::symlink_metadata(&uv_lock) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("FAIL_CLOSED_LOCKFILE: cannot stat {}: {e}", uv_lock.display())),
+                Ok(_) => {
+                    let raw = std::fs::read_to_string(&uv_lock)
+                        .map_err(|e| format!("FAIL_CLOSED_LOCKFILE: unreadable {}: {e}", uv_lock.display()))?;
+                    let parsed: toml::Value = toml::from_str(&raw)
+                        .map_err(|e| format!("FAIL_CLOSED_LOCKFILE: malformed TOML {}: {e}", uv_lock.display()))?;
+                    let has_ver = parsed.get("version").is_some();
+                    let pkgs = parsed.get("package").and_then(|x| x.as_array());
+                    let mut valid_pkg_count = 0usize;
+                    if let Some(arr) = pkgs {
+                        for item in arr {
+                            if let Some(name) = item.get("name").and_then(|x| x.as_str()) {
+                                let norm = Self::normalize_pep503(name);
+                                if !norm.is_empty() {
+                                    reqs.insert(norm);
+                                    valid_pkg_count += 1;
+                                }
+                            }
+                        }
                     }
+                    if !has_ver || valid_pkg_count == 0 {
+                        return Err(format!("FAIL_CLOSED_LOCKFILE: incomplete/empty lockfile {}", uv_lock.display()));
+                    }
+                    has_complete_closure = true;
                 }
-                has_complete_closure = true;
             }
-            let res_map = root.join(".ulvo").join("resource_map.json");
-            if res_map.exists() {
-                let raw = std::fs::read_to_string(&res_map)
-                    .map_err(|e| format!("FAIL_CLOSED_RESOURCE_MAP: unreadable {}: {e}", res_map.display()))?;
-                let v: serde_json::Value = serde_json::from_str(&raw)
-                    .map_err(|e| format!("FAIL_CLOSED_RESOURCE_MAP: malformed {}: {e}", res_map.display()))?;
-                if let Some(arr) = v.get("resolved_packages").and_then(|x| x.as_array()) {
+            let res_map = root.join(".ulvo").join("resource-map.json");
+            match std::fs::symlink_metadata(&res_map) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("FAIL_CLOSED_RESOURCE_MAP: cannot stat {}: {e}", res_map.display())),
+                Ok(_) => {
+                    let raw = std::fs::read_to_string(&res_map)
+                        .map_err(|e| format!("FAIL_CLOSED_RESOURCE_MAP: unreadable {}: {e}", res_map.display()))?;
+                    let v: serde_json::Value = serde_json::from_str(&raw)
+                        .map_err(|e| format!("FAIL_CLOSED_RESOURCE_MAP: malformed {}: {e}", res_map.display()))?;
+                    let arr = v.get("resolved_packages").and_then(|x| x.as_array()).ok_or_else(|| {
+                        format!("FAIL_CLOSED_RESOURCE_MAP: missing resolved_packages in {}", res_map.display())
+                    })?;
+                    let mut valid_rm = 0usize;
                     for item in arr {
                         if let Some(s) = item.as_str() {
-                            if let Some(n) = Self::extract_req_package_name(s) { reqs.insert(n); }
+                            if let Some(n) = Self::extract_req_package_name(s) {
+                                reqs.insert(n);
+                                valid_rm += 1;
+                            }
                         }
+                    }
+                    if valid_rm == 0 {
+                        return Err(format!("FAIL_CLOSED_RESOURCE_MAP: empty resolved_packages in {}", res_map.display()));
                     }
                     has_complete_closure = true;
                 }
@@ -2736,8 +2853,19 @@ impl ProjectOrchestrator {
         };
         let run_res = res?;
         let receipt = receipt_res?;
+        if receipt.schema_version != NATIVE_EXECUTION_RECEIPT_SCHEMA && receipt.schema_version != "1.0" {
+            return Err(format!("UNSUPPORTED_RECEIPT_SCHEMA: {}", receipt.schema_version));
+        }
+        if let Some(expected_sid) = session_id {
+            if receipt.session_id != expected_sid {
+                return Err(format!("MISMATCHED_RECEIPT_SESSION_ID: expected {expected_sid}, got {}", receipt.session_id));
+            }
+        }
         if receipt.native_exit_code != run_res.exit_code {
             return Err(format!("RECEIPT_EXIT_CODE_MISMATCH: run={}, receipt={}", run_res.exit_code, receipt.native_exit_code));
+        }
+        if receipt.cleanup_verdict != run_res.cleanup_verdict {
+            return Err(format!("RECEIPT_CLEANUP_MISMATCH: run={:?}, receipt={:?}", run_res.cleanup_verdict, receipt.cleanup_verdict));
         }
         Ok((run_res, Some(receipt)))
     }
@@ -2752,8 +2880,15 @@ impl ProjectOrchestrator {
             .map_err(|e| format!("INVALID_BUDGET_POLICY: unreadable {}: {e}", cfg_path.display()))?;
         let pol: ulvo_core::StorageBudgetPolicy = serde_json::from_str(&raw)
             .map_err(|e| format!("INVALID_BUDGET_POLICY: malformed {}: {e}", cfg_path.display()))?;
-        if pol.schema_version != 1 || pol.max_temp_allocation_gb < 0.0 || pol.min_free_e_gb < 0.0 {
-            return Err("INVALID_BUDGET_POLICY: invalid schema_version or negative threshold".to_string());
+        if pol.schema_version != 1
+            || !pol.logical_warn_gb.is_finite() || pol.logical_warn_gb < 0.0
+            || !pol.logical_pressure_gb.is_finite() || pol.logical_pressure_gb < 0.0
+            || pol.logical_warn_gb > pol.logical_pressure_gb
+            || !pol.min_free_c_gb.is_finite() || pol.min_free_c_gb < 0.0
+            || !pol.min_free_e_gb.is_finite() || pol.min_free_e_gb < 0.0
+            || !pol.max_temp_allocation_gb.is_finite() || pol.max_temp_allocation_gb < 0.0
+        {
+            return Err("INVALID_BUDGET_POLICY: invalid schema_version, non-finite, negative, or inverted thresholds".to_string());
         }
         Ok(pol)
     }
@@ -2762,42 +2897,83 @@ impl ProjectOrchestrator {
         self.load_budget_policy_strict().unwrap_or_default()
     }
 
-    pub fn pre_materialization_storage_guard(
+    pub fn acquire_capacity_reservation(
         &self,
         estimated_bytes: u64,
         exact_bytes_known: bool,
         breakdown: &str,
-    ) -> Result<ulvo_core::PreMaterializationEstimate, String> {
+    ) -> Result<(ulvo_core::PreMaterializationEstimate, CapacityReservationGuard), String> {
+        static RES_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let policy = self.load_budget_policy_strict()?;
-        let _adm_lock = ulvo_adapters::EnvironmentFileLock::acquire(
-            &self.vault_root.join(".ulvo_capacity_admission.lock"), 5000,
-        )?;
+        let lock_path = self.vault_root.join(".ulvo_capacity_admission.lock");
+        let ledger_path = self.vault_root.join(".ulvo_capacity_reservations.json");
+        let _adm_lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_path, 5000)?;
+
+        // Load and prune dead-PID abandoned reservations
+        let mut entries: Vec<CapacityReservationEntry> = match std::fs::read_to_string(&ledger_path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        entries.retain(|e| ulvo_adapters::check_process_liveness(e.pid, e.pid_creation_time).blocks_reclamation());
+        let active_reserved: u64 = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.estimated_bytes));
+        let combined_temp = active_reserved.saturating_add(estimated_bytes);
+
         let max_temp_bytes = (policy.max_temp_allocation_gb * 1_073_741_824.0) as u64;
-        if max_temp_bytes > 0 && estimated_bytes > max_temp_bytes {
+        if max_temp_bytes > 0 && combined_temp > max_temp_bytes {
             return Err(format!(
-                "BLOCKED_CAPACITY: Estimated materialization ({estimated_bytes} bytes) exceeds max_temp_allocation_gb ({max_temp_bytes} bytes) for {breakdown}"
+                "BLOCKED_CAPACITY: Combined concurrent temporary allocation ({combined_temp} bytes = {active_reserved} reserved + {estimated_bytes} requested) exceeds max_temp_allocation_gb ({max_temp_bytes} bytes) for {breakdown}"
             ));
         }
         let soft_target_bytes = (policy.min_free_e_gb.max(0.0) * 1_073_741_824.0) as u64;
         let hard_reserve: u64 = policy.hard_min_free_bytes.unwrap_or(524_288_000);
-        let required_free = hard_reserve.saturating_add(estimated_bytes);
+        let required_free = hard_reserve.saturating_add(combined_temp);
         let mut free_now = ulvo_adapters::get_disk_free_bytes(&self.vault_root)
             .map_err(|e| format!("UNKNOWN_CAPACITY: unable to measure free space on vault volume: {e}"))?;
-        if free_now < required_free || free_now < soft_target_bytes.saturating_add(estimated_bytes) {
+        if free_now < required_free || free_now < soft_target_bytes.saturating_add(combined_temp) {
             let _ = self.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::StoragePressure, false);
             free_now = ulvo_adapters::get_disk_free_bytes(&self.vault_root)
                 .map_err(|e| format!("UNKNOWN_CAPACITY: unable to re-measure free space on vault volume: {e}"))?;
         }
         if free_now < required_free {
             return Err(format!(
-                "BLOCKED_CAPACITY: Insufficient free space on vault volume ({free_now} bytes free, need >= {required_free} bytes hard reserve for {breakdown})"
+                "BLOCKED_CAPACITY: Insufficient free space on vault volume ({free_now} bytes free, need >= {required_free} bytes including {active_reserved} bytes reserved for {breakdown})"
             ));
         }
-        Ok(ulvo_core::PreMaterializationEstimate {
-            estimated_bytes, exact_bytes_known, safety_reserve_bytes: hard_reserve,
-            required_free_bytes: required_free, available_free_bytes: free_now,
-            breakdown: breakdown.to_string(),
-        })
+
+        let pid = std::process::id();
+        let res_id = format!("res_{}_{}", pid, RES_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        entries.push(CapacityReservationEntry {
+            reservation_id: res_id.clone(),
+            pid,
+            pid_creation_time: ulvo_adapters::get_process_creation_time(pid),
+            estimated_bytes,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&entries) {
+            let _ = ulvo_adapters::write_atomic(&ledger_path, &bytes);
+        }
+        let guard = CapacityReservationGuard {
+            lock_path,
+            ledger_path,
+            reservation_id: res_id,
+        };
+        Ok((
+            ulvo_core::PreMaterializationEstimate {
+                estimated_bytes, exact_bytes_known, safety_reserve_bytes: hard_reserve,
+                required_free_bytes: required_free, available_free_bytes: free_now,
+                breakdown: breakdown.to_string(),
+            },
+            guard,
+        ))
+    }
+
+    pub fn pre_materialization_storage_guard(
+        &self,
+        estimated_bytes: u64,
+        exact_bytes_known: bool,
+        breakdown: &str,
+    ) -> Result<ulvo_core::PreMaterializationEstimate, String> {
+        let (est, _guard) = self.acquire_capacity_reservation(estimated_bytes, exact_bytes_known, breakdown)?;
+        Ok(est)
     }
 
     pub fn run_automatic_maintenance(
@@ -2810,7 +2986,7 @@ impl ProjectOrchestrator {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let policy = self.load_budget_policy();
+        let policy = self.load_budget_policy_strict()?;
         let free_before = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
 
         let lock_path = self.vault_root.join(".ulvo_maintenance.lock");
@@ -2945,10 +3121,18 @@ impl ProjectOrchestrator {
             .unwrap_or(false)
             || matches!(trigger, ulvo_core::MaintenanceTrigger::StoragePressure);
         if under_pressure {
-            if let Ok(gc_rep) = self.cache_gc(None, dry_run) {
-                reclaimed_cold_entries += gc_rep.reclaimed_packages.len();
-                phys_reclaimed += gc_rep.physical_bytes_reclaimed;
-            }
+            // Safe automatic maintenance boundary: disposable sessions, incomplete materializations,
+            // build contexts, and expired receipts are reclaimed automatically, while destructive
+            // automatic canonical package eviction is disabled by default to preserve offline
+            // reconstruction and transitive dependencies.
+            decisions.push(ulvo_core::MaintenanceDecisionRecord {
+                path: self.vault_root.join("packages").to_string_lossy().into_owned(),
+                retention_class: ulvo_core::RetentionClass::RequiredCanonical,
+                action: "retained".to_string(),
+                reason: "automatic_canonical_eviction_disabled_by_default".to_string(),
+                physical_bytes: 0,
+                logical_bytes: 0,
+            });
         }
 
         let receipts_dir = self.vault_root.join("receipts");
@@ -4784,7 +4968,7 @@ Version: 1.0.0
         .unwrap();
         std::fs::write(proj.join("requirements.txt"), "packaging>=24.0
 ").unwrap();
-        std::fs::write(proj.join("uv.lock"), "[[package]]\nname = \"packaging\"\nversion = \"24.1\"\n").unwrap();
+        std::fs::write(proj.join("uv.lock"), "version = 1\n\n[[package]]\nname = \"packaging\"\nversion = \"24.1\"\n").unwrap();
         let mut reg = crate::ProjectRegistry::load_or_create(&vault, None).unwrap();
         reg.register_project(&proj).unwrap();
         reg.save().unwrap();
@@ -4969,6 +5153,88 @@ Version: 0.1.0
         assert!(ProjectOrchestrator::validate_agent_execution_id("exec_123-abc").is_ok());
         assert!(ProjectOrchestrator::validate_agent_execution_id("../escape").is_err());
         assert!(ProjectOrchestrator::validate_agent_execution_id("").is_err());
+    }
+
+    #[test]
+    fn test_strict_lockfile_and_resource_map_reject_empty_or_malformed_closure() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_b_clos_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let proj = tmp.join("proj_empty_lock");
+        std::fs::create_dir_all(proj.join(".ulvo")).unwrap();
+        std::fs::write(proj.join(".ulvo").join("manifest.toml"), "schema_version = 1\nname = \"p\"\n[runtimes]\npython = \">=3.11\"\n").unwrap();
+        std::fs::write(proj.join("requirements.txt"), "packaging\n").unwrap();
+        std::fs::write(proj.join("uv.lock"), "").unwrap(); // empty lockfile!
+        let mut reg = crate::ProjectRegistry::load_or_create(&vault, None).unwrap();
+        reg.register_project(&proj).unwrap();
+        reg.save().unwrap();
+
+        let arch = vault.join("packages").join("python").join("uv-cache").join("archive-v0");
+        let pkg = arch.join("arch_pkg");
+        std::fs::create_dir_all(pkg.join("other-1.0.dist-info")).unwrap();
+        std::fs::write(pkg.join("other-1.0.dist-info").join("METADATA"), "Metadata-Version: 2.1\nName: other\nVersion: 1.0\n").unwrap();
+
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        let rep = orch.cache_gc(Some(0.0), false).unwrap();
+        assert!(pkg.exists(), "empty uv.lock MUST fail closed and retain canonical archives");
+        assert!(rep.reclaimed_packages.is_empty());
+
+        // Replace empty uv.lock with empty resource-map.json -> still must fail closed
+        std::fs::remove_file(proj.join("uv.lock")).unwrap();
+        std::fs::write(proj.join(".ulvo").join("resource-map.json"), r#"{"resolved_packages":[]}"#).unwrap();
+        let rep2 = orch.cache_gc(Some(0.0), false).unwrap();
+        assert!(pkg.exists(), "empty resolved_packages in resource-map.json MUST fail closed");
+        assert!(rep2.reclaimed_packages.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_strict_session_inventory_fails_closed_on_corrupted_or_missing_metadata() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_b_sess_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let bad_sess = vault.join("scratch").join("sessions").join("sess_corrupt");
+        std::fs::create_dir_all(&bad_sess).unwrap();
+        std::fs::write(bad_sess.join(".ulvo_session.json"), "{corrupt").unwrap();
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        assert!(orch.session_list_strict().is_err(), "corrupted session metadata MUST fail closed");
+
+        std::fs::remove_file(bad_sess.join(".ulvo_session.json")).unwrap();
+        assert!(orch.session_list_strict().is_err(), "missing .ulvo_session.json MUST fail closed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_automatic_maintenance_rejects_malformed_policy() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_b_pol_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("config")).unwrap();
+        std::fs::write(tmp.join("config").join("storage_budget.json"), "{malformed_policy").unwrap();
+        let orch = ProjectOrchestrator::new(tmp.clone()).unwrap();
+        let err = orch.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::Manual, false).unwrap_err();
+        assert!(err.contains("INVALID_BUDGET_POLICY"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_concurrent_capacity_reservations_prevent_overcommit_and_release_on_drop() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_b_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("config")).unwrap();
+        let pol = ulvo_core::StorageBudgetPolicy {
+            max_temp_allocation_gb: 0.1, // ~107 MiB cap
+            ..Default::default()
+        };
+        std::fs::write(tmp.join("config").join("storage_budget.json"), serde_json::to_string(&pol).unwrap()).unwrap();
+        let orch = ProjectOrchestrator::new(tmp.clone()).unwrap();
+        let (_est1, g1) = orch.acquire_capacity_reservation(70 * 1024 * 1024, true, "job1").unwrap();
+        // Second concurrent 70 MiB job exceeds 107 MiB combined cap -> MUST fail with BLOCKED_CAPACITY
+        let err = orch.acquire_capacity_reservation(70 * 1024 * 1024, true, "job2").err().unwrap();
+        assert!(err.contains("BLOCKED_CAPACITY"), "got: {err}");
+        // Dropping first guard releases reservation -> second job now succeeds
+        drop(g1);
+        let (_est2, _g2) = orch.acquire_capacity_reservation(70 * 1024 * 1024, true, "job2_retry").unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

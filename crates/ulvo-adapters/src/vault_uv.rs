@@ -243,6 +243,23 @@ impl UvManager {
     where
         F: FnOnce(u32) -> Result<(), String>,
     {
+        self.execute_in_environment_with_callback_and_cancel(env_path, project_dir, command_args, None, on_spawn)
+    }
+
+    pub fn execute_in_environment_with_callback_and_cancel<F>(
+        &self,
+        env_path: &Path,
+        project_dir: &Path,
+        command_args: &[String],
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+        on_spawn: F,
+    ) -> Result<i32, String>
+    where
+        F: FnOnce(u32) -> Result<(), String>,
+    {
+        if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Err("execution cancelled before start".to_string());
+        }
         if command_args.is_empty() {
             return Err("no command specified for execution".to_string());
         }
@@ -285,12 +302,19 @@ impl UvManager {
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());
 
-        let job_supervisor = JobSupervisor::new().map_err(|e| format!("failed to initialize job supervisor: {e}"))?;
+        let mut job_supervisor = Some(
+            JobSupervisor::new().map_err(|e| format!("failed to initialize job supervisor: {e}"))?,
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x00000004); // CREATE_SUSPENDED
+        }
 
         let mut child = cmd.spawn().map_err(|e| format!("failed to spawn child command: {e}"))?;
 
         let child_pid = child.id();
-        if let Err(e) = job_supervisor.assign_process(&child) {
+        if let Err(e) = job_supervisor.as_ref().unwrap().assign_process(&child) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("failed to assign child process {child_pid} to job supervisor: {e}"));
@@ -302,7 +326,31 @@ impl UvManager {
             return Err(format!("failed during on_spawn callback for child PID {child_pid}: {e}"));
         }
 
-        let status = child.wait().map_err(|e| format!("failed waiting for child command: {e}"))?;
+        #[cfg(windows)]
+        if let Err(e) = resume_suspended_process_threads(child_pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed resuming child PID {child_pid} after Job assignment: {e}"));
+        }
+
+        let status = if let Some(flag) = cancel_flag {
+            loop {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(job_supervisor.take());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("execution cancelled".to_string());
+                }
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Err(e) => return Err(format!("failed waiting for child command: {e}")),
+                }
+            }
+        } else {
+            child.wait().map_err(|e| format!("failed waiting for child command: {e}"))?
+        };
+        drop(job_supervisor.take());
 
         Ok(status.code().unwrap_or(-1))
     }
