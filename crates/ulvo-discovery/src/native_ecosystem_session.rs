@@ -328,10 +328,6 @@ fn copy_project_for_isolated_session(src: &Path, dst: &Path) -> Result<(), Strin
     Ok(())
 }
 
-fn run_bounded_child(cmd: Command, timeout: Duration) -> Result<(i32, bool, String, String), String> {
-    run_bounded_child_cancel(cmd, timeout, None)
-}
-
 fn run_bounded_child_cancel(
     cmd: Command,
     timeout: Duration,
@@ -468,6 +464,9 @@ pub fn run_native_ephemeral_session_with_cancel(
     let runtime_only = matches!(mode, ExecutionMode::RuntimeOnly)
         || (matches!(mode, ExecutionMode::Auto) && is_runtime_only_command(kind, command_args));
 
+    if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err("execution cancelled before start".to_string());
+    }
     if runtime_only {
         let first_arg = command_args[0].as_str();
         let exe_to_run: PathBuf = match (kind, first_arg) {
@@ -528,13 +527,13 @@ pub fn run_native_ephemeral_session_with_cancel(
     // Pre-materialization storage guard on vault volume
     let (est_bytes, _) = estimate_native_materialization_bytes(project_root, kind);
     let safety_reserve: u64 = 524_288_000;
-    if let Ok(free_bytes) = ulvo_adapters::get_disk_free_bytes(vault_root) {
-        if free_bytes < safety_reserve.saturating_add(est_bytes) {
-            return Err(format!(
-                "BLOCKED_CAPACITY: Insufficient free space on vault volume ({free_bytes} bytes free, need >= {} bytes)",
-                safety_reserve.saturating_add(est_bytes)
-            ));
-        }
+    let free_bytes = ulvo_adapters::get_disk_free_bytes(vault_root)
+        .map_err(|e| format!("UNKNOWN_CAPACITY: failed to measure vault free space: {e}"))?;
+    if free_bytes < safety_reserve.saturating_add(est_bytes) {
+        return Err(format!(
+            "BLOCKED_CAPACITY: Insufficient free space on vault volume ({free_bytes} bytes free, need >= {} bytes)",
+            safety_reserve.saturating_add(est_bytes)
+        ));
     }
 
     let now = SystemTime::now()
@@ -691,7 +690,15 @@ pub fn run_native_ephemeral_session_with_cancel(
                             .env("npm_config_cache", &npm_cache)
                             .env("npm_config_tmp", strip_win_unc(&ctx_dir.join("npm_tmp")))
                             .env("ULVO_NATIVE_SESSION_ID", &sid);
-                        let (ci_rc, ci_to, _, ci_err) = run_bounded_child(ci_cmd, timeout)?;
+                        if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+                            let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
+                            return Err("execution cancelled before npm ci materialization".to_string());
+                        }
+                        let (ci_rc, ci_to, _, ci_err) = run_bounded_child_cancel(ci_cmd, timeout, cancel_flag)?;
+                        if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+                            let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
+                            return Err("execution cancelled during npm ci materialization".to_string());
+                        }
                         if ci_to || ci_rc != 0 {
                             let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
                             return Err(format!(
@@ -734,8 +741,12 @@ pub fn run_native_ephemeral_session_with_cancel(
         }
     }
 
+    if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+        let _ = ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root);
+        return Err("execution cancelled before native command launch".to_string());
+    }
     let exec_start = Instant::now();
-    let run_res = run_bounded_child(cmd, timeout);
+    let run_res = run_bounded_child_cancel(cmd, timeout, cancel_flag);
     // Always preserve declared persistent_data back to project_root even on failure/timeout
     for rel in &validated_persistent {
         sync_persistent_entry_back(&work_dir.join(rel), &canon_proj.join(rel))?;

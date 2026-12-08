@@ -1626,6 +1626,77 @@ fn drain_bounded_pipe<R: std::io::Read>(mut reader: R, max_retain: usize) -> (Ve
 
 /// Shared supervised command runner: assigns child to JobSupervisor, drains stdout/stderr to EOF
 /// without blocking/breaking pipes past `max_capture_bytes`, and enforces timeout + cancellation.
+#[cfg(windows)]
+fn resume_suspended_process_threads(pid: u32) -> Result<usize, String> {
+    type HANDLE = *mut std::ffi::c_void;
+    type DWORD = u32;
+    type BOOL = i32;
+    const TH32CS_SNAPTHREAD: DWORD = 0x00000004;
+    const THREAD_SUSPEND_RESUME: DWORD = 0x0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct THREADENTRY32 {
+        dwSize: DWORD,
+        cntUsage: DWORD,
+        th32ThreadID: DWORD,
+        th32OwnerProcessID: DWORD,
+        tpBasePri: i32,
+        tpDeltaPri: i32,
+        dwFlags: DWORD,
+    }
+
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
+        fn Thread32First(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
+        fn Thread32Next(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
+        fn OpenThread(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwThreadId: DWORD) -> HANDLE;
+        fn ResumeThread(hThread: HANDLE) -> DWORD;
+        fn CloseHandle(hObject: HANDLE) -> BOOL;
+    }
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE {
+        return Err("CreateToolhelp32Snapshot failed while resuming supervised process".into());
+    }
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as DWORD,
+        cntUsage: 0,
+        th32ThreadID: 0,
+        th32OwnerProcessID: 0,
+        tpBasePri: 0,
+        tpDeltaPri: 0,
+        dwFlags: 0,
+    };
+    let mut resumed = 0usize;
+    unsafe {
+        if Thread32First(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    let th = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !th.is_null() {
+                        if ResumeThread(th) != u32::MAX {
+                            resumed += 1;
+                        }
+                        CloseHandle(th);
+                    }
+                }
+                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as DWORD;
+                if Thread32Next(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    if resumed == 0 {
+        Err(format!("no suspended threads found to resume for pid {pid}"))
+    } else {
+        Ok(resumed)
+    }
+}
+
 pub fn run_supervised_command(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
@@ -1634,13 +1705,36 @@ pub fn run_supervised_command(
 ) -> Result<SupervisedCommandOutput, String> {
     use std::process::Stdio;
     use std::sync::atomic::Ordering;
+    if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        return Ok(SupervisedCommandOutput {
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+        });
+    }
     let job = JobSupervisor::new()?;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_SUSPENDED (0x4): assign process to Job Object BEFORE any application code executes.
+        cmd.creation_flags(0x00000004);
+    }
     let mut child = cmd.spawn().map_err(|e| format!("failed spawning supervised command: {e}"))?;
     if let Err(e) = job.assign_process(&child) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(format!("failed assigning process to JobSupervisor: {e}"));
+    }
+    #[cfg(windows)]
+    if let Err(e) = resume_suspended_process_threads(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed resuming supervised process after Job assignment: {e}"));
     }
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
@@ -1700,5 +1794,33 @@ mod supervised_command_tests {
         let (retained, total) = drain_bounded_pipe(std::io::Cursor::new(data), 16 * 1024);
         assert_eq!(retained.len(), 16 * 1024);
         assert_eq!(total, 512 * 1024);
+    }
+
+    #[test]
+    fn pre_cancelled_command_never_spawns() {
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let cmd = std::process::Command::new("nonexistent_binary_must_not_spawn_99999");
+        let out = run_supervised_command(cmd, std::time::Duration::from_secs(5), 4096, Some(&flag)).unwrap();
+        assert!(out.cancelled);
+        assert!(out.exit_code.is_none());
+    }
+
+    #[test]
+    fn suspended_spawn_job_assignment_runs_and_cancels_cleanly() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "echo", "supervised_ok"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("echo");
+            c.arg("supervised_ok");
+            c
+        };
+        let out = run_supervised_command(cmd, std::time::Duration::from_secs(5), 4096, Some(&flag)).unwrap();
+        assert!(!out.cancelled);
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("supervised_ok"));
     }
 }

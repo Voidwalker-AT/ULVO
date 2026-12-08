@@ -787,6 +787,8 @@ pub struct StorageBudgetPolicy {
     pub pinned_resources: Vec<String>,
     #[serde(default)]
     pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub hard_min_free_bytes: Option<u64>,
 }
 
 impl Default for StorageBudgetPolicy {
@@ -803,6 +805,7 @@ impl Default for StorageBudgetPolicy {
             max_receipt_files: 200,
             pinned_resources: Vec::new(),
             protected_paths: Vec::new(),
+            hard_min_free_bytes: None,
         }
     }
 }

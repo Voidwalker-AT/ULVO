@@ -1690,7 +1690,7 @@ impl ProjectOrchestrator {
             if native_hint {
                 if let Some(kind) = crate::native_ecosystem_session::detect_native_ecosystem(&root) {
                     let (receipt, out, err) =
-                        crate::native_ecosystem_session::run_native_ephemeral_session_with_mode(
+                        crate::native_ecosystem_session::run_native_ephemeral_session_with_cancel(
                             &self.vault_root,
                             &root,
                             kind,
@@ -1698,6 +1698,7 @@ impl ProjectOrchestrator {
                             execution_id,
                             std::time::Duration::from_secs(300),
                             mode,
+                            cancel_flag,
                         )?;
                     if !out.is_empty() {
                         use std::io::Write;
@@ -1731,10 +1732,17 @@ impl ProjectOrchestrator {
                     });
                 }
             }
+            if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+                return Err("execution cancelled before Python session materialization".to_string());
+            }
             let total_start = std::time::Instant::now();
             let disk_before = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
             let session = self.session_start(&root, None)?;
-            let exec_result = self.session_exec_with_id(&session.session_id, command_args, None, execution_id);
+            let exec_result = if cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+                Err("execution cancelled before Python session command execution".to_string())
+            } else {
+                self.session_exec_with_id(&session.session_id, command_args, None, execution_id)
+            };
             let close_report = self.session_close(&session.session_id);
             let disk_after = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
             let volume_free_delta = match (disk_before, disk_after) {
@@ -2322,117 +2330,150 @@ impl ProjectOrchestrator {
         false
     }
 
-    fn has_active_vault_acquisition_or_lease(&self) -> bool {
-        if let Ok(sessions) = self.session_list() {
-            for sess in sessions {
-                if matches!(sess.status, SessionStatus::Materializing | SessionStatus::Active) {
-                    let live_owner = ulvo_adapters::check_process_liveness(
-                        sess.owner_pid,
-                        sess.owner_pid_creation_time,
-                    )
-                    .blocks_reclamation();
-                    if live_owner || sess.status == SessionStatus::Materializing {
-                        return true;
-                    }
+    fn has_active_vault_acquisition_or_lease(&self) -> Result<bool, String> {
+        let sessions = self
+            .session_list()
+            .map_err(|e| format!("FAIL_CLOSED_SESSIONS: unable to inspect session inventory: {e}"))?;
+        for sess in sessions {
+            if matches!(sess.status, SessionStatus::Materializing | SessionStatus::Active) {
+                let live_owner = ulvo_adapters::check_process_liveness(
+                    sess.owner_pid,
+                    sess.owner_pid_creation_time,
+                )
+                .blocks_reclamation();
+                if live_owner || sess.status == SessionStatus::Materializing {
+                    return Ok(true);
                 }
-                let lease_path = Path::new(&sess.materialized_path).join(".ulvo_lease.json");
-                if let Ok(raw) = std::fs::read_to_string(&lease_path) {
-                    if let Ok(lease) = serde_json::from_str::<ulvo_core::EnvironmentLease>(&raw) {
-                        if lease.leased_processes.iter().any(|lp| {
-                            ulvo_adapters::check_process_liveness(lp.pid, lp.process_creation_time).blocks_reclamation()
-                        }) || lease.active_pids.iter().any(|&apid| {
-                            ulvo_adapters::check_process_liveness(apid, None).blocks_reclamation()
-                        }) {
-                            return true;
-                        }
-                    }
+            }
+            let lease_path = Path::new(&sess.materialized_path).join(".ulvo_lease.json");
+            if lease_path.exists() {
+                let raw = std::fs::read_to_string(&lease_path)
+                    .map_err(|e| format!("FAIL_CLOSED_LEASE: unreadable {}: {e}", lease_path.display()))?;
+                let lease: ulvo_core::EnvironmentLease = serde_json::from_str(&raw)
+                    .map_err(|e| format!("FAIL_CLOSED_LEASE: malformed {}: {e}", lease_path.display()))?;
+                if lease.leased_processes.iter().any(|lp| {
+                    ulvo_adapters::check_process_liveness(lp.pid, lp.process_creation_time).blocks_reclamation()
+                }) || lease.active_pids.iter().any(|&apid| {
+                    ulvo_adapters::check_process_liveness(apid, None).blocks_reclamation()
+                }) {
+                    return Ok(true);
                 }
             }
         }
         let envs_dir = self.vault_root.join("environments").join("python");
-        if let Ok(entries) = std::fs::read_dir(&envs_dir) {
-            for entry in entries.flatten() {
+        if envs_dir.exists() {
+            let entries = std::fs::read_dir(&envs_dir)
+                .map_err(|e| format!("FAIL_CLOSED_ENVS: unable to enumerate {}: {e}", envs_dir.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("FAIL_CLOSED_ENVS: entry error: {e}"))?;
                 let lp = entry.path().join(".ulvo_lease.json");
-                if let Ok(raw) = std::fs::read_to_string(&lp) {
-                    if let Ok(lease) = serde_json::from_str::<ulvo_core::EnvironmentLease>(&raw) {
-                        if lease.leased_processes.iter().any(|lp| {
-                            ulvo_adapters::check_process_liveness(lp.pid, lp.process_creation_time).blocks_reclamation()
-                        }) || lease.active_pids.iter().any(|&apid| {
-                            ulvo_adapters::check_process_liveness(apid, None).blocks_reclamation()
-                        }) {
-                            return true;
-                        }
+                if lp.exists() {
+                    let raw = std::fs::read_to_string(&lp)
+                        .map_err(|e| format!("FAIL_CLOSED_LEASE: unreadable {}: {e}", lp.display()))?;
+                    let lease: ulvo_core::EnvironmentLease = serde_json::from_str(&raw)
+                        .map_err(|e| format!("FAIL_CLOSED_LEASE: malformed {}: {e}", lp.display()))?;
+                    if lease.leased_processes.iter().any(|lp| {
+                        ulvo_adapters::check_process_liveness(lp.pid, lp.process_creation_time).blocks_reclamation()
+                    }) || lease.active_pids.iter().any(|&apid| {
+                        ulvo_adapters::check_process_liveness(apid, None).blocks_reclamation()
+                    }) {
+                        return Ok(true);
                     }
                 }
             }
         }
-        false
+        Ok(false)
     }
 
-    fn collect_registered_project_required_packages(&self) -> std::collections::HashSet<String> {
+    fn collect_registered_project_required_packages(&self) -> Result<std::collections::HashSet<String>, String> {
         let mut reqs = std::collections::HashSet::new();
-        let Ok(reg) = crate::ProjectRegistry::load_or_create(&self.vault_root, None) else {
-            return reqs;
-        };
+        let reg = crate::ProjectRegistry::load_or_create(&self.vault_root, None)
+            .map_err(|e| format!("FAIL_CLOSED_REGISTRY: unable to load ProjectRegistry: {e}"))?;
         for proj in reg.projects() {
             let root = Path::new(&proj.canonical_path);
-            if let Ok(manifest) = self.load_manifest(root) {
-                if let Some(ref pm) = manifest.package_manager {
-                    for r in &pm.requirements {
-                        let rp = root.join(r);
-                        if let Ok(raw) = std::fs::read_to_string(&rp) {
-                            for line in raw.lines() {
-                                if let Some(n) = Self::extract_req_package_name(line) {
-                                    reqs.insert(n);
-                                }
-                            }
+            let manifest = self.load_manifest(root).map_err(|e| {
+                format!("FAIL_CLOSED_MANIFEST: registered project {} unreadable/malformed: {e}", root.display())
+            })?;
+            let mut declared_python_deps = false;
+            let mut has_complete_closure = false;
+
+            if let Some(ref pm) = manifest.package_manager {
+                for r in &pm.requirements {
+                    let rp = root.join(r);
+                    let raw = std::fs::read_to_string(&rp)
+                        .map_err(|e| format!("FAIL_CLOSED_REQUIREMENTS: unreadable {}: {e}", rp.display()))?;
+                    for line in raw.lines() {
+                        if let Some(n) = Self::extract_req_package_name(line) {
+                            reqs.insert(n);
+                            declared_python_deps = true;
                         }
                     }
                 }
             }
             let req_txt = root.join("requirements.txt");
-            if let Ok(raw) = std::fs::read_to_string(&req_txt) {
+            if req_txt.exists() {
+                let raw = std::fs::read_to_string(&req_txt)
+                    .map_err(|e| format!("FAIL_CLOSED_REQUIREMENTS: unreadable {}: {e}", req_txt.display()))?;
                 for line in raw.lines() {
                     if let Some(n) = Self::extract_req_package_name(line) {
                         reqs.insert(n);
-                    }
-                }
-            }
-            let uv_lock = root.join("uv.lock");
-            if let Ok(raw) = std::fs::read_to_string(&uv_lock) {
-                for line in raw.lines() {
-                    let t = line.trim();
-                    if let Some(rest) = t.strip_prefix("name = ") {
-                        let clean = rest.trim().trim_matches('"').trim_matches('\'');
-                        if !clean.is_empty() {
-                            reqs.insert(Self::normalize_pep503(clean));
-                        }
+                        declared_python_deps = true;
                     }
                 }
             }
             let pyproject = root.join("pyproject.toml");
-            if let Ok(raw) = std::fs::read_to_string(&pyproject) {
+            if pyproject.exists() {
+                let raw = std::fs::read_to_string(&pyproject)
+                    .map_err(|e| format!("FAIL_CLOSED_PYPROJECT: unreadable {}: {e}", pyproject.display()))?;
                 let mut in_deps = false;
                 for line in raw.lines() {
                     let t = line.trim();
-                    if t.starts_with("dependencies") && t.contains('[') {
-                        in_deps = true;
-                        continue;
-                    }
+                    if t.starts_with("dependencies") && t.contains('[') { in_deps = true; continue; }
                     if in_deps {
-                        if t.starts_with(']') {
-                            in_deps = false;
-                            continue;
-                        }
+                        if t.starts_with(']') { in_deps = false; continue; }
                         let clean = t.trim_end_matches(',').trim().trim_matches('"').trim_matches('\'');
                         if let Some(n) = Self::extract_req_package_name(clean) {
                             reqs.insert(n);
+                            declared_python_deps = true;
                         }
                     }
                 }
             }
+            let uv_lock = root.join("uv.lock");
+            if uv_lock.exists() {
+                let raw = std::fs::read_to_string(&uv_lock)
+                    .map_err(|e| format!("FAIL_CLOSED_LOCKFILE: unreadable {}: {e}", uv_lock.display()))?;
+                for line in raw.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("name = ") {
+                        let clean = rest.trim().trim_matches('"').trim_matches('\'');
+                        if !clean.is_empty() { reqs.insert(Self::normalize_pep503(clean)); }
+                    }
+                }
+                has_complete_closure = true;
+            }
+            let res_map = root.join(".ulvo").join("resource_map.json");
+            if res_map.exists() {
+                let raw = std::fs::read_to_string(&res_map)
+                    .map_err(|e| format!("FAIL_CLOSED_RESOURCE_MAP: unreadable {}: {e}", res_map.display()))?;
+                let v: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("FAIL_CLOSED_RESOURCE_MAP: malformed {}: {e}", res_map.display()))?;
+                if let Some(arr) = v.get("resolved_packages").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if let Some(n) = Self::extract_req_package_name(s) { reqs.insert(n); }
+                        }
+                    }
+                    has_complete_closure = true;
+                }
+            }
+            if declared_python_deps && !has_complete_closure {
+                return Err(format!(
+                    "FAIL_CLOSED_CLOSURE: registered project {} declares Python dependencies without uv.lock or resource_map",
+                    root.display()
+                ));
+            }
         }
-        reqs
+        Ok(reqs)
     }
 
     fn is_archive_pinned(
@@ -2443,17 +2484,10 @@ impl ProjectOrchestrator {
     ) -> bool {
         policy.pinned_resources.iter().any(|pin| {
             let p = pin.trim();
-            if p.is_empty() {
-                return false;
-            }
-            if p == archive_id || Path::new(p) == ep {
-                return true;
-            }
+            if p.is_empty() { return false; }
+            if p == archive_id || Path::new(p) == ep { return true; }
             if let Some((canon_name, ver)) = identity {
-                let norm_pin = Self::normalize_pep503(p);
-                if norm_pin == *canon_name {
-                    return true;
-                }
+                if Self::normalize_pep503(p) == *canon_name { return true; }
                 if !ver.is_empty() {
                     if let Some((pin_name, pin_ver)) = p.split_once("==") {
                         if Self::normalize_pep503(pin_name) == *canon_name && pin_ver.trim() == ver {
@@ -2466,192 +2500,152 @@ impl ProjectOrchestrator {
         })
     }
 
-    /// Prunes unreferenced wheels, expired metadata, and superseded package versions from the cache.
     pub fn cache_prune(&self, dry_run: bool) -> Result<PackageCachePruneReport, String> {
         let vp = &self.vault_root;
         let uv_cache = vp.join("packages").join("python").join("uv-cache");
         let disk_before = ulvo_adapters::get_disk_free_bytes(vp).ok();
-
-        let mut unreferenced_found = 0usize;
-        let mut unreferenced_reclaimed = 0usize;
-        let mut physical_reclaimed = 0u64;
         let mut details = Vec::new();
-
-        if self.has_active_vault_acquisition_or_lease() {
-            details.push("skipped cache_prune: active acquisition or live lease in vault".to_string());
+        let abort_prune = |details: Vec<String>| -> PackageCachePruneReport {
             let disk_after = ulvo_adapters::get_disk_free_bytes(vp).ok();
-            let volume_delta = match (disk_before, disk_after) {
-                (Some(b), Some(a)) => Some(a as i64 - b as i64),
-                _ => None,
-            };
-            return Ok(PackageCachePruneReport {
+            PackageCachePruneReport {
                 schema_version: 1,
                 vault_packages_dir: uv_cache.to_string_lossy().into_owned(),
                 unreferenced_archives_found: 0,
                 unreferenced_archives_reclaimed: 0,
                 physical_bytes_reclaimed: 0,
-                volume_free_bytes_delta: volume_delta,
+                volume_free_bytes_delta: match (disk_before, disk_after) {
+                    (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                    _ => None,
+                },
                 is_dry_run: dry_run,
                 details,
-            });
-        }
+            }
+        };
 
-        // 1. Run uv cache prune via supervised command only when NOT dry_run
+        match self.has_active_vault_acquisition_or_lease() {
+            Ok(true) => { details.push("skipped cache_prune: active acquisition or live lease".into()); return Ok(abort_prune(details)); }
+            Err(e) => { details.push(format!("fail-closed cache_prune aborted: {e}")); return Ok(abort_prune(details)); }
+            Ok(false) => {}
+        }
+        let policy = match self.load_budget_policy_strict() {
+            Ok(p) => p,
+            Err(e) => { details.push(format!("fail-closed cache_prune aborted: {e}")); return Ok(abort_prune(details)); }
+        };
+        let required_pkgs = match self.collect_registered_project_required_packages() {
+            Ok(s) => s,
+            Err(e) => { details.push(format!("fail-closed cache_prune aborted: {e}")); return Ok(abort_prune(details)); }
+        };
+
         if !dry_run && self.uv.uv_executable().is_file() {
             let mut cmd = std::process::Command::new(self.uv.uv_executable());
             cmd.arg("cache").arg("prune").arg("--cache-dir").arg(&uv_cache);
-            if let Ok(out) = ulvo_adapters::run_supervised_command(
-                cmd,
-                std::time::Duration::from_secs(60),
-                64 * 1024,
-                None,
-            ) {
+            if let Ok(out) = ulvo_adapters::run_supervised_command(cmd, std::time::Duration::from_secs(60), 64 * 1024, None) {
                 let uv_msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !uv_msg.is_empty() {
-                    details.push(format!("uv cache prune: {uv_msg}"));
-                }
+                if !uv_msg.is_empty() { details.push(format!("uv cache prune: {uv_msg}")); }
             }
         }
 
-        // 2. Scan archive-v0 for unreferenced extracted archives with link_count == 1,
-        //    strictly preserving pinned packages, registered-project dependencies, and base templates.
-        let policy = self.load_budget_policy();
-        let required_pkgs = self.collect_registered_project_required_packages();
+        let mut unreferenced_found = 0usize;
+        let mut unreferenced_reclaimed = 0usize;
+        let mut physical_reclaimed = 0u64;
         let archive_dir = uv_cache.join("archive-v0");
         if archive_dir.is_dir() && ulvo_adapters::reject_links(&archive_dir).is_ok() {
             if let Ok(entries) = std::fs::read_dir(&archive_dir) {
                 for entry in entries.flatten() {
                     let ep = entry.path();
-                    if !ep.is_dir() || ulvo_adapters::reject_links(&ep).is_err() {
-                        continue;
-                    }
-                    if Self::is_base_venv_template_archive(&ep) {
-                        continue;
-                    }
-                    if Self::archive_has_active_hardlink(&ep) {
-                        continue;
-                    }
+                    if !ep.is_dir() || ulvo_adapters::reject_links(&ep).is_err() { continue; }
+                    if Self::is_base_venv_template_archive(&ep) || Self::archive_has_active_hardlink(&ep) { continue; }
                     let archive_id = entry.file_name().to_string_lossy().into_owned();
                     let identity = Self::extract_archive_package_identity(&ep);
-                    if Self::is_archive_pinned(&ep, &archive_id, identity.as_ref(), &policy) {
-                        continue;
-                    }
-                    if let Some((ref pkg_name, _)) = identity {
-                        if required_pkgs.contains(pkg_name) {
-                            continue;
-                        }
-                    }
-
+                    if Self::is_archive_pinned(&ep, &archive_id, identity.as_ref(), &policy) { continue; }
+                    let Some((ref pkg_name, _)) = identity else { continue; };
+                    if required_pkgs.contains(pkg_name) { continue; }
                     let (bytes, count) = ulvo_adapters::calculate_physical_dir_size(&ep);
                     unreferenced_found += 1;
                     if !dry_run {
                         if std::fs::remove_dir_all(&ep).is_ok() {
                             unreferenced_reclaimed += 1;
                             physical_reclaimed += bytes;
-                            details.push(format!(
-                                "reclaimed unreferenced archive {} ({} bytes, {} files)",
-                                archive_id, bytes, count
-                            ));
+                            details.push(format!("reclaimed unreferenced archive {archive_id} ({bytes} bytes, {count} files)"));
                         }
                     } else {
-                        details.push(format!(
-                            "would reclaim unreferenced archive {} ({} bytes, {} files)",
-                            archive_id, bytes, count
-                        ));
+                        details.push(format!("would reclaim unreferenced archive {archive_id} ({bytes} bytes, {count} files)"));
                     }
                 }
             }
         }
-
         let disk_after = ulvo_adapters::get_disk_free_bytes(vp).ok();
-        let volume_delta = match (disk_before, disk_after) {
-            (Some(b), Some(a)) => Some(a as i64 - b as i64),
-            _ => None,
-        };
-
         Ok(PackageCachePruneReport {
             schema_version: 1,
             vault_packages_dir: uv_cache.to_string_lossy().into_owned(),
             unreferenced_archives_found: unreferenced_found,
             unreferenced_archives_reclaimed: unreferenced_reclaimed,
             physical_bytes_reclaimed: physical_reclaimed,
-            volume_free_bytes_delta: volume_delta,
+            volume_free_bytes_delta: match (disk_before, disk_after) {
+                (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                _ => None,
+            },
             is_dry_run: dry_run,
             details,
         })
     }
 
-    /// Deep garbage collection subject to a configurable storage budget.
     pub fn cache_gc(&self, max_gb: Option<f64>, dry_run: bool) -> Result<PackageCacheGcReport, String> {
         let vp = &self.vault_root;
         let uv_cache = vp.join("packages").join("python").join("uv-cache");
         let (bytes_before, _) = ulvo_adapters::calculate_physical_dir_size(&uv_cache);
         let disk_before = ulvo_adapters::get_disk_free_bytes(vp).ok();
-
         let budget_bytes = max_gb.map(|gb| (gb * 1_073_741_824.0) as u64);
-        let mut reclaimed_packages = Vec::new();
-        let mut physical_reclaimed = 0u64;
-
-        if self.has_active_vault_acquisition_or_lease() {
+        let fail_closed = || -> PackageCacheGcReport {
             let disk_after = ulvo_adapters::get_disk_free_bytes(vp).ok();
-            let volume_delta = match (disk_before, disk_after) {
-                (Some(b), Some(a)) => Some(a as i64 - b as i64),
-                _ => None,
-            };
-            return Ok(PackageCacheGcReport {
+            PackageCacheGcReport {
                 schema_version: 1,
                 vault_packages_dir: uv_cache.to_string_lossy().into_owned(),
                 target_budget_bytes: budget_bytes,
                 bytes_before,
                 bytes_after: bytes_before,
                 physical_bytes_reclaimed: 0,
-                volume_free_bytes_delta: volume_delta,
+                volume_free_bytes_delta: match (disk_before, disk_after) {
+                    (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                    _ => None,
+                },
                 is_dry_run: dry_run,
-                reclaimed_packages,
-            });
-        }
+                reclaimed_packages: Vec::new(),
+            }
+        };
 
+        match self.has_active_vault_acquisition_or_lease() {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return Ok(fail_closed()),
+        }
+        let Ok(policy) = self.load_budget_policy_strict() else { return Ok(fail_closed()); };
+        let Ok(required_pkgs) = self.collect_registered_project_required_packages() else { return Ok(fail_closed()); };
+
+        let mut reclaimed_packages = Vec::new();
+        let mut physical_reclaimed = 0u64;
         if let Some(budget) = budget_bytes {
             if bytes_before > budget {
                 let excess = bytes_before - budget;
-                let policy = self.load_budget_policy();
-                let required_pkgs = self.collect_registered_project_required_packages();
                 let archive_dir = uv_cache.join("archive-v0");
                 if archive_dir.is_dir() && ulvo_adapters::reject_links(&archive_dir).is_ok() {
                     if let Ok(entries) = std::fs::read_dir(&archive_dir) {
                         let mut candidates = Vec::new();
                         for entry in entries.flatten() {
                             let ep = entry.path();
-                            if !ep.is_dir() || ulvo_adapters::reject_links(&ep).is_err() {
-                                continue;
-                            }
-                            if Self::is_base_venv_template_archive(&ep) {
-                                continue;
-                            }
-                            if Self::archive_has_active_hardlink(&ep) {
-                                continue;
-                            }
+                            if !ep.is_dir() || ulvo_adapters::reject_links(&ep).is_err() { continue; }
+                            if Self::is_base_venv_template_archive(&ep) || Self::archive_has_active_hardlink(&ep) { continue; }
                             let archive_id = entry.file_name().to_string_lossy().into_owned();
                             let identity = Self::extract_archive_package_identity(&ep);
-                            if Self::is_archive_pinned(&ep, &archive_id, identity.as_ref(), &policy) {
-                                continue;
-                            }
-                            if let Some((ref pkg_name, _)) = identity {
-                                if required_pkgs.contains(pkg_name) {
-                                    continue;
-                                }
-                            }
-                            let meta = entry.metadata().ok();
-                            let mtime = meta.and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+                            if Self::is_archive_pinned(&ep, &archive_id, identity.as_ref(), &policy) { continue; }
+                            let Some((ref pkg_name, _)) = identity else { continue; };
+                            if required_pkgs.contains(pkg_name) { continue; }
+                            let mtime = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
                             let (bytes, _) = ulvo_adapters::calculate_physical_dir_size(&ep);
                             candidates.push((ep, archive_id, bytes, mtime));
                         }
                         candidates.sort_by_key(|c| c.3);
-
                         for (path, name, bytes, _) in candidates {
-                            if physical_reclaimed >= excess {
-                                break;
-                            }
+                            if physical_reclaimed >= excess { break; }
                             if !dry_run {
                                 if std::fs::remove_dir_all(&path).is_ok() {
                                     physical_reclaimed += bytes;
@@ -2670,20 +2664,8 @@ impl ProjectOrchestrator {
             physical_reclaimed = prune_rep.physical_bytes_reclaimed;
             reclaimed_packages = prune_rep.details;
         }
-
-        let bytes_after = if !dry_run {
-            let (b, _) = ulvo_adapters::calculate_physical_dir_size(&uv_cache);
-            b
-        } else {
-            bytes_before.saturating_sub(physical_reclaimed)
-        };
-
+        let bytes_after = if !dry_run { ulvo_adapters::calculate_physical_dir_size(&uv_cache).0 } else { bytes_before.saturating_sub(physical_reclaimed) };
         let disk_after = ulvo_adapters::get_disk_free_bytes(vp).ok();
-        let volume_delta = match (disk_before, disk_after) {
-            (Some(b), Some(a)) => Some(a as i64 - b as i64),
-            _ => None,
-        };
-
         Ok(PackageCacheGcReport {
             schema_version: 1,
             vault_packages_dir: uv_cache.to_string_lossy().into_owned(),
@@ -2691,7 +2673,10 @@ impl ProjectOrchestrator {
             bytes_before,
             bytes_after,
             physical_bytes_reclaimed: physical_reclaimed,
-            volume_free_bytes_delta: volume_delta,
+            volume_free_bytes_delta: match (disk_before, disk_after) {
+                (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                _ => None,
+            },
             is_dry_run: dry_run,
             reclaimed_packages,
         })
@@ -2700,6 +2685,16 @@ impl ProjectOrchestrator {
     /// Authoritative shared execution entrypoint for both CLI and in-process AgentIPC.
     /// Returns (RunExecutionResult, optional NativeExecutionReceipt, bounded_stdout, bounded_stderr)
     /// without launching an external `ulvo.exe` subprocess or scraping stdout for JSON.
+    pub fn validate_agent_execution_id(exec_id: &str) -> Result<(), String> {
+        if exec_id.is_empty()
+            || exec_id.len() > 128
+            || !exec_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!("INVALID_EXECUTION_ID: '{exec_id}'"));
+        }
+        Ok(())
+    }
+
     pub fn run_structured_for_agent(
         &self,
         path: &Path,
@@ -2709,40 +2704,62 @@ impl ProjectOrchestrator {
         mode: ulvo_core::ExecutionMode,
         cancel_flag: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(RunExecutionResult, Option<NativeExecutionReceipt>), String> {
+        static RECEIPT_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if let Some(eid) = execution_id {
+            Self::validate_agent_execution_id(eid)?;
+        }
         let receipt_dir = self.vault_root.join("scratch").join("agent_receipts");
+        ulvo_adapters::reject_links(&self.vault_root)?;
         let _ = std::fs::create_dir_all(&receipt_dir);
-        let nonce = execution_id.unwrap_or("agent_exec");
-        let rf = receipt_dir.join(format!("{nonce}.receipt.json"));
+        ulvo_adapters::reject_links(&receipt_dir)?;
+        let seq = RECEIPT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rf = receipt_dir.join(format!("agent_{}_{}.receipt.json", std::process::id(), seq));
+        if rf.exists() { let _ = std::fs::remove_file(&rf); }
         let res = self.run_structured_with_cancel(
-            path,
-            command_args,
-            false,
-            session_id,
-            Some(&rf),
-            execution_id,
-            mode,
-            cancel_flag,
+            path, command_args, false, session_id, Some(&rf), execution_id, mode, cancel_flag,
         );
-        let receipt = if rf.is_file() {
-            let r = std::fs::read_to_string(&rf)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<NativeExecutionReceipt>(&raw).ok());
+        let receipt_res: Result<NativeExecutionReceipt, String> = if rf.is_file() {
+            ulvo_adapters::reject_links(&rf)?;
+            let raw = std::fs::read_to_string(&rf)
+                .map_err(|e| format!("MALFORMED_RECEIPT: failed reading authoritative receipt: {e}"));
             let _ = std::fs::remove_file(&rf);
-            r
+            let rec: NativeExecutionReceipt = serde_json::from_str(&raw?)
+                .map_err(|e| format!("MALFORMED_RECEIPT: invalid authoritative receipt JSON: {e}"))?;
+            if let Some(expected_eid) = execution_id {
+                if rec.execution_id.as_deref() != Some(expected_eid) {
+                    return Err(format!("MISMATCHED_RECEIPT_EXECUTION_ID: expected {expected_eid}, got {:?}", rec.execution_id));
+                }
+            }
+            Ok(rec)
         } else {
-            None
+            Err("MISSING_AUTHORITATIVE_RECEIPT: execution completed without authoritative receipt".to_string())
         };
-        res.map(|r| (r, receipt))
+        let run_res = res?;
+        let receipt = receipt_res?;
+        if receipt.native_exit_code != run_res.exit_code {
+            return Err(format!("RECEIPT_EXIT_CODE_MISMATCH: run={}, receipt={}", run_res.exit_code, receipt.native_exit_code));
+        }
+        Ok((run_res, Some(receipt)))
+    }
+
+    pub fn load_budget_policy_strict(&self) -> Result<ulvo_core::StorageBudgetPolicy, String> {
+        let cfg_path = self.vault_root.join("config").join("storage_budget.json");
+        if !cfg_path.exists() {
+            return Ok(ulvo_core::StorageBudgetPolicy::default());
+        }
+        ulvo_adapters::reject_links(&cfg_path)?;
+        let raw = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("INVALID_BUDGET_POLICY: unreadable {}: {e}", cfg_path.display()))?;
+        let pol: ulvo_core::StorageBudgetPolicy = serde_json::from_str(&raw)
+            .map_err(|e| format!("INVALID_BUDGET_POLICY: malformed {}: {e}", cfg_path.display()))?;
+        if pol.schema_version != 1 || pol.max_temp_allocation_gb < 0.0 || pol.min_free_e_gb < 0.0 {
+            return Err("INVALID_BUDGET_POLICY: invalid schema_version or negative threshold".to_string());
+        }
+        Ok(pol)
     }
 
     pub fn load_budget_policy(&self) -> ulvo_core::StorageBudgetPolicy {
-        let cfg_path = self.vault_root.join("config").join("storage_budget.json");
-        if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-            if let Ok(pol) = serde_json::from_str::<ulvo_core::StorageBudgetPolicy>(&raw) {
-                return pol;
-            }
-        }
-        ulvo_core::StorageBudgetPolicy::default()
+        self.load_budget_policy_strict().unwrap_or_default()
     }
 
     pub fn pre_materialization_storage_guard(
@@ -2751,24 +2768,34 @@ impl ProjectOrchestrator {
         exact_bytes_known: bool,
         breakdown: &str,
     ) -> Result<ulvo_core::PreMaterializationEstimate, String> {
-        let safety_reserve: u64 = 524_288_000;
-        let required_free = safety_reserve.saturating_add(estimated_bytes);
-        let mut free_now = ulvo_adapters::get_disk_free_bytes(&self.vault_root).unwrap_or(u64::MAX);
-        if free_now < required_free {
+        let policy = self.load_budget_policy_strict()?;
+        let _adm_lock = ulvo_adapters::EnvironmentFileLock::acquire(
+            &self.vault_root.join(".ulvo_capacity_admission.lock"), 5000,
+        )?;
+        let max_temp_bytes = (policy.max_temp_allocation_gb * 1_073_741_824.0) as u64;
+        if max_temp_bytes > 0 && estimated_bytes > max_temp_bytes {
+            return Err(format!(
+                "BLOCKED_CAPACITY: Estimated materialization ({estimated_bytes} bytes) exceeds max_temp_allocation_gb ({max_temp_bytes} bytes) for {breakdown}"
+            ));
+        }
+        let soft_target_bytes = (policy.min_free_e_gb.max(0.0) * 1_073_741_824.0) as u64;
+        let hard_reserve: u64 = policy.hard_min_free_bytes.unwrap_or(524_288_000);
+        let required_free = hard_reserve.saturating_add(estimated_bytes);
+        let mut free_now = ulvo_adapters::get_disk_free_bytes(&self.vault_root)
+            .map_err(|e| format!("UNKNOWN_CAPACITY: unable to measure free space on vault volume: {e}"))?;
+        if free_now < required_free || free_now < soft_target_bytes.saturating_add(estimated_bytes) {
             let _ = self.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::StoragePressure, false);
-            free_now = ulvo_adapters::get_disk_free_bytes(&self.vault_root).unwrap_or(free_now);
+            free_now = ulvo_adapters::get_disk_free_bytes(&self.vault_root)
+                .map_err(|e| format!("UNKNOWN_CAPACITY: unable to re-measure free space on vault volume: {e}"))?;
         }
         if free_now < required_free {
             return Err(format!(
-                "BLOCKED_CAPACITY: Insufficient free space on vault volume ({free_now} bytes free, need >= {required_free} bytes for {breakdown})"
+                "BLOCKED_CAPACITY: Insufficient free space on vault volume ({free_now} bytes free, need >= {required_free} bytes hard reserve for {breakdown})"
             ));
         }
         Ok(ulvo_core::PreMaterializationEstimate {
-            estimated_bytes,
-            exact_bytes_known,
-            safety_reserve_bytes: safety_reserve,
-            required_free_bytes: required_free,
-            available_free_bytes: free_now,
+            estimated_bytes, exact_bytes_known, safety_reserve_bytes: hard_reserve,
+            required_free_bytes: required_free, available_free_bytes: free_now,
             breakdown: breakdown.to_string(),
         })
     }
@@ -4621,7 +4648,8 @@ lockfile = "pnpm-lock.yaml"
         let f_linked = linked_pkg.join("a.py");
         std::fs::write(&f_linked, b"print(1)").unwrap();
         std::fs::hard_link(&f_linked, env_dir.join("a.py")).unwrap();
-        std::fs::write(unlinked_pkg.join("b.py"), b"print(2)").unwrap();
+        std::fs::create_dir_all(unlinked_pkg.join("unlinked_pkg-1.0.dist-info")).unwrap();
+        std::fs::write(unlinked_pkg.join("unlinked_pkg-1.0.dist-info").join("METADATA"), "Metadata-Version: 2.1\nName: unlinked_pkg\nVersion: 1.0\n").unwrap();
 
         let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
         let rep = orch.cache_gc(Some(0.0), false).unwrap();
@@ -4750,12 +4778,13 @@ Version: 1.0.0
         let proj = tmp.join("my_proj");
         std::fs::create_dir_all(proj.join(".ulvo")).unwrap();
         std::fs::write(
-            proj.join(".ulvo").join("manifest.json"),
-            r#"{"schema_version":"1","project":"my_proj","name":"my_proj","runtimes":{"python":"3.11"},"package_manager":{"requirements":["requirements.txt"]}}"#,
+            proj.join(".ulvo").join("manifest.toml"),
+            "schema_version = 1\nname = \"my_proj\"\n[runtimes]\npython = \"3.11\"\n[package_manager]\nrequirements = [\"requirements.txt\"]\n",
         )
         .unwrap();
         std::fs::write(proj.join("requirements.txt"), "packaging>=24.0
 ").unwrap();
+        std::fs::write(proj.join("uv.lock"), "[[package]]\nname = \"packaging\"\nversion = \"24.1\"\n").unwrap();
         let mut reg = crate::ProjectRegistry::load_or_create(&vault, None).unwrap();
         reg.register_project(&proj).unwrap();
         reg.save().unwrap();
@@ -4844,7 +4873,8 @@ Version: 0.1.0
         let arch = uv_cache.join("archive-v0");
         let pkg = arch.join("arch_unlinked");
         std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(pkg.join("a.py"), b"print(1)").unwrap();
+        std::fs::create_dir_all(pkg.join("unlinked_dry-1.0.dist-info")).unwrap();
+        std::fs::write(pkg.join("unlinked_dry-1.0.dist-info").join("METADATA"), "Metadata-Version: 2.1\nName: unlinked_dry\nVersion: 1.0\n").unwrap();
         let tag = uv_cache.join("CACHEDIR.TAG");
         std::fs::write(&tag, b"Signature: 8a477f597d28d172789f06886806bc55
 ").unwrap();
@@ -4857,6 +4887,88 @@ Version: 0.1.0
         assert!(pkg.exists(), "dry_run MUST NOT delete archive");
         assert!(tag.exists(), "CACHEDIR.TAG metadata MUST be preserved");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cache_gc_fails_closed_on_corrupted_registry_and_malformed_lease() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_fc_reg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let arch = vault.join("packages").join("python").join("uv-cache").join("archive-v0");
+        let pkg = arch.join("arch_cand");
+        std::fs::create_dir_all(pkg.join("cand-1.0.dist-info")).unwrap();
+        std::fs::write(pkg.join("cand-1.0.dist-info").join("METADATA"), "Metadata-Version: 2.1\nName: cand\nVersion: 1.0\n").unwrap();
+        std::fs::create_dir_all(vault.join("registry")).unwrap();
+        std::fs::write(vault.join("registry").join("projects.json"), "{corrupt_json").unwrap();
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        let rep = orch.cache_gc(Some(0.0), false).unwrap();
+        assert!(pkg.exists(), "corrupted registry MUST fail closed");
+        assert!(rep.reclaimed_packages.is_empty());
+
+        std::fs::remove_file(vault.join("registry").join("projects.json")).unwrap();
+        let env_dir = vault.join("environments").join("python").join("env_bad_lease");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::write(env_dir.join(".ulvo_lease.json"), "{bad_lease").unwrap();
+        let rep2 = orch.cache_gc(Some(0.0), false).unwrap();
+        assert!(pkg.exists(), "malformed lease MUST fail closed");
+        assert!(rep2.reclaimed_packages.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cache_gc_fails_closed_on_incomplete_dependency_closure_and_unknown_identity() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_fc_clos_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let proj = tmp.join("unlocked_proj");
+        std::fs::create_dir_all(proj.join(".ulvo")).unwrap();
+        std::fs::write(proj.join(".ulvo").join("manifest.toml"), "schema_version = 1\nname = \"unlocked\"\n[runtimes]\npython = \">=3.11\"\n").unwrap();
+        std::fs::write(proj.join("requirements.txt"), "requests>=2.0\n").unwrap();
+        let mut reg = crate::ProjectRegistry::load_or_create(&vault, None).unwrap();
+        reg.register_project(&proj).unwrap();
+        reg.save().unwrap();
+
+        let arch = vault.join("packages").join("python").join("uv-cache").join("archive-v0");
+        let pkg = arch.join("arch_urllib3");
+        std::fs::create_dir_all(pkg.join("urllib3-2.0.dist-info")).unwrap();
+        std::fs::write(pkg.join("urllib3-2.0.dist-info").join("METADATA"), "Metadata-Version: 2.1\nName: urllib3\nVersion: 2.0\n").unwrap();
+        let pkg_unknown = arch.join("arch_unknown_blob");
+        std::fs::create_dir_all(&pkg_unknown).unwrap();
+        std::fs::write(pkg_unknown.join("blob.bin"), b"opaque").unwrap();
+
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        let rep = orch.cache_gc(Some(0.0), false).unwrap();
+        assert!(pkg.exists(), "missing lockfile/closure MUST fail closed");
+        assert!(pkg_unknown.exists(), "unknown archive identity MUST be retained");
+        assert!(rep.reclaimed_packages.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_storage_guard_rejects_malformed_budget_and_enforces_hard_reserve() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_fc_bud_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("config")).unwrap();
+        std::fs::write(tmp.join("config").join("storage_budget.json"), "{bad_budget").unwrap();
+        let orch = ProjectOrchestrator::new(tmp.clone()).unwrap();
+        let err = orch.pre_materialization_storage_guard(1024, true, "test").unwrap_err();
+        assert!(err.contains("INVALID_BUDGET_POLICY"), "got: {err}");
+
+        let pol = ulvo_core::StorageBudgetPolicy {
+            hard_min_free_bytes: Some(u64::MAX / 2),
+            ..Default::default()
+        };
+        std::fs::write(tmp.join("config").join("storage_budget.json"), serde_json::to_string(&pol).unwrap()).unwrap();
+        let err2 = orch.pre_materialization_storage_guard(1024, true, "test_hard").unwrap_err();
+        assert!(err2.contains("BLOCKED_CAPACITY"), "got: {err2}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_agent_execution_id_validation_rejects_traversal() {
+        assert!(ProjectOrchestrator::validate_agent_execution_id("exec_123-abc").is_ok());
+        assert!(ProjectOrchestrator::validate_agent_execution_id("../escape").is_err());
+        assert!(ProjectOrchestrator::validate_agent_execution_id("").is_err());
     }
 
     #[test]
