@@ -98,6 +98,9 @@ enum Commands {
         /// Optional caller-supplied execution request nonce bound into the native receipt
         #[arg(long)]
         execution_id: Option<String>,
+        /// Explicit execution mode (auto, runtime-only, dependency-dependent, build, interactive-session, persistent-app)
+        #[arg(long, default_value = "auto")]
+        mode: String,
         /// Legacy alias for explicit reclamation
         #[arg(long, hide = true)]
         reclaim: bool,
@@ -1392,17 +1395,27 @@ fn run(cli: Cli) -> Result<i32, String> {
                 }
             }
         }
-        Commands::Run { project_path, keep_env, session, receipt_file, execution_id, reclaim: _, command } => {
+        Commands::Run { project_path, keep_env, session, receipt_file, execution_id, mode, reclaim: _, command } => {
             let vault_path = ulvo_discovery::resolve_vault_root(cli.vault_root.as_deref())?;
             let project_path = daily::project_path(&vault_path, project_path.as_deref())?;
             let orchestrator = ulvo_discovery::ProjectOrchestrator::new(vault_path)?;
-            let exec_res = orchestrator.run_structured_with_options(
+            let exec_mode = match mode.to_ascii_lowercase().as_str() {
+                "auto" => ulvo_core::ExecutionMode::Auto,
+                "runtime-only" | "runtime_only" => ulvo_core::ExecutionMode::RuntimeOnly,
+                "dependency-dependent" | "dependency_dependent" => ulvo_core::ExecutionMode::DependencyDependent,
+                "build" => ulvo_core::ExecutionMode::Build,
+                "interactive-session" | "interactive_session" => ulvo_core::ExecutionMode::InteractiveSession,
+                "persistent-app" | "persistent_app" => ulvo_core::ExecutionMode::PersistentApp,
+                other => return Err(format!("Unsupported --mode '{other}'; use auto, runtime-only, dependency-dependent, build, interactive-session, or persistent-app")),
+            };
+            let exec_res = orchestrator.run_structured_with_mode(
                 &project_path,
                 &command,
                 keep_env,
                 session.as_deref(),
                 receipt_file.as_deref(),
                 execution_id.as_deref(),
+                exec_mode,
             )?;
             if cli.json {
                 ui::json(serde_json::to_string_pretty(&exec_res).map_err(|e| e.to_string())?);

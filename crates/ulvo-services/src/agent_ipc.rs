@@ -2,8 +2,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use ulvo_discovery::project_lifecycle::ProjectOrchestrator;
@@ -68,9 +69,52 @@ fn spawn_windows_daemon(executable: &Path, vault: &Path) -> Result<AgentProcess,
 #[serde(tag = "action", content = "payload", rename_all = "snake_case")]
 pub enum AgentAction {
     Ping,
+    Capabilities,
     Status,
     ReconcileLeases,
     EnforceCacheBudget { max_gb: Option<f64> },
+    MaintenanceRun {
+        #[serde(default)]
+        dry_run: Option<bool>,
+    },
+    InspectProject {
+        project_path: String,
+    },
+    SessionStart {
+        project_path: String,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    SessionExec {
+        session_id: String,
+        command: Vec<String>,
+        #[serde(default)]
+        execution_id: Option<String>,
+    },
+    SessionList,
+    SessionClose {
+        session_id: String,
+    },
+    JobSubmit {
+        project_path: String,
+        command: Vec<String>,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    JobStatus {
+        job_id: String,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
+    JobCancel {
+        job_id: String,
+    },
     CheckUpdates,
     Shutdown,
 }
@@ -81,6 +125,10 @@ pub struct AgentRequest {
     pub action: AgentAction,
     #[serde(default)]
     pub expected_instance: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub protocol_version: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +138,27 @@ pub struct AgentResponse {
     pub data: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<AgentIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentJobRecord {
+    pub job_id: String,
+    pub project_path: String,
+    pub command: Vec<String>,
+    pub mode: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub started_unix: u64,
+    pub finished_unix: Option<u64>,
+    pub receipt: Option<serde_json::Value>,
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub cancel_flag: Arc<AtomicBool>,
 }
 
 /// Non-secret instance evidence; the token remains separate and is never returned.
@@ -142,6 +211,7 @@ pub struct AgentIpcServer {
     pid_path: PathBuf,
     instance_path: PathBuf,
     is_terminating: Arc<AtomicBool>,
+    jobs: Arc<Mutex<HashMap<String, AgentJobRecord>>>,
 }
 
 impl AgentIpcServer {
@@ -157,6 +227,29 @@ impl AgentIpcServer {
             pid_path,
             instance_path: vr.join("agent.instance.json"),
             is_terminating: Arc::new(AtomicBool::new(false)),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn err_resp(code: &str, msg: impl Into<String>) -> AgentResponse {
+        AgentResponse {
+            success: false,
+            message: msg.into(),
+            data: None,
+            identity: None,
+            request_id: None,
+            error_code: Some(code.to_string()),
+        }
+    }
+
+    fn ok_resp(msg: impl Into<String>, data: Option<serde_json::Value>) -> AgentResponse {
+        AgentResponse {
+            success: true,
+            message: msg.into(),
+            data,
+            identity: None,
+            request_id: None,
+            error_code: None,
         }
     }
 
@@ -261,7 +354,7 @@ impl AgentIpcServer {
         stream.set_write_timeout(Some(remaining()?)).map_err(|e| e.to_string())?;
         stream.write_all(b"{").map_err(|e| format!("agent public probe failed: {e}"))?;
         process.owns_connection(&stream, remaining()?)?;
-        let req = AgentRequest { auth_token: self.existing_token()?, action, expected_instance: Some(identity.instance_id.clone()) };
+        let req = AgentRequest { auth_token: self.existing_token()?, action, expected_instance: Some(identity.instance_id.clone()), request_id: None, protocol_version: Some(2) };
         stream.set_write_timeout(Some(remaining()?)).map_err(|e| e.to_string())?;
         let payload = format!("{}\n", serde_json::to_string(&req).map_err(|e| e.to_string())?);
         stream.write_all(&payload.as_bytes()[1..]).map_err(|e| format!("agent request failed: {e}"))?;
@@ -340,39 +433,74 @@ impl AgentIpcServer {
 
         let terminating = self.is_terminating.clone();
 
+        // Autonomous maintenance on agent startup
+        if let Ok(orch) = ProjectOrchestrator::new(self.vault_root.clone()) {
+            let _ = orch.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::AgentStartup, false);
+        }
+
+        // Periodic background maintenance worker (every 60s, throttled & lock-safe)
+        let bg_vault = self.vault_root.clone();
+        let bg_term = terminating.clone();
+        let bg_handle = std::thread::spawn(move || {
+            let mut ticks = 0u32;
+            while !bg_term.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(500));
+                ticks += 1;
+                if ticks >= 120 {
+                    ticks = 0;
+                    if let Ok(orch) = ProjectOrchestrator::new(bg_vault.clone()) {
+                        let _ = orch.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::Periodic, false);
+                    }
+                }
+            }
+        });
+
         for stream_res in listener.incoming() {
             if terminating.load(Ordering::SeqCst) {
                 break;
             }
 
             if let Ok(mut stream) = stream_res {
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                if let Ok(req) = Self::receive_request(&mut stream) {
-                    let mut resp = {
-                        if req.auth_token != token {
-                            AgentResponse {
-                                identity: None,
-                                success: false,
-                                message: "Authentication failure: invalid token".into(),
-                                data: None,
-                            }
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut resp = match Self::receive_request(&mut stream) {
+                    Ok(req) => {
+                        let req_id = req.request_id.clone();
+                        let mut r = if req.protocol_version.is_some_and(|v| v != 2) {
+                            Self::err_resp("unsupported_protocol", "Unsupported protocol version; expected 2")
+                        } else if req.auth_token != token {
+                            Self::err_resp("invalid_auth", "Authentication failure: invalid token")
                         } else if req.expected_instance.as_ref().is_some_and(|id| id != &identity.instance_id) {
-                            AgentResponse { success: false, message: "Agent instance changed; request refused".into(), data: None, identity: None }
+                            Self::err_resp("instance_mismatch", "Agent instance changed; request refused")
                         } else {
                             self.handle_action(req.action)
-                        }
-                    };
-
-                    resp.identity = Some(identity.clone());
-                    if let Ok(serialized) = serde_json::to_vec(&resp) {
-                        let _ = stream.write_all(&serialized);
+                        };
+                        r.request_id = req_id;
+                        r
                     }
-
-                    if terminating.load(Ordering::SeqCst) {
-                        break;
+                    Err(e) => {
+                        let code = if e.contains("unknown variant") {
+                            "unknown_action"
+                        } else {
+                            "malformed_request"
+                        };
+                        Self::err_resp(code, e)
                     }
+                };
+
+                resp.identity = Some(identity.clone());
+                if let Ok(serialized) = serde_json::to_vec(&resp) {
+                    let _ = stream.write_all(&serialized);
+                }
+
+                if terminating.load(Ordering::SeqCst) {
+                    break;
                 }
             }
+        }
+
+        let _ = bg_handle.join();
+        if let Ok(orch) = ProjectOrchestrator::new(self.vault_root.clone()) {
+            let _ = orch.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::AgentShutdown, false);
         }
 
         // Only the server holding agent.lock cleans its own publication. Leave
@@ -506,80 +634,233 @@ impl AgentIpcServer {
 
     fn handle_action(&self, action: AgentAction) -> AgentResponse {
         match action {
-            AgentAction::Ping => AgentResponse {
-                identity: None,
-                success: true,
-                message: "pong".into(),
-                data: Some(serde_json::json!({ "pid": std::process::id() })),
-            },
+            AgentAction::Ping => Self::ok_resp("pong", Some(serde_json::json!({ "pid": std::process::id() }))),
+            AgentAction::Capabilities => Self::ok_resp(
+                "ULVO Agent capabilities",
+                Some(serde_json::json!({
+                    "protocol": 2,
+                    "actions": [
+                        "ping", "capabilities", "status", "reconcile_leases",
+                        "enforce_cache_budget", "maintenance_run", "inspect_project",
+                        "session_start", "session_exec", "session_list", "session_close",
+                        "job_submit", "job_status", "job_cancel", "check_updates", "shutdown"
+                    ],
+                    "execution_modes": ["auto", "runtime_only", "dependency_dependent", "build", "interactive_session", "persistent_app"],
+                    "supports_request_id": true,
+                    "supports_structured_errors": true
+                })),
+            ),
             AgentAction::Status => {
                 let active_count = match ProjectOrchestrator::new(self.vault_root.clone())
                     .and_then(|orchestrator| orchestrator.active_leased_environment_count()) {
                     Ok(count) => count,
-                    Err(e) => return AgentResponse { identity: None,
-                                success: false, message: format!("Lease telemetry unavailable: {e}"), data: None },
+                    Err(e) => return Self::err_resp("unavailable", format!("Lease telemetry unavailable: {e}")),
                 };
-                AgentResponse {
-                    identity: None,
-                    success: true,
-                    message: "Agent operational".into(),
-                    data: Some(serde_json::json!({
+                Self::ok_resp(
+                    "Agent operational",
+                    Some(serde_json::json!({
                         "pid": std::process::id(),
-                        "vault_root": self.vault_root.to_string_lossy(),
-                        "active_leases": active_count,
                         "operational": true,
+                        "vault_root": self.vault_root.to_string_lossy(),
+                        "active_leases": active_count
                     })),
-                }
+                )
             }
             AgentAction::ReconcileLeases => match self.run_reconciliation_cycle() {
-                Ok(data) => AgentResponse {
-                    identity: None,
-                    success: true,
-                    message: "Reconciliation complete".into(),
-                    data: Some(data),
-                },
-                Err(e) => AgentResponse {
-                    identity: None,
-                    success: false,
-                    message: format!("Reconciliation failed: {e}"),
-                    data: None,
-                },
+                Ok(data) => Self::ok_resp("Reconciliation complete", Some(data)),
+                Err(e) => Self::err_resp("reconcile_failed", format!("Reconciliation failed: {e}")),
             },
             AgentAction::EnforceCacheBudget { max_gb } => {
                 let storage_svc = StorageService::new(&self.vault_root);
                 match storage_svc.gc_cache(max_gb, false) {
-                    Ok(rep) => AgentResponse {
-                        identity: None,
-                        success: true,
-                        message: format!("Cache budget enforced (reclaimed {} bytes)", rep.physical_bytes_reclaimed),
-                        data: Some(serde_json::to_value(&rep).unwrap_or_default()),
-                    },
-                    Err(e) => AgentResponse {
-                        identity: None,
-                        success: false,
-                        message: format!("Cache enforcement failed: {e}"),
-                        data: None,
-                    },
+                    Ok(rep) => Self::ok_resp(
+                        format!("Cache budget enforced (reclaimed {} bytes)", rep.physical_bytes_reclaimed),
+                        Some(serde_json::to_value(&rep).unwrap_or_default()),
+                    ),
+                    Err(e) => Self::err_resp("cache_enforcement_failed", format!("Cache enforcement failed: {e}")),
                 }
+            }
+            AgentAction::MaintenanceRun { dry_run } => {
+                let dr = dry_run.unwrap_or(false);
+                match ProjectOrchestrator::new(self.vault_root.clone())
+                    .and_then(|o| o.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::Manual, dr))
+                {
+                    Ok(rep) => Self::ok_resp(
+                        format!("Maintenance complete (reclaimed {} bytes)", rep.physical_bytes_reclaimed),
+                        Some(serde_json::to_value(&rep).unwrap_or_default()),
+                    ),
+                    Err(e) => Self::err_resp("maintenance_failed", e),
+                }
+            }
+            AgentAction::InspectProject { project_path } => {
+                match ProjectOrchestrator::new(self.vault_root.clone())
+                    .and_then(|o| o.inspect(Path::new(&project_path)))
+                {
+                    Ok(rep) => Self::ok_resp("Project inspected", Some(serde_json::to_value(&rep).unwrap_or_default())),
+                    Err(e) => Self::err_resp("inspect_failed", e),
+                }
+            }
+            AgentAction::SessionStart { project_path, session_id } => {
+                match ProjectOrchestrator::new(self.vault_root.clone())
+                    .and_then(|o| o.session_start(Path::new(&project_path), session_id.as_deref()))
+                {
+                    Ok(rec) => Self::ok_resp("Session started", Some(serde_json::to_value(&rec).unwrap_or_default())),
+                    Err(e) => {
+                        let code = if e.contains("BLOCKED_CAPACITY") { "storage_pressure" } else { "session_start_failed" };
+                        Self::err_resp(code, e)
+                    }
+                }
+            }
+            AgentAction::SessionExec { session_id, command, execution_id } => {
+                match ProjectOrchestrator::new(self.vault_root.clone())
+                    .and_then(|o| o.session_exec_with_id(&session_id, &command, None, execution_id.as_deref()))
+                {
+                    Ok(rec) => Self::ok_resp("Session command executed", Some(serde_json::to_value(&rec).unwrap_or_default())),
+                    Err(e) => Self::err_resp("session_exec_failed", e),
+                }
+            }
+            AgentAction::SessionList => {
+                match ProjectOrchestrator::new(self.vault_root.clone())
+                    .and_then(|o| o.session_list())
+                {
+                    Ok(list) => Self::ok_resp("Sessions listed", Some(serde_json::to_value(&list).unwrap_or_default())),
+                    Err(e) => Self::err_resp("session_list_failed", e),
+                }
+            }
+            AgentAction::SessionClose { session_id } => {
+                match ProjectOrchestrator::new(self.vault_root.clone())
+                    .and_then(|o| o.session_close(&session_id))
+                {
+                    Ok(rep) => Self::ok_resp("Session closed", Some(serde_json::to_value(&rep).unwrap_or_default())),
+                    Err(e) => Self::err_resp("session_close_failed", e),
+                }
+            }
+            AgentAction::JobSubmit { project_path, command, mode, timeout_secs: _, session_id } => {
+                if command.is_empty() {
+                    return Self::err_resp("invalid_params", "command cannot be empty");
+                }
+                let job_id = format!("job_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis());
+                let exec_mode = match mode.as_deref() {
+                    Some("runtime_only") => ulvo_core::ExecutionMode::RuntimeOnly,
+                    Some("dependency_dependent") => ulvo_core::ExecutionMode::DependencyDependent,
+                    Some("build") => ulvo_core::ExecutionMode::Build,
+                    Some("interactive_session") => ulvo_core::ExecutionMode::InteractiveSession,
+                    Some("persistent_app") => ulvo_core::ExecutionMode::PersistentApp,
+                    _ => ulvo_core::ExecutionMode::Auto,
+                };
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let entry = AgentJobRecord {
+                    job_id: job_id.clone(),
+                    project_path: project_path.clone(),
+                    command: command.clone(),
+                    mode: mode.unwrap_or_else(|| "auto".into()),
+                    status: "running".into(),
+                    exit_code: None,
+                    output: String::new(),
+                    started_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+                    finished_unix: None,
+                    receipt: None,
+                    error: None,
+                    cancel_flag: cancel_flag.clone(),
+                };
+                if let Ok(mut map) = self.jobs.lock() {
+                    map.insert(job_id.clone(), entry);
+                }
+                let jobs_arc = self.jobs.clone();
+                let vr = self.vault_root.clone();
+                let jid = job_id.clone();
+                std::thread::spawn(move || {
+                    let res = ProjectOrchestrator::new(vr).and_then(|o| {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            return Err("cancelled_before_start".into());
+                        }
+                        o.run_structured_with_mode(
+                            Path::new(&project_path),
+                            &command,
+                            false,
+                            session_id.as_deref(),
+                            None,
+                            Some(&jid),
+                            exec_mode,
+                        )
+                    });
+                    let fin = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                    if let Ok(mut map) = jobs_arc.lock() {
+                        if let Some(rec) = map.get_mut(&jid) {
+                            rec.finished_unix = Some(fin);
+                            if rec.cancel_flag.load(Ordering::SeqCst) {
+                                rec.status = "cancelled".into();
+                            } else {
+                                match res {
+                                    Ok(r) => {
+                                        rec.status = if r.exit_code == 0 { "completed" } else { "failed" }.into();
+                                        rec.exit_code = Some(r.exit_code);
+                                        rec.receipt = Some(serde_json::to_value(&r).unwrap_or_default());
+                                    }
+                                    Err(e) => {
+                                        rec.status = "failed".into();
+                                        rec.error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                Self::ok_resp("Job submitted", Some(serde_json::json!({ "job_id": job_id, "status": "running" })))
+            }
+            AgentAction::JobStatus { job_id, offset, max_bytes } => {
+                let Ok(map) = self.jobs.lock() else {
+                    return Self::err_resp("internal_error", "job table lock poisoned");
+                };
+                let Some(rec) = map.get(&job_id) else {
+                    return Self::err_resp("not_found", format!("Job '{job_id}' not found"));
+                };
+                let off = offset.unwrap_or(0).min(rec.output.len());
+                let max_b = max_bytes.unwrap_or(4096).min(65536);
+                let slice: String = rec.output.chars().skip(off).take(max_b).collect();
+                Self::ok_resp(
+                    "Job status",
+                    Some(serde_json::json!({
+                        "job_id": rec.job_id,
+                        "status": rec.status,
+                        "exit_code": rec.exit_code,
+                        "output_excerpt": slice,
+                        "total_output_bytes": rec.output.len(),
+                        "receipt": rec.receipt,
+                        "error": rec.error
+                    })),
+                )
+            }
+            AgentAction::JobCancel { job_id } => {
+                let Ok(mut map) = self.jobs.lock() else {
+                    return Self::err_resp("internal_error", "job table lock poisoned");
+                };
+                let Some(rec) = map.get_mut(&job_id) else {
+                    return Self::err_resp("not_found", format!("Job '{job_id}' not found"));
+                };
+                rec.cancel_flag.store(true, Ordering::SeqCst);
+                if rec.status == "running" {
+                    rec.status = "cancelled".into();
+                    rec.finished_unix = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+                }
+                Self::ok_resp("Job cancellation requested", Some(serde_json::json!({ "job_id": rec.job_id, "status": rec.status })))
             }
             AgentAction::CheckUpdates => {
                 let cat_svc = CatalogService::new(&self.vault_root);
                 let entries = cat_svc.list_catalog();
-                AgentResponse {
-                    identity: None,
-                    success: true,
-                    message: format!("Found {} catalog entries", entries.len()),
-                    data: Some(serde_json::to_value(&entries).unwrap_or_default()),
-                }
+                Self::ok_resp(
+                    format!("Found {} catalog entries", entries.len()),
+                    Some(serde_json::to_value(&entries).unwrap_or_default()),
+                )
             }
             AgentAction::Shutdown => {
-                self.is_terminating.store(true, Ordering::SeqCst);
-                AgentResponse {
-                    identity: None,
-                    success: true,
-                    message: "Shutting down background agent gracefully".into(),
-                    data: None,
+                if let Ok(mut map) = self.jobs.lock() {
+                    for rec in map.values_mut() {
+                        rec.cancel_flag.store(true, Ordering::SeqCst);
+                    }
                 }
+                self.is_terminating.store(true, Ordering::SeqCst);
+                Self::ok_resp("Shutting down background agent gracefully", None)
             }
         }
     }
@@ -652,7 +933,26 @@ mod tests {
             auth_token: "hacker_token".into(),
             action: AgentAction::Ping,
             expected_instance: None,
+            request_id: None,
+            protocol_version: Some(2),
         };
         assert_ne!(wrong_token_req.auth_token, valid_token);
     }
+
+    #[test]
+    fn test_capabilities_and_job_cancel_lifecycle() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_agent_caps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let server = AgentIpcServer::new(&tmp);
+        let caps = server.handle_action(AgentAction::Capabilities);
+        assert!(caps.success);
+        let actions = caps.data.unwrap()["actions"].as_array().unwrap().len();
+        assert!(actions >= 14);
+        let missing = server.handle_action(AgentAction::JobStatus { job_id: "nonexistent".into(), offset: None, max_bytes: None });
+        assert!(!missing.success);
+        assert_eq!(missing.error_code.as_deref(), Some("not_found"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
 }

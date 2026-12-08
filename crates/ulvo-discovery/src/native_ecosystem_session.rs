@@ -15,8 +15,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ulvo_core::{
-    CleanupVerdict, EnvironmentLifecycleState, EnvironmentOwnershipRecord, NativeExecutionReceipt,
-    SessionRecord, SessionStatus,
+    CleanupVerdict, EnvironmentLifecycleState, EnvironmentOwnershipRecord, ExecutionMode,
+    NativeExecutionReceipt, SessionRecord, SessionStatus,
 };
 
 static NATIVE_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -433,6 +433,55 @@ pub fn run_native_ephemeral_session(
     )
 }
 
+
+/// Explicit runtime-only inspection detection (no arbitrary command guessing).
+pub fn is_runtime_only_command(kind: NativeEcosystemKind, command_args: &[String]) -> bool {
+    let first = command_args.first().map(|s| s.as_str()).unwrap_or("");
+    let second = command_args.get(1).map(|s| s.as_str()).unwrap_or("");
+    if command_args.len() > 2 {
+        return false;
+    }
+    match kind {
+        NativeEcosystemKind::NodeTypeScript => {
+            (first.eq_ignore_ascii_case("node")
+                && matches!(second, "--version" | "-v" | "--help" | "-h"))
+                || (first.eq_ignore_ascii_case("npm")
+                    && matches!(second, "--version" | "-v" | "--help" | "-h"))
+        }
+        NativeEcosystemKind::DotNetCSharp => {
+            first.eq_ignore_ascii_case("dotnet")
+                && matches!(
+                    second,
+                    "--version" | "--info" | "--list-sdks" | "--list-runtimes" | "--help" | "-h"
+                )
+        }
+    }
+}
+
+/// Estimate temporary materialization bytes before staging an isolated native session.
+pub fn estimate_native_materialization_bytes(project_root: &Path, kind: NativeEcosystemKind) -> (u64, bool) {
+    let mut proj_bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(project_root) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if matches!(name.as_str(), ".git" | "node_modules" | "bin" | "obj" | "target") {
+                continue;
+            }
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    proj_bytes = proj_bytes.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    let dep_reserve: u64 = match kind {
+        NativeEcosystemKind::NodeTypeScript if project_root.join("package-lock.json").is_file() => 128 * 1024 * 1024,
+        NativeEcosystemKind::DotNetCSharp => 64 * 1024 * 1024,
+        _ => 16 * 1024 * 1024,
+    };
+    (proj_bytes.saturating_add(dep_reserve), false)
+}
+
 pub fn run_native_ephemeral_session_with_options(
     vault_root: &Path,
     project_root: &Path,
@@ -441,19 +490,109 @@ pub fn run_native_ephemeral_session_with_options(
     execution_id: Option<&str>,
     timeout: Duration,
 ) -> Result<(NativeExecutionReceipt, String, String), String> {
+    run_native_ephemeral_session_with_mode(
+        vault_root,
+        project_root,
+        kind,
+        command_args,
+        execution_id,
+        timeout,
+        ExecutionMode::Auto,
+    )
+}
+
+pub fn run_native_ephemeral_session_with_mode(
+    vault_root: &Path,
+    project_root: &Path,
+    kind: NativeEcosystemKind,
+    command_args: &[String],
+    execution_id: Option<&str>,
+    timeout: Duration,
+    mode: ExecutionMode,
+) -> Result<(NativeExecutionReceipt, String, String), String> {
     if command_args.is_empty() {
         return Err("command_args cannot be empty".to_string());
     }
     let total_start = Instant::now();
     let resolved = resolve_native_runtime(kind)?;
     let spec_hash = compute_native_spec_hash(project_root, kind)?;
+    let sid = generate_unique_native_session_id(&spec_hash);
+    let instance_id = format!("inst_{sid}");
+    let canon_proj = project_root.canonicalize().unwrap_or_else(|_| project_root.to_path_buf());
+
+    // Fast path: RuntimeOnly execution avoids copying project tree and avoids npm ci / nuget materialization.
+    let runtime_only = matches!(mode, ExecutionMode::RuntimeOnly)
+        || (matches!(mode, ExecutionMode::Auto) && is_runtime_only_command(kind, command_args));
+    if runtime_only {
+        let first_arg = command_args[0].as_str();
+        let exe_to_run: PathBuf = match (kind, first_arg) {
+            (NativeEcosystemKind::NodeTypeScript, "node") => resolved.executable.clone(),
+            (NativeEcosystemKind::NodeTypeScript, "npm") => resolved
+                .package_manager
+                .as_ref()
+                .map(|(p, _)| p.clone())
+                .unwrap_or_else(|| PathBuf::from(first_arg)),
+            (NativeEcosystemKind::DotNetCSharp, "dotnet") => resolved.executable.clone(),
+            _ => PathBuf::from(first_arg),
+        };
+        let mut cmd = Command::new(&exe_to_run);
+        cmd.args(&command_args[1..])
+            .current_dir(strip_win_unc(&canon_proj))
+            .env("NODE_PATH", "")
+            .env("ULVO_EXECUTION_MODE", "runtime_only");
+        let exec_start = Instant::now();
+        let (exit_code, timed_out, stdout, stderr) = run_bounded_child(cmd, timeout)?;
+        let exec_ms = exec_start.elapsed().as_millis() as u64;
+        let receipt = NativeExecutionReceipt {
+            schema_version: "1.0".to_string(),
+            execution_id: execution_id
+                .map(str::to_string)
+                .or_else(|| Some(format!("exec_{sid}"))),
+            session_id: sid,
+            instance_id,
+            project_id: canon_proj.to_string_lossy().into_owned(),
+            spec_hash: spec_hash.clone(),
+            portable_spec_hash: spec_hash,
+            resolved_resources: vec![format!(
+                "runtime:{}:{}@{}",
+                kind.label(),
+                resolved.executable.display(),
+                resolved.version
+            )],
+            materialized_path: strip_win_unc(&canon_proj).to_string_lossy().into_owned(),
+            runtime_executable: resolved.executable.to_string_lossy().into_owned(),
+            native_exit_code: exit_code,
+            duration_ms: total_start.elapsed().as_millis() as u64,
+            materialization_ms: 0,
+            execution_ms: exec_ms,
+            cleanup_ms: 0,
+            timed_out,
+            lease_state: EnvironmentLifecycleState::Reclaimed,
+            cleanup_verdict: CleanupVerdict::ReclaimedSuccess,
+            retained_resources: Vec::new(),
+            retained_instances: Vec::new(),
+            retention_reason: Some("runtime_only_no_materialization".to_string()),
+        };
+        return Ok((receipt, stdout, stderr));
+    }
+
+    // Pre-materialization storage guard on vault volume
+    let (est_bytes, _) = estimate_native_materialization_bytes(project_root, kind);
+    let safety_reserve: u64 = 524_288_000;
+    if let Ok(free_bytes) = ulvo_adapters::get_disk_free_bytes(vault_root) {
+        if free_bytes < safety_reserve.saturating_add(est_bytes) {
+            return Err(format!(
+                "BLOCKED_CAPACITY: Insufficient free space on vault volume ({free_bytes} bytes free, need >= {} bytes)",
+                safety_reserve.saturating_add(est_bytes)
+            ));
+        }
+    }
+
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let pid = std::process::id();
-    let sid = generate_unique_native_session_id(&spec_hash);
-    let instance_id = format!("inst_{sid}");
 
     let scratch_root = vault_root.join("scratch").join("sessions");
     std::fs::create_dir_all(&scratch_root)
@@ -465,9 +604,7 @@ pub fn run_native_ephemeral_session_with_options(
         .map_err(|e| format!("failed to create native session ctx dir: {e}"))?;
 
     // Crash-recovery invariant: establish ownership & Materializing metadata BEFORE staging work
-    let canon_proj = project_root
-        .canonicalize()
-        .unwrap_or_else(|_| project_root.to_path_buf());
+
     let own = EnvironmentOwnershipRecord::new(
         instance_id.clone(),
         canon_proj.to_string_lossy().into_owned(),

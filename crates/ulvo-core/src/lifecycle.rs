@@ -721,6 +721,145 @@ pub struct PlanReclamationJournal {
     pub journal_path: Option<String>,
 }
 
+
+/// Explicit retention classes (Classes A-H) for autonomous resource governance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionClass {
+    /// Class A: Active leased resources - never evict while an authorized consumer remains active.
+    ActiveLeased,
+    /// Class B: Required canonical resources - retain for registered projects or offline reconstruction.
+    RequiredCanonical,
+    /// Class C: Reusable cold resources - eligible for policy-based eviction only when ownership,
+    /// inactivity, reconstructibility, and zero active hardlinks/references are established.
+    ReusableCold,
+    /// Class D: Disposable execution resources - automatically reclaim after final consumer releases lease.
+    DisposableExecution,
+    /// Class E: Incomplete acquisitions - automatically reclaim when owner PID is dead and ownership verified.
+    IncompleteAcquisition,
+    /// Class F: Disposable generated build outputs - reclaim only if ULVO owns build context & outputs preserved.
+    DisposableBuildOutput,
+    /// Class G: Persistent project data - never automatically delete.
+    PersistentProjectData,
+    /// Class H: Unknown or protected resources - fail closed and preserve.
+    UnknownOrProtected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Auto,
+    RuntimeOnly,
+    DependencyDependent,
+    Build,
+    InteractiveSession,
+    PersistentApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceTrigger {
+    AgentStartup,
+    SessionCreate,
+    SessionComplete,
+    FinalLeaseRelease,
+    PackageAcquisitionComplete,
+    PackageAcquisitionFailed,
+    AgentShutdown,
+    Periodic,
+    StoragePressure,
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageBudgetPolicy {
+    pub schema_version: u32,
+    pub logical_warn_gb: f64,
+    pub logical_pressure_gb: f64,
+    pub min_free_c_gb: f64,
+    pub min_free_e_gb: f64,
+    pub cold_retention_days: u64,
+    pub disposable_session_retention_secs: u64,
+    pub max_temp_allocation_gb: f64,
+    pub max_receipt_files: usize,
+    #[serde(default)]
+    pub pinned_resources: Vec<String>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+}
+
+impl Default for StorageBudgetPolicy {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            logical_warn_gb: 40.0,
+            logical_pressure_gb: 45.0,
+            min_free_c_gb: 15.0,
+            min_free_e_gb: 15.0,
+            cold_retention_days: 30,
+            disposable_session_retention_secs: 0,
+            max_temp_allocation_gb: 5.0,
+            max_receipt_files: 200,
+            pinned_resources: Vec::new(),
+            protected_paths: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreMaterializationEstimate {
+    pub estimated_bytes: u64,
+    pub exact_bytes_known: bool,
+    pub safety_reserve_bytes: u64,
+    pub required_free_bytes: u64,
+    pub available_free_bytes: u64,
+    pub breakdown: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenanceDecisionRecord {
+    pub path: String,
+    pub retention_class: RetentionClass,
+    pub action: String,
+    pub reason: String,
+    pub physical_bytes: u64,
+    pub logical_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenanceReport {
+    pub schema_version: u32,
+    pub trigger: MaintenanceTrigger,
+    pub dry_run: bool,
+    pub throttled: bool,
+    pub started_at_unix: u64,
+    pub duration_ms: u64,
+    pub reclaimed_sessions: usize,
+    pub reclaimed_incomplete: usize,
+    pub reclaimed_cold_entries: usize,
+    pub reclaimed_build_contexts: usize,
+    pub pruned_receipts: usize,
+    pub physical_bytes_reclaimed: u64,
+    pub logical_bytes_reclaimed: u64,
+    pub vault_free_bytes_before: Option<u64>,
+    pub vault_free_bytes_after: Option<u64>,
+    pub budget_conflict: Option<String>,
+    pub decisions: Vec<MaintenanceDecisionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildOwnershipRecord {
+    pub schema_version: u32,
+    pub sentinel: String,
+    pub build_id: String,
+    pub project_root: String,
+    pub owner_pid: u32,
+    pub created_at_unix: u64,
+    pub pinned: bool,
+    pub required_outputs_preserved: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
