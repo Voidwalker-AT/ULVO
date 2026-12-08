@@ -2177,6 +2177,251 @@ impl ProjectOrchestrator {
         })
     }
 
+    fn normalize_pep503(name: &str) -> String {
+        let mut out = String::with_capacity(name.len());
+        let mut prev_dash = false;
+        for ch in name.trim().chars() {
+            let c = ch.to_ascii_lowercase();
+            if c == '-' || c == '_' || c == '.' {
+                if !prev_dash && !out.is_empty() {
+                    out.push('-');
+                    prev_dash = true;
+                }
+            } else {
+                out.push(c);
+                prev_dash = false;
+            }
+        }
+        while out.ends_with('-') {
+            out.pop();
+        }
+        out
+    }
+
+    fn extract_req_package_name(spec: &str) -> Option<String> {
+        let line = spec.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('-') {
+            return None;
+        }
+        let base = line
+            .split(&['=', '<', '>', '!', '~', ';', '[', ' ', '@'][..])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if base.is_empty() {
+            None
+        } else {
+            Some(Self::normalize_pep503(base))
+        }
+    }
+
+    fn extract_archive_package_identity(ep: &Path) -> Option<(String, String)> {
+        let entries = std::fs::read_dir(ep).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() && name.ends_with(".dist-info") {
+                let meta_path = path.join("METADATA");
+                if let Ok(raw) = std::fs::read_to_string(&meta_path) {
+                    let mut pkg_name = None;
+                    let mut pkg_ver = String::new();
+                    for line in raw.lines() {
+                        if let Some(rest) = line.strip_prefix("Name:") {
+                            pkg_name = Some(Self::normalize_pep503(rest));
+                        } else if let Some(rest) = line.strip_prefix("Version:") {
+                            pkg_ver = rest.trim().to_string();
+                        }
+                        if pkg_name.is_some() && !pkg_ver.is_empty() {
+                            break;
+                        }
+                    }
+                    if let Some(n) = pkg_name {
+                        return Some((n, pkg_ver));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn is_base_venv_template_archive(ep: &Path) -> bool {
+        ep.join("pyvenv.cfg").is_file() || (ep.join("Lib").is_dir() && ep.join("Scripts").is_dir())
+    }
+
+    fn archive_has_active_hardlink(ep: &Path) -> bool {
+        if ulvo_adapters::reject_links(ep).is_err() {
+            return true;
+        }
+        let mut stack = vec![ep.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            if ulvo_adapters::reject_links(&cur).is_err() {
+                return true;
+            }
+            let Ok(sub) = std::fs::read_dir(&cur) else {
+                return true;
+            };
+            for se in sub.flatten() {
+                let sp = se.path();
+                if ulvo_adapters::reject_links(&sp).is_err() {
+                    return true;
+                }
+                if sp.is_dir() {
+                    stack.push(sp);
+                } else if sp.is_file() {
+                    match ulvo_adapters::query_file_identity_and_size(&sp) {
+                        Ok((_, info)) if info.link_count == 1 => {}
+                        _ => return true,
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn has_active_vault_acquisition_or_lease(&self) -> bool {
+        if let Ok(sessions) = self.session_list() {
+            for sess in sessions {
+                if matches!(sess.status, SessionStatus::Materializing | SessionStatus::Active) {
+                    let live_owner = ulvo_adapters::check_process_liveness(
+                        sess.owner_pid,
+                        sess.owner_pid_creation_time,
+                    )
+                    .blocks_reclamation();
+                    if live_owner || sess.status == SessionStatus::Materializing {
+                        return true;
+                    }
+                }
+                let lease_path = Path::new(&sess.materialized_path).join(".ulvo_lease.json");
+                if let Ok(raw) = std::fs::read_to_string(&lease_path) {
+                    if let Ok(lease) = serde_json::from_str::<ulvo_core::EnvironmentLease>(&raw) {
+                        if lease.leased_processes.iter().any(|lp| {
+                            ulvo_adapters::check_process_liveness(lp.pid, lp.process_creation_time).blocks_reclamation()
+                        }) || lease.active_pids.iter().any(|&apid| {
+                            ulvo_adapters::check_process_liveness(apid, None).blocks_reclamation()
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let envs_dir = self.vault_root.join("environments").join("python");
+        if let Ok(entries) = std::fs::read_dir(&envs_dir) {
+            for entry in entries.flatten() {
+                let lp = entry.path().join(".ulvo_lease.json");
+                if let Ok(raw) = std::fs::read_to_string(&lp) {
+                    if let Ok(lease) = serde_json::from_str::<ulvo_core::EnvironmentLease>(&raw) {
+                        if lease.leased_processes.iter().any(|lp| {
+                            ulvo_adapters::check_process_liveness(lp.pid, lp.process_creation_time).blocks_reclamation()
+                        }) || lease.active_pids.iter().any(|&apid| {
+                            ulvo_adapters::check_process_liveness(apid, None).blocks_reclamation()
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn collect_registered_project_required_packages(&self) -> std::collections::HashSet<String> {
+        let mut reqs = std::collections::HashSet::new();
+        let Ok(reg) = crate::ProjectRegistry::load_or_create(&self.vault_root, None) else {
+            return reqs;
+        };
+        for proj in reg.projects() {
+            let root = Path::new(&proj.canonical_path);
+            if let Ok(manifest) = self.load_manifest(root) {
+                if let Some(ref pm) = manifest.package_manager {
+                    for r in &pm.requirements {
+                        let rp = root.join(r);
+                        if let Ok(raw) = std::fs::read_to_string(&rp) {
+                            for line in raw.lines() {
+                                if let Some(n) = Self::extract_req_package_name(line) {
+                                    reqs.insert(n);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let req_txt = root.join("requirements.txt");
+            if let Ok(raw) = std::fs::read_to_string(&req_txt) {
+                for line in raw.lines() {
+                    if let Some(n) = Self::extract_req_package_name(line) {
+                        reqs.insert(n);
+                    }
+                }
+            }
+            let uv_lock = root.join("uv.lock");
+            if let Ok(raw) = std::fs::read_to_string(&uv_lock) {
+                for line in raw.lines() {
+                    let t = line.trim();
+                    if let Some(rest) = t.strip_prefix("name = ") {
+                        let clean = rest.trim().trim_matches('"').trim_matches('\'');
+                        if !clean.is_empty() {
+                            reqs.insert(Self::normalize_pep503(clean));
+                        }
+                    }
+                }
+            }
+            let pyproject = root.join("pyproject.toml");
+            if let Ok(raw) = std::fs::read_to_string(&pyproject) {
+                let mut in_deps = false;
+                for line in raw.lines() {
+                    let t = line.trim();
+                    if t.starts_with("dependencies") && t.contains('[') {
+                        in_deps = true;
+                        continue;
+                    }
+                    if in_deps {
+                        if t.starts_with(']') {
+                            in_deps = false;
+                            continue;
+                        }
+                        let clean = t.trim_end_matches(',').trim().trim_matches('"').trim_matches('\'');
+                        if let Some(n) = Self::extract_req_package_name(clean) {
+                            reqs.insert(n);
+                        }
+                    }
+                }
+            }
+        }
+        reqs
+    }
+
+    fn is_archive_pinned(
+        ep: &Path,
+        archive_id: &str,
+        identity: Option<&(String, String)>,
+        policy: &ulvo_core::StorageBudgetPolicy,
+    ) -> bool {
+        policy.pinned_resources.iter().any(|pin| {
+            let p = pin.trim();
+            if p.is_empty() {
+                return false;
+            }
+            if p == archive_id || Path::new(p) == ep {
+                return true;
+            }
+            if let Some((canon_name, ver)) = identity {
+                let norm_pin = Self::normalize_pep503(p);
+                if norm_pin == *canon_name {
+                    return true;
+                }
+                if !ver.is_empty() {
+                    if let Some((pin_name, pin_ver)) = p.split_once("==") {
+                        if Self::normalize_pep503(pin_name) == *canon_name && pin_ver.trim() == ver {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        })
+    }
+
     /// Prunes unreferenced wheels, expired metadata, and superseded package versions from the cache.
     pub fn cache_prune(&self, dry_run: bool) -> Result<PackageCachePruneReport, String> {
         let vp = &self.vault_root;
@@ -2188,55 +2433,87 @@ impl ProjectOrchestrator {
         let mut physical_reclaimed = 0u64;
         let mut details = Vec::new();
 
-        // 1. Run uv cache prune via uv executable
-        if let Ok(cmd) = std::process::Command::new(self.uv.uv_executable())
-            .arg("cache")
-            .arg("prune")
-            .arg("--cache-dir")
-            .arg(&uv_cache)
-            .output()
-        {
-            let uv_msg = String::from_utf8_lossy(&cmd.stdout).trim().to_string();
-            if !uv_msg.is_empty() {
-                details.push(format!("uv cache prune: {uv_msg}"));
+        if self.has_active_vault_acquisition_or_lease() {
+            details.push("skipped cache_prune: active acquisition or live lease in vault".to_string());
+            let disk_after = ulvo_adapters::get_disk_free_bytes(vp).ok();
+            let volume_delta = match (disk_before, disk_after) {
+                (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                _ => None,
+            };
+            return Ok(PackageCachePruneReport {
+                schema_version: 1,
+                vault_packages_dir: uv_cache.to_string_lossy().into_owned(),
+                unreferenced_archives_found: 0,
+                unreferenced_archives_reclaimed: 0,
+                physical_bytes_reclaimed: 0,
+                volume_free_bytes_delta: volume_delta,
+                is_dry_run: dry_run,
+                details,
+            });
+        }
+
+        // 1. Run uv cache prune via supervised command only when NOT dry_run
+        if !dry_run && self.uv.uv_executable().is_file() {
+            let mut cmd = std::process::Command::new(self.uv.uv_executable());
+            cmd.arg("cache").arg("prune").arg("--cache-dir").arg(&uv_cache);
+            if let Ok(out) = ulvo_adapters::run_supervised_command(
+                cmd,
+                std::time::Duration::from_secs(60),
+                64 * 1024,
+                None,
+            ) {
+                let uv_msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !uv_msg.is_empty() {
+                    details.push(format!("uv cache prune: {uv_msg}"));
+                }
             }
         }
 
-        // 2. Scan archive-v0 for unreferenced extracted archives with link_count == 1
+        // 2. Scan archive-v0 for unreferenced extracted archives with link_count == 1,
+        //    strictly preserving pinned packages, registered-project dependencies, and base templates.
+        let policy = self.load_budget_policy();
+        let required_pkgs = self.collect_registered_project_required_packages();
         let archive_dir = uv_cache.join("archive-v0");
-        if archive_dir.is_dir() {
+        if archive_dir.is_dir() && ulvo_adapters::reject_links(&archive_dir).is_ok() {
             if let Ok(entries) = std::fs::read_dir(&archive_dir) {
                 for entry in entries.flatten() {
                     let ep = entry.path();
-                    if !ep.is_dir() {
+                    if !ep.is_dir() || ulvo_adapters::reject_links(&ep).is_err() {
                         continue;
                     }
-                    let is_unreferenced = if let Ok(mut files) = std::fs::read_dir(&ep) {
-                        if let Some(Ok(sf)) = files.next() {
-                            if let Ok((_id, info)) = ulvo_adapters::query_file_identity_and_size(&sf.path()) {
-                                info.link_count == 1
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
+                    if Self::is_base_venv_template_archive(&ep) {
+                        continue;
+                    }
+                    if Self::archive_has_active_hardlink(&ep) {
+                        continue;
+                    }
+                    let archive_id = entry.file_name().to_string_lossy().into_owned();
+                    let identity = Self::extract_archive_package_identity(&ep);
+                    if Self::is_archive_pinned(&ep, &archive_id, identity.as_ref(), &policy) {
+                        continue;
+                    }
+                    if let Some((ref pkg_name, _)) = identity {
+                        if required_pkgs.contains(pkg_name) {
+                            continue;
+                        }
+                    }
+
+                    let (bytes, count) = ulvo_adapters::calculate_physical_dir_size(&ep);
+                    unreferenced_found += 1;
+                    if !dry_run {
+                        if std::fs::remove_dir_all(&ep).is_ok() {
+                            unreferenced_reclaimed += 1;
+                            physical_reclaimed += bytes;
+                            details.push(format!(
+                                "reclaimed unreferenced archive {} ({} bytes, {} files)",
+                                archive_id, bytes, count
+                            ));
                         }
                     } else {
-                        false
-                    };
-
-                    if is_unreferenced {
-                        let (bytes, count) = ulvo_adapters::calculate_physical_dir_size(&ep);
-                        unreferenced_found += 1;
-                        if !dry_run {
-                            if std::fs::remove_dir_all(&ep).is_ok() {
-                                unreferenced_reclaimed += 1;
-                                physical_reclaimed += bytes;
-                                details.push(format!("reclaimed unreferenced archive {} ({} bytes, {} files)", entry.file_name().to_string_lossy(), bytes, count));
-                            }
-                        } else {
-                            details.push(format!("would reclaim unreferenced archive {} ({} bytes, {} files)", entry.file_name().to_string_lossy(), bytes, count));
-                        }
+                        details.push(format!(
+                            "would reclaim unreferenced archive {} ({} bytes, {} files)",
+                            archive_id, bytes, count
+                        ));
                     }
                 }
             }
@@ -2271,11 +2548,32 @@ impl ProjectOrchestrator {
         let mut reclaimed_packages = Vec::new();
         let mut physical_reclaimed = 0u64;
 
+        if self.has_active_vault_acquisition_or_lease() {
+            let disk_after = ulvo_adapters::get_disk_free_bytes(vp).ok();
+            let volume_delta = match (disk_before, disk_after) {
+                (Some(b), Some(a)) => Some(a as i64 - b as i64),
+                _ => None,
+            };
+            return Ok(PackageCacheGcReport {
+                schema_version: 1,
+                vault_packages_dir: uv_cache.to_string_lossy().into_owned(),
+                target_budget_bytes: budget_bytes,
+                bytes_before,
+                bytes_after: bytes_before,
+                physical_bytes_reclaimed: 0,
+                volume_free_bytes_delta: volume_delta,
+                is_dry_run: dry_run,
+                reclaimed_packages,
+            });
+        }
+
         if let Some(budget) = budget_bytes {
             if bytes_before > budget {
                 let excess = bytes_before - budget;
+                let policy = self.load_budget_policy();
+                let required_pkgs = self.collect_registered_project_required_packages();
                 let archive_dir = uv_cache.join("archive-v0");
-                if archive_dir.is_dir() {
+                if archive_dir.is_dir() && ulvo_adapters::reject_links(&archive_dir).is_ok() {
                     if let Ok(entries) = std::fs::read_dir(&archive_dir) {
                         let mut candidates = Vec::new();
                         for entry in entries.flatten() {
@@ -2283,57 +2581,33 @@ impl ProjectOrchestrator {
                             if !ep.is_dir() || ulvo_adapters::reject_links(&ep).is_err() {
                                 continue;
                             }
-                            let mut has_active_hardlink = false;
-                            let mut stack = vec![ep.clone()];
-                            while let Some(cur) = stack.pop() {
-                                if ulvo_adapters::reject_links(&cur).is_err() {
-                                    has_active_hardlink = true;
-                                    break;
-                                }
-                                if let Ok(sub) = std::fs::read_dir(&cur) {
-                                    for se in sub.flatten() {
-                                        let sp = se.path();
-                                        if ulvo_adapters::reject_links(&sp).is_err() {
-                                            has_active_hardlink = true;
-                                            break;
-                                        }
-                                        if sp.is_dir() {
-                                            stack.push(sp);
-                                        } else if sp.is_file() {
-                                            match ulvo_adapters::query_file_identity_and_size(&sp) {
-                                                Ok((_, info)) if info.link_count == 1 => {}
-                                                _ => {
-                                                    has_active_hardlink = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if has_active_hardlink {
-                                    break;
-                                }
-                            }
-                            if has_active_hardlink {
+                            if Self::is_base_venv_template_archive(&ep) {
                                 continue;
                             }
-                            let pkg_name = ep.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                            let policy = self.load_budget_policy();
-                            if policy.pinned_resources.iter().any(|p| p == pkg_name || ep.to_string_lossy().contains(p.as_str())) {
+                            if Self::archive_has_active_hardlink(&ep) {
                                 continue;
+                            }
+                            let archive_id = entry.file_name().to_string_lossy().into_owned();
+                            let identity = Self::extract_archive_package_identity(&ep);
+                            if Self::is_archive_pinned(&ep, &archive_id, identity.as_ref(), &policy) {
+                                continue;
+                            }
+                            if let Some((ref pkg_name, _)) = identity {
+                                if required_pkgs.contains(pkg_name) {
+                                    continue;
+                                }
                             }
                             let meta = entry.metadata().ok();
                             let mtime = meta.and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
                             let (bytes, _) = ulvo_adapters::calculate_physical_dir_size(&ep);
-                            candidates.push((ep, bytes, mtime));
+                            candidates.push((ep, archive_id, bytes, mtime));
                         }
-                        candidates.sort_by_key(|c| c.2);
+                        candidates.sort_by_key(|c| c.3);
 
-                        for (path, bytes, _) in candidates {
+                        for (path, name, bytes, _) in candidates {
                             if physical_reclaimed >= excess {
                                 break;
                             }
-                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
                             if !dry_run {
                                 if std::fs::remove_dir_all(&path).is_ok() {
                                     physical_reclaimed += bytes;
@@ -2378,7 +2652,6 @@ impl ProjectOrchestrator {
             reclaimed_packages,
         })
     }
-
 
     /// Authoritative shared execution entrypoint for both CLI and in-process AgentIPC.
     /// Returns (RunExecutionResult, optional NativeExecutionReceipt, bounded_stdout, bounded_stderr)
@@ -4377,6 +4650,168 @@ lockfile = "pnpm-lock.yaml"
             !err.is_empty(),
             "missing canonical runtime must fail closed rather than falling back to host PATH"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cache_gc_exact_canonical_pinning_does_not_substring_match() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_gc_pin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let arch = vault.join("packages").join("python").join("uv-cache").join("archive-v0");
+        let pkg_foo = arch.join("arch_foo");
+        let pkg_foobar = arch.join("arch_foobar");
+        std::fs::create_dir_all(pkg_foo.join("foo-1.0.0.dist-info")).unwrap();
+        std::fs::create_dir_all(pkg_foobar.join("foobar-1.0.0.dist-info")).unwrap();
+        std::fs::write(
+            pkg_foo.join("foo-1.0.0.dist-info").join("METADATA"),
+            "Metadata-Version: 2.1
+Name: foo
+Version: 1.0.0
+",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_foobar.join("foobar-1.0.0.dist-info").join("METADATA"),
+            "Metadata-Version: 2.1
+Name: foobar
+Version: 1.0.0
+",
+        )
+        .unwrap();
+        std::fs::create_dir_all(vault.join("config")).unwrap();
+        let policy = ulvo_core::StorageBudgetPolicy {
+            pinned_resources: vec!["foo".to_string()],
+            ..Default::default()
+        };
+        std::fs::write(
+            vault.join("config").join("storage_budget.json"),
+            serde_json::to_string_pretty(&policy).unwrap(),
+        )
+        .unwrap();
+
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        let rep = orch.cache_gc(Some(0.0), false).unwrap();
+        assert!(pkg_foo.exists(), "exact pinned package 'foo' MUST be preserved");
+        assert!(!pkg_foobar.exists(), "unpinned 'foobar' MUST NOT be protected by substring match on 'foo'");
+        assert!(rep.reclaimed_packages.contains(&"arch_foobar".to_string()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cache_gc_preserves_registered_project_dependencies_for_offline_reconstruction() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_gc_reg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let proj = tmp.join("my_proj");
+        std::fs::create_dir_all(proj.join(".ulvo")).unwrap();
+        std::fs::write(
+            proj.join(".ulvo").join("manifest.json"),
+            r#"{"schema_version":"1","project":"my_proj","name":"my_proj","runtimes":{"python":"3.11"},"package_manager":{"requirements":["requirements.txt"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(proj.join("requirements.txt"), "packaging>=24.0
+").unwrap();
+        let mut reg = crate::ProjectRegistry::load_or_create(&vault, None).unwrap();
+        reg.register_project(&proj).unwrap();
+        reg.save().unwrap();
+
+        let arch = vault.join("packages").join("python").join("uv-cache").join("archive-v0");
+        let pkg_req = arch.join("arch_packaging");
+        let pkg_unused = arch.join("arch_unused");
+        std::fs::create_dir_all(pkg_req.join("packaging-24.1.dist-info")).unwrap();
+        std::fs::create_dir_all(pkg_unused.join("unused_pkg-0.1.0.dist-info")).unwrap();
+        std::fs::write(
+            pkg_req.join("packaging-24.1.dist-info").join("METADATA"),
+            "Metadata-Version: 2.1
+Name: packaging
+Version: 24.1
+",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_unused.join("unused_pkg-0.1.0.dist-info").join("METADATA"),
+            "Metadata-Version: 2.1
+Name: unused_pkg
+Version: 0.1.0
+",
+        )
+        .unwrap();
+
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        let rep = orch.cache_gc(Some(0.0), false).unwrap();
+        assert!(pkg_req.exists(), "registered project dependency with link_count==1 MUST be preserved for offline reconstruction");
+        assert!(!pkg_unused.exists(), "unused unlinked archive MUST be reclaimed");
+        assert!(rep.reclaimed_packages.contains(&"arch_unused".to_string()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cache_gc_and_prune_blocked_during_active_acquisition_or_lease() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_gc_lease_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let arch = vault.join("packages").join("python").join("uv-cache").join("archive-v0");
+        let pkg = arch.join("arch_cand");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("x.py"), b"x=1").unwrap();
+
+        let env_dir = vault.join("environments").join("python").join("env_live");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let pid = std::process::id();
+        let ctime = ulvo_adapters::get_process_creation_time(pid);
+        let lease = ulvo_core::EnvironmentLease {
+            lease_id: "lease_live".to_string(),
+            environment_id: "env_live".to_string(),
+            project_path: tmp.to_string_lossy().into_owned(),
+            environment_path: env_dir.to_string_lossy().into_owned(),
+            state: ulvo_core::EnvironmentLifecycleState::Executing,
+            active_pids: vec![pid],
+            leased_processes: vec![ulvo_core::LeasedProcess {
+                pid,
+                process_creation_time: ctime,
+                owner_token: "tok".to_string(),
+                registered_at_unix: 1,
+            }],
+            created_at_unix: 1,
+            updated_at_unix: 1,
+            lease_timeout_seconds: 3600,
+            owner_token: "tok".to_string(),
+            python_version: None,
+            specification_hash: None,
+        };
+        std::fs::write(env_dir.join(".ulvo_lease.json"), serde_json::to_string(&lease).unwrap()).unwrap();
+
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        let gc_rep = orch.cache_gc(Some(0.0), false).unwrap();
+        let prune_rep = orch.cache_prune(false).unwrap();
+        assert!(pkg.exists(), "active lease MUST block cache_gc and cache_prune eviction");
+        assert!(gc_rep.reclaimed_packages.is_empty());
+        assert_eq!(prune_rep.unreferenced_archives_reclaimed, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cache_prune_dry_run_is_readonly_and_preserves_metadata() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_prune_dry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let uv_cache = vault.join("packages").join("python").join("uv-cache");
+        let arch = uv_cache.join("archive-v0");
+        let pkg = arch.join("arch_unlinked");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("a.py"), b"print(1)").unwrap();
+        let tag = uv_cache.join("CACHEDIR.TAG");
+        std::fs::write(&tag, b"Signature: 8a477f597d28d172789f06886806bc55
+").unwrap();
+
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        let rep = orch.cache_prune(true).unwrap();
+        assert!(rep.is_dry_run);
+        assert_eq!(rep.unreferenced_archives_found, 1);
+        assert_eq!(rep.unreferenced_archives_reclaimed, 0);
+        assert!(pkg.exists(), "dry_run MUST NOT delete archive");
+        assert!(tag.exists(), "CACHEDIR.TAG metadata MUST be preserved");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
