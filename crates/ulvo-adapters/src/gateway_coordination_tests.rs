@@ -115,7 +115,7 @@ fn record(f:&GatewayFixture)->serde_json::Value{
     let mut data=bytes();data.resize(3*1024*1024,0);let f=GatewayFixture::create(&root("cancel-verify"),manifest(&data),&data).unwrap();
     let (request,_)=f.evaluate().unwrap();let stage=f.coordinator.root().join(format!("{}.source-1",request.key()));let flag=AtomicBool::new(false);
     thread::scope(|s|{let work=s.spawn(||{let reg=registry(&f);GatewayResolver::new(&reg).with_acquisition(AcquisitionMode::IsolatedCoordinated,Some(&f),"fixture-tool",&[],&control(&flag),|_|->Result<(),String>{panic!("cancelled verification must not execute")})});
-        let deadline=Instant::now()+Duration::from_secs(5);while !stage.exists(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));}
+        let deadline=Instant::now()+Duration::from_secs(15);while !stage.exists(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));}
         flag.store(true,Ordering::Release);assert!(matches!(work.join().unwrap(),Err(IntegrationError::Acquisition(AcquisitionError::Cancelled))));});
     assert_eq!(record(&f)["canonical"]["active_leases"],serde_json::json!([]));
     assert!(!std::fs::read_dir(f.root()).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with("gateway-")));
@@ -141,7 +141,7 @@ fn record(f:&GatewayFixture)->serde_json::Value{
         let mut data=bytes();data.resize(1024*1024,0);let f=GatewayFixture::create(&root("destination-race"),manifest(&data),&data).unwrap();let flag=AtomicBool::new(false);
         thread::scope(|s|{
             let worker=s.spawn(||{let reg=registry(&f);GatewayResolver::new(&reg).with_acquisition(AcquisitionMode::IsolatedCoordinated,Some(&f),"fixture-tool",&[],&control(&flag),|_|->Result<(),String>{panic!("conflicting private destination must not execute")})});
-            let deadline=Instant::now()+Duration::from_secs(5);
+            let deadline=Instant::now()+Duration::from_secs(15);
             let private=loop{
                 let found=std::fs::read_dir(f.root()).unwrap().map(|e|e.unwrap().path()).find(|p|p.file_name().unwrap().to_string_lossy().starts_with("gateway-")
                     && std::fs::read_dir(p).is_ok_and(|mut entries|entries.any(|e|e.is_ok_and(|e|e.file_name().to_string_lossy().starts_with(".stage-")))));

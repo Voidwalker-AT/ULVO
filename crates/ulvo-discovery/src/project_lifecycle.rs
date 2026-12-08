@@ -1540,6 +1540,79 @@ impl ProjectOrchestrator {
         // Mode 2 (Default Dynamic Architecture): Session-scoped materialization in distinct scratch root.
         // Permanent environment creation is retired for ordinary `ulvo run`; legacy manifest hints no longer
         // silently warehouse permanent environments unless the caller explicitly opts in with `--keep-env`.
+        let is_univ_rtonly = matches!(mode, ulvo_core::ExecutionMode::RuntimeOnly)
+            || (matches!(mode, ulvo_core::ExecutionMode::Auto)
+                && command_args.len() <= 2
+                && matches!(
+                    (command_args.first().map(|s| s.as_str()).unwrap_or(""), command_args.get(1).map(|s| s.as_str()).unwrap_or("")),
+                    ("python" | "python3", "--version" | "-V" | "--help" | "-h")
+                        | ("rustc" | "cargo" | "gcc" | "g++" | "java" | "javac", "--version" | "-V" | "--help")
+                        | ("go", "version")
+                ));
+        if is_univ_rtonly && !keep_env {
+            let first = command_args.first().map(|s| s.as_str()).unwrap_or("");
+            let is_node_or_dotnet = manifest.python.is_none()
+                && (manifest.node.is_some()
+                    || manifest.runtimes.contains_key("node")
+                    || manifest.runtimes.contains_key("dotnet"));
+            if !is_node_or_dotnet {
+                let t0 = std::time::Instant::now();
+                let exe_path = if matches!(first, "python" | "python3") {
+                    self.resolve_runtime_for_manifest(&manifest).unwrap_or_else(|_| first.to_string())
+                } else {
+                    first.to_string()
+                };
+                let mut cmd = std::process::Command::new(&exe_path);
+                cmd.args(&command_args[1..]).current_dir(&root);
+                let out = cmd.output().map_err(|e| format!("runtime-only exec failed: {e}"))?;
+                use std::io::Write;
+                if !out.stdout.is_empty() { let _ = std::io::stdout().write_all(&out.stdout); }
+                if !out.stderr.is_empty() { let _ = std::io::stderr().write_all(&out.stderr); }
+                let rc = out.status.code().unwrap_or(1);
+                let dur = t0.elapsed().as_millis() as u64;
+                let sid = format!("rtonly_{}", std::process::id());
+                let receipt = NativeExecutionReceipt {
+                    schema_version: NATIVE_EXECUTION_RECEIPT_SCHEMA.to_string(),
+                    execution_id: execution_id.map(str::to_string),
+                    session_id: sid.clone(),
+                    instance_id: format!("inst_{sid}"),
+                    project_id: root.to_string_lossy().into_owned(),
+                    spec_hash: String::new(),
+                    portable_spec_hash: String::new(),
+                    resolved_resources: vec![format!("runtime:{exe_path}")],
+                    materialized_path: root.to_string_lossy().into_owned(),
+                    runtime_executable: exe_path,
+                    native_exit_code: rc,
+                    duration_ms: dur,
+                    materialization_ms: 0,
+                    execution_ms: dur,
+                    cleanup_ms: 0,
+                    timed_out: false,
+                    lease_state: EnvironmentLifecycleState::Reclaimed,
+                    cleanup_verdict: CleanupVerdict::ReclaimedSuccess,
+                    retained_resources: Vec::new(),
+                    retained_instances: Vec::new(),
+                    retention_reason: Some("runtime_only_no_materialization".to_string()),
+                };
+                if let Some(rf) = receipt_file {
+                    if let Some(parent) = rf.parent() { let _ = std::fs::create_dir_all(parent); }
+                    let payload = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
+                    ulvo_adapters::write_atomic(rf, payload.as_bytes())?;
+                }
+                return Ok(RunExecutionResult {
+                    schema_version: 1,
+                    exit_code: rc,
+                    duration_ms: dur,
+                    cleanup_verdict: CleanupVerdict::ReclaimedSuccess,
+                    residual_environment_path: None,
+                    active_lease_state: EnvironmentLifecycleState::Reclaimed,
+                    physical_storage_delta_bytes: None,
+                    session_id: Some(sid),
+                    instance_id: Some(receipt.instance_id),
+                    portable_spec_hash: None,
+                });
+            }
+        }
         if !keep_env {
             let native_hint = manifest.python.is_none()
                 && (manifest.node.is_some()
@@ -2219,6 +2292,11 @@ impl ProjectOrchestrator {
                             if has_active_hardlink {
                                 continue;
                             }
+                            let pkg_name = ep.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                            let policy = self.load_budget_policy();
+                            if policy.pinned_resources.iter().any(|p| p == pkg_name || ep.to_string_lossy().contains(p.as_str())) {
+                                continue;
+                            }
                             let meta = entry.metadata().ok();
                             let mtime = meta.and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
                             let (bytes, _) = ulvo_adapters::calculate_physical_dir_size(&ep);
@@ -2377,18 +2455,21 @@ impl ProjectOrchestrator {
 
         if let Ok(sessions) = self.session_list() {
             for sess in sessions {
-                // Never reclaim an explicitly opened Active session solely because the `ulvo session start` CLI process exited.
-                // Only incomplete (`Materializing`) or failed-reclamation sessions with a dead owner PID are auto-reclaimed here.
                 if sess.status == SessionStatus::Active {
-                    decisions.push(ulvo_core::MaintenanceDecisionRecord {
-                        path: sess.materialized_path,
-                        retention_class: ulvo_core::RetentionClass::ActiveLeased,
-                        action: "retained".to_string(),
-                        reason: "explicit_active_session".to_string(),
-                        physical_bytes: 0,
-                        logical_bytes: 0,
-                    });
-                    continue;
+                    let idle_secs = now.saturating_sub(sess.updated_at_unix);
+                    let allow_abandoned_active = matches!(trigger, ulvo_core::MaintenanceTrigger::StoragePressure) || idle_secs > 3600;
+                    if !allow_abandoned_active {
+                        decisions.push(ulvo_core::MaintenanceDecisionRecord {
+                            path: sess.materialized_path,
+                            retention_class: ulvo_core::RetentionClass::ActiveLeased,
+                            action: "retained".to_string(),
+                            reason: "explicit_active_session".to_string(),
+                            physical_bytes: 0,
+                            logical_bytes: 0,
+                        });
+                        continue;
+                    }
+                    // For abandoned Active sessions, session_close still checks env/.ulvo_lease.json and refuses if live leases exist.
                 }
                 let owner_live = ulvo_adapters::check_process_liveness(
                     sess.owner_pid,

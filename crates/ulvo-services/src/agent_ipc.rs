@@ -735,25 +735,18 @@ impl AgentIpcServer {
                     Err(e) => Self::err_resp("session_close_failed", e),
                 }
             }
-            AgentAction::JobSubmit { project_path, command, mode, timeout_secs: _, session_id } => {
+            AgentAction::JobSubmit { project_path, command, mode, timeout_secs, session_id } => {
                 if command.is_empty() {
                     return Self::err_resp("invalid_params", "command cannot be empty");
                 }
                 let job_id = format!("job_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis());
-                let exec_mode = match mode.as_deref() {
-                    Some("runtime_only") => ulvo_core::ExecutionMode::RuntimeOnly,
-                    Some("dependency_dependent") => ulvo_core::ExecutionMode::DependencyDependent,
-                    Some("build") => ulvo_core::ExecutionMode::Build,
-                    Some("interactive_session") => ulvo_core::ExecutionMode::InteractiveSession,
-                    Some("persistent_app") => ulvo_core::ExecutionMode::PersistentApp,
-                    _ => ulvo_core::ExecutionMode::Auto,
-                };
+                let mode_str = mode.unwrap_or_else(|| "auto".into());
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 let entry = AgentJobRecord {
                     job_id: job_id.clone(),
                     project_path: project_path.clone(),
                     command: command.clone(),
-                    mode: mode.unwrap_or_else(|| "auto".into()),
+                    mode: mode_str.clone(),
                     status: "running".into(),
                     exit_code: None,
                     output: String::new(),
@@ -764,45 +757,129 @@ impl AgentIpcServer {
                     cancel_flag: cancel_flag.clone(),
                 };
                 if let Ok(mut map) = self.jobs.lock() {
+                    // Enforce bounded completed-job retention (max 100 completed entries)
+                    let mut completed: Vec<(String, u64)> = map.values()
+                        .filter(|r| r.status != "running")
+                        .map(|r| (r.job_id.clone(), r.finished_unix.unwrap_or(0)))
+                        .collect();
+                    if completed.len() >= 100 {
+                        completed.sort_by_key(|x| x.1);
+                        for (old_id, _) in completed.into_iter().take(map.len().saturating_sub(99)) {
+                            map.remove(&old_id);
+                        }
+                    }
                     map.insert(job_id.clone(), entry);
                 }
                 let jobs_arc = self.jobs.clone();
                 let vr = self.vault_root.clone();
                 let jid = job_id.clone();
+                let ulvo_cli_exe = std::env::current_exe().ok()
+                    .and_then(|p| p.parent().map(|d| d.join("ulvo.exe")))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("ulvo.exe"));
+                let timeout = Duration::from_secs(timeout_secs.unwrap_or(300));
                 std::thread::spawn(move || {
-                    let res = ProjectOrchestrator::new(vr).and_then(|o| {
-                        if cancel_flag.load(Ordering::SeqCst) {
-                            return Err("cancelled_before_start".into());
+                    use std::process::{Command, Stdio};
+                    let mut cmd = Command::new(&ulvo_cli_exe);
+                    cmd.arg("--vault-root").arg(&vr).arg("--json").arg("run")
+                        .arg("--mode").arg(mode_str.replace('_', "-"))
+                        .arg("--execution-id").arg(&jid);
+                    if let Some(ref sid) = session_id {
+                        cmd.arg("--session").arg(sid);
+                    }
+                    cmd.arg(&project_path).arg("--");
+                    for a in &command { cmd.arg(a); }
+                    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+                    let mut final_status = "failed".to_string();
+                    let mut final_rc: Option<i32> = None;
+                    let mut final_out = String::new();
+                    let mut final_err: Option<String> = None;
+                    let mut final_receipt: Option<serde_json::Value> = None;
+
+                    match ulvo_adapters::JobSupervisor::new().and_then(|job| {
+                        let mut child = cmd.spawn().map_err(|e| format!("spawn job failed: {e}"))?;
+                        if let Err(e) = job.assign_process(&child) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(format!("assign job supervisor failed: {e}"));
                         }
-                        o.run_structured_with_mode(
-                            Path::new(&project_path),
-                            &command,
-                            false,
-                            session_id.as_deref(),
-                            None,
-                            Some(&jid),
-                            exec_mode,
-                        )
-                    });
+                        let out_p = child.stdout.take();
+                        let err_p = child.stderr.take();
+                        let t_out = std::thread::spawn(move || {
+                            let mut b = Vec::new();
+                            if let Some(mut r) = out_p { let _ = r.take(262_144).read_to_end(&mut b); }
+                            String::from_utf8_lossy(&b).into_owned()
+                        });
+                        let t_err = std::thread::spawn(move || {
+                            let mut b = Vec::new();
+                            if let Some(mut r) = err_p { let _ = r.take(65_536).read_to_end(&mut b); }
+                            String::from_utf8_lossy(&b).into_owned()
+                        });
+                        let start = Instant::now();
+                        let mut job_opt = Some(job);
+                        let mut cancelled = false;
+                        let mut timed_out = false;
+                        let exit_st = loop {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                cancelled = true;
+                                drop(job_opt.take());
+                                let _ = child.kill();
+                                break child.wait().ok();
+                            }
+                            match child.try_wait() {
+                                Ok(Some(st)) => break Some(st),
+                                Ok(None) => {
+                                    if start.elapsed() >= timeout {
+                                        timed_out = true;
+                                        drop(job_opt.take());
+                                        let _ = child.kill();
+                                        break child.wait().ok();
+                                    }
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        drop(job_opt.take());
+                        let s_out = t_out.join().unwrap_or_default();
+                        let s_err = t_err.join().unwrap_or_default();
+                        Ok((cancelled, timed_out, exit_st.and_then(|s| s.code()), s_out, s_err))
+                    }) {
+                        Ok((cancelled, timed_out, rc, s_out, s_err)) => {
+                            final_rc = rc;
+                            final_out = if s_err.is_empty() { s_out.clone() } else { format!("{s_out}
+[stderr]
+{s_err}") };
+                            if let Some(idx) = s_out.rfind('{') {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s_out[idx..]) {
+                                    final_receipt = Some(v);
+                                }
+                            }
+                            if cancelled {
+                                final_status = "cancelled".into();
+                            } else if timed_out {
+                                final_status = "timed_out".into();
+                            } else if rc == Some(0) {
+                                final_status = "completed".into();
+                            } else {
+                                final_status = "failed".into();
+                            }
+                        }
+                        Err(e) => {
+                            final_err = Some(e);
+                        }
+                    }
+
                     let fin = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
                     if let Ok(mut map) = jobs_arc.lock() {
                         if let Some(rec) = map.get_mut(&jid) {
                             rec.finished_unix = Some(fin);
-                            if rec.cancel_flag.load(Ordering::SeqCst) {
-                                rec.status = "cancelled".into();
-                            } else {
-                                match res {
-                                    Ok(r) => {
-                                        rec.status = if r.exit_code == 0 { "completed" } else { "failed" }.into();
-                                        rec.exit_code = Some(r.exit_code);
-                                        rec.receipt = Some(serde_json::to_value(&r).unwrap_or_default());
-                                    }
-                                    Err(e) => {
-                                        rec.status = "failed".into();
-                                        rec.error = Some(e);
-                                    }
-                                }
-                            }
+                            rec.status = final_status;
+                            rec.exit_code = final_rc;
+                            rec.output = final_out;
+                            rec.receipt = final_receipt;
+                            rec.error = final_err;
                         }
                     }
                 });
@@ -839,10 +916,6 @@ impl AgentIpcServer {
                     return Self::err_resp("not_found", format!("Job '{job_id}' not found"));
                 };
                 rec.cancel_flag.store(true, Ordering::SeqCst);
-                if rec.status == "running" {
-                    rec.status = "cancelled".into();
-                    rec.finished_unix = Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
-                }
                 Self::ok_resp("Job cancellation requested", Some(serde_json::json!({ "job_id": rec.job_id, "status": rec.status })))
             }
             AgentAction::CheckUpdates => {

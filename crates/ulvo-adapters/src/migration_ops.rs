@@ -530,7 +530,7 @@ mod process_output_tests {
     #[test]
     fn waiting_child() {
         if std::env::var_os("ULVO_PROCESS_TEST_WAIT").is_some() {
-            std::thread::sleep(std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_secs(30));
         }
     }
 

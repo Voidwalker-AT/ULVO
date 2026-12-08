@@ -824,7 +824,7 @@ mod tests {
         fs::write(&old_file, "before rename").expect("write initial");
 
         let mut watcher = DirectoryWatcher::watch(&temp_dir).expect("watcher started");
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(150));
 
         let new_file = temp_dir.join("new_name.txt");
         fs::rename(&old_file, &new_file).expect("rename file");

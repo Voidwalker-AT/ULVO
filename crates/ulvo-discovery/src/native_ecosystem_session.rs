@@ -514,27 +514,26 @@ pub fn run_native_ephemeral_session_with_mode(
         return Err("command_args cannot be empty".to_string());
     }
     let total_start = Instant::now();
-    let resolved = resolve_native_runtime(kind)?;
-    let spec_hash = compute_native_spec_hash(project_root, kind)?;
-    let sid = generate_unique_native_session_id(&spec_hash);
-    let instance_id = format!("inst_{sid}");
     let canon_proj = project_root.canonicalize().unwrap_or_else(|_| project_root.to_path_buf());
-
-    // Fast path: RuntimeOnly execution avoids copying project tree and avoids npm ci / nuget materialization.
     let runtime_only = matches!(mode, ExecutionMode::RuntimeOnly)
         || (matches!(mode, ExecutionMode::Auto) && is_runtime_only_command(kind, command_args));
+
     if runtime_only {
         let first_arg = command_args[0].as_str();
         let exe_to_run: PathBuf = match (kind, first_arg) {
-            (NativeEcosystemKind::NodeTypeScript, "node") => resolved.executable.clone(),
-            (NativeEcosystemKind::NodeTypeScript, "npm") => resolved
-                .package_manager
-                .as_ref()
-                .map(|(p, _)| p.clone())
-                .unwrap_or_else(|| PathBuf::from(first_arg)),
-            (NativeEcosystemKind::DotNetCSharp, "dotnet") => resolved.executable.clone(),
-            _ => PathBuf::from(first_arg),
+            (NativeEcosystemKind::NodeTypeScript, "node") => find_in_path("node")
+                .ok_or_else(|| "canonical node executable not found on PATH".to_string())?,
+            (NativeEcosystemKind::NodeTypeScript, "npm") => find_in_path("npm")
+                .ok_or_else(|| "canonical npm executable not found on PATH".to_string())?,
+            (NativeEcosystemKind::DotNetCSharp, "dotnet") => find_in_path("dotnet")
+                .ok_or_else(|| "canonical dotnet SDK executable not found on PATH".to_string())?,
+            _ => find_in_path(first_arg).unwrap_or_else(|| PathBuf::from(first_arg)),
         };
+        let spec_hash = ulvo_adapters::sha256_hex(
+            format!("rtonly:{}:{}", kind.label(), exe_to_run.display()).as_bytes(),
+        );
+        let sid = generate_unique_native_session_id(&spec_hash);
+        let instance_id = format!("inst_{sid}");
         let mut cmd = Command::new(&exe_to_run);
         cmd.args(&command_args[1..])
             .current_dir(strip_win_unc(&canon_proj))
@@ -553,14 +552,9 @@ pub fn run_native_ephemeral_session_with_mode(
             project_id: canon_proj.to_string_lossy().into_owned(),
             spec_hash: spec_hash.clone(),
             portable_spec_hash: spec_hash,
-            resolved_resources: vec![format!(
-                "runtime:{}:{}@{}",
-                kind.label(),
-                resolved.executable.display(),
-                resolved.version
-            )],
+            resolved_resources: vec![format!("runtime:{}:{}", kind.label(), exe_to_run.display())],
             materialized_path: strip_win_unc(&canon_proj).to_string_lossy().into_owned(),
-            runtime_executable: resolved.executable.to_string_lossy().into_owned(),
+            runtime_executable: exe_to_run.to_string_lossy().into_owned(),
             native_exit_code: exit_code,
             duration_ms: total_start.elapsed().as_millis() as u64,
             materialization_ms: 0,
@@ -575,6 +569,11 @@ pub fn run_native_ephemeral_session_with_mode(
         };
         return Ok((receipt, stdout, stderr));
     }
+
+    let resolved = resolve_native_runtime(kind)?;
+    let spec_hash = compute_native_spec_hash(project_root, kind)?;
+    let sid = generate_unique_native_session_id(&spec_hash);
+    let instance_id = format!("inst_{sid}");
 
     // Pre-materialization storage guard on vault volume
     let (est_bytes, _) = estimate_native_materialization_bytes(project_root, kind);
