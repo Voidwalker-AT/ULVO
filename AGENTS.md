@@ -35,3 +35,18 @@ Future AI agents should prefer the native **ULVO Agent (Protocol 2)** and **UTAV
   2. `execute_verification` against profiles such as `systems.runtime_orchestrator`, `orchestrator.dynamic_sessions`, and `orchestrator.autonomous_governance`.
   3. Inspect persisted results via `get_run`, `get_failures`, and `get_evidence(qualification_run_id, "list")` / `get_evidence(qualification_run_id, <artifact_id>)`.
   4. Validate release claims via `verify_claim` (`claim_verdict == "supported"`).
+
+## 3. Verified Protocol 2 Wire Example & Port Selection
+- **Connection Discovery**: Read `agent.instance.json` (contains `port`, `instance_id`, `pid`, `vault_root`, `protocol`) and `agent.token` inside the active vault directory.
+- **Custom Port on Windows**: If the default port `48590` falls inside a Windows Hyper-V/WinNAT excluded range (`os error 10013`), start the agent with an explicit port:
+  `ulvo-agent run --port 59721 --vault <VAULT_ROOT>`
+- **Example Machine-Readable Request (`capabilities`)**:
+  ```json
+  {"protocol_version": 2, "request_id": "req-cap-1", "auth_token": "<token>", "action": {"action": "capabilities"}}
+  ```
+- **Operation Safety Classes**:
+  - *Read-only*: `capabilities`, `ping`, `status`, `inspect_project`, `session_list`, `job_status`, `check_updates`.
+  - *Execution*: `session_start`, `session_exec`, `job_submit`, `job_cancel`.
+  - *Maintenance*: `reconcile_leases`, `enforce_cache_budget`, `maintenance_run`, `session_close`, `shutdown`.
+  - *Destructive (requires explicit authorization)*: canonical cache eviction or persistent project data removal (disabled by default).
+- **Process Hygiene**: Launch background agents with `CREATE_NO_WINDOW` on Windows, reuse a single scoped session per task, and call `ulvo-agent --vault <VAULT_ROOT> stop` (or send `shutdown`) before finishing.

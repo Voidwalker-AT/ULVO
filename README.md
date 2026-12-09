@@ -113,3 +113,10 @@ MIT does not replace those terms. See [third-party notices](legal/THIRD-PARTY-NO
 the [dependency inventory](legal/DEPENDENCIES.json) and the redistribution review.
 MPL source archives are included with the distribution. This evidence review is
 not a legal opinion or a claim of complete license clearance.
+
+## Documentation Index
+- **Installation & Upgrade**: [docs/INSTALLATION.md](docs/INSTALLATION.md)
+- **CLI Reference**: [docs/CLI.md](docs/CLI.md)
+- **Troubleshooting**: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+- **Agent Protocol & Lifecycle**: [AGENTS.md](AGENTS.md) and [docs/AGENT_LIFECYCLE.md](docs/AGENT_LIFECYCLE.md)
+- **Stable CLI Release (`v1.2.0`)**: [docs/RELEASE_NOTES_v1.2.0.md](docs/RELEASE_NOTES_v1.2.0.md) | [GitHub Releases](https://github.com/Voidwalker-AT/ULVO/releases/tag/v1.2.0)
