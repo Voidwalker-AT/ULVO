@@ -7,6 +7,16 @@ use tauri::State;
 
 const MAX_OUTPUT_BYTES: usize = 65_536;
 
+#[cfg(target_os = "windows")]
+fn configure_no_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_no_console(_cmd: &mut Command) {}
+
 #[derive(Default)]
 pub struct ModernOpsState {
     pub active_child_pid: Arc<Mutex<Option<u32>>>,
@@ -82,6 +92,7 @@ pub async fn run_ulvo_command(
     tauri::async_runtime::spawn_blocking(move || {
         let start = Instant::now();
         let mut cmd = Command::new(&bin);
+        configure_no_console(&mut cmd);
         cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(ref pdir) = project_dir {
             if !pdir.trim().is_empty() {
@@ -125,7 +136,11 @@ pub fn cancel_ulvo_command(ops: State<'_, ModernOpsState>) -> Result<bool, Strin
     let mut guard = ops.active_child_pid.lock().map_err(|e| e.to_string())?;
     if let Some(pid) = guard.take() {
         #[cfg(target_os = "windows")]
-        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+        {
+            let mut kcmd = Command::new("taskkill");
+            configure_no_console(&mut kcmd);
+            let _ = kcmd.args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+        }
         #[cfg(not(target_os = "windows"))]
         let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
         return Ok(true);
@@ -137,7 +152,9 @@ pub fn cancel_ulvo_command(ops: State<'_, ModernOpsState>) -> Result<bool, Strin
 pub async fn list_ulvo_sessions() -> Result<SessionListDto, String> {
     let bin = resolve_ulvo_binary();
     tauri::async_runtime::spawn_blocking(move || {
-        let out = Command::new(&bin).args(["--json", "session", "ls"]).output();
+        let mut cmd = Command::new(&bin);
+        configure_no_console(&mut cmd);
+        let out = cmd.args(["--json", "session", "ls"]).output();
         match out {
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stdout);
@@ -172,7 +189,9 @@ pub async fn close_ulvo_session(session_id: String) -> Result<ExecutionReceiptDt
     tauri::async_runtime::spawn_blocking(move || {
         let start = Instant::now();
         let args = vec!["--json".into(), "session".into(), "close".into(), session_id];
-        let out = Command::new(&bin).args(&args).output().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&bin);
+        configure_no_console(&mut cmd);
+        let out = cmd.args(&args).output().map_err(|e| e.to_string())?;
         let (stdout, t1) = bound_utf8(&out.stdout);
         let (stderr, t2) = bound_utf8(&out.stderr);
         let code = out.status.code().unwrap_or(-1);
