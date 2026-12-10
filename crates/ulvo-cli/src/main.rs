@@ -2153,7 +2153,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                             Ok(0)
                         }
                         Msys2Commands::Verify => {
-                            let scratch_dir = vault_path.join("scratch");
+                            let scratch_dir = vault_path.join("scratch").join("sessions");
                             let c_res = ulvo_adapters::verify_native_c_compilation(&vault_path, &scratch_dir)?;
                             let cpp_res = ulvo_adapters::verify_native_cpp_compilation(&vault_path, &scratch_dir)?;
                             if cli.json {
@@ -2475,8 +2475,7 @@ fn run_doctor(cli_json: bool, deep: bool) -> Result<i32, String> {
 
     // 2. Execution Gateway
     let gateway_exe_1 = std::env::current_exe().unwrap_or_default();
-    let gateway_exe_2 = clean_vault.join("bin").join("ulvo.exe");
-    let gateway_ok = gateway_exe_1.is_file() || gateway_exe_2.is_file();
+    let gateway_ok = gateway_exe_1.is_file();
 
     // 3. GPU Hardware & Driver Telemetry
     let gpu_opt = ulvo_discovery::ProjectOrchestrator::detect_host_gpu();
@@ -2770,8 +2769,7 @@ fn run_toolchain_verify(tool_name: Option<String>, cli_json: bool) -> Result<i32
     let resolver = ulvo_adapters::GatewayResolver::new(&registry).with_vault_root(vault_path.clone());
 
     let target = tool_name.as_deref().unwrap_or("all").to_lowercase();
-    let scratch_dir = vault_path.join("scratch");
-    let _ = std::fs::create_dir_all(&scratch_dir);
+    let scratch_dir = vault_path.join("scratch").join("sessions");
 
     let mut checks = Vec::new();
 

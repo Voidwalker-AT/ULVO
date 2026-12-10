@@ -49,9 +49,13 @@ fn resolve_ulvo_binary() -> PathBuf {
             }
         }
     }
-    let default_bin = PathBuf::from(r"E:\Workspace\Active\ULVO\bin\ulvo.exe");
-    if default_bin.is_file() {
-        return default_bin;
+    if let Ok(resolved) = ulvo_adapters::resolve_paths(None, None) {
+        if let Some(root_parent) = resolved.vault_root.parent() {
+            let candidate = root_parent.join("bin").join("ulvo.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
     }
     PathBuf::from("ulvo")
 }

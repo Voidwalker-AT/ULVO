@@ -361,6 +361,34 @@ pub fn build_msys2_process_env(
     Ok(env)
 }
 
+/// RAII guard that creates a uniquely owned disposable probe directory and
+/// unconditionally removes it on Drop (both success and failure paths).
+struct ProbeDirGuard {
+    dir: PathBuf,
+}
+
+impl ProbeDirGuard {
+    fn new(base_dir: &Path, prefix: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base_dir.join(format!("{}-{}-{}", prefix, std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(Self { dir })
+    }
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for ProbeDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Verifies native C compilation using the vault-managed MSYS2 GCC compiler.
 pub fn verify_native_c_compilation(vault_root: &Path, scratch_dir: &Path) -> Result<String, String> {
     let msys2_root = vault_root.join("toolchains").join("msys2");
@@ -369,9 +397,9 @@ pub fn verify_native_c_compilation(vault_root: &Path, scratch_dir: &Path) -> Res
         return Err(format!("gcc.exe not found in managed MSYS2 at '{}'", gcc_exe.display()));
     }
 
-    std::fs::create_dir_all(scratch_dir).map_err(|e| e.to_string())?;
-    let src_file = ulvo_core::strip_unc_prefix(&scratch_dir.join("test_ulvo_c.c"));
-    let out_exe = ulvo_core::strip_unc_prefix(&scratch_dir.join("test_ulvo_c.exe"));
+    let probe_guard = ProbeDirGuard::new(scratch_dir, "ulvo-c-probe")?;
+    let src_file = ulvo_core::strip_unc_prefix(&probe_guard.path().join("test_ulvo_c.c"));
+    let out_exe = ulvo_core::strip_unc_prefix(&probe_guard.path().join("test_ulvo_c.exe"));
 
     let c_source = r#"#include <stdio.h>
 int main(void) {
@@ -431,9 +459,9 @@ pub fn verify_native_cpp_compilation(vault_root: &Path, scratch_dir: &Path) -> R
         return Err(format!("g++.exe not found in managed MSYS2 at '{}'", gpp_exe.display()));
     }
 
-    std::fs::create_dir_all(scratch_dir).map_err(|e| e.to_string())?;
-    let src_file = ulvo_core::strip_unc_prefix(&scratch_dir.join("test_ulvo_cpp.cpp"));
-    let out_exe = ulvo_core::strip_unc_prefix(&scratch_dir.join("test_ulvo_cpp.exe"));
+    let probe_guard = ProbeDirGuard::new(scratch_dir, "ulvo-cpp-probe")?;
+    let src_file = ulvo_core::strip_unc_prefix(&probe_guard.path().join("test_ulvo_cpp.cpp"));
+    let out_exe = ulvo_core::strip_unc_prefix(&probe_guard.path().join("test_ulvo_cpp.exe"));
 
     let cpp_source = r#"#include <iostream>
 #include <vector>
@@ -517,5 +545,24 @@ mod tests {
         assert!(resources.is_empty());
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+}
+
+#[cfg(test)]
+mod probe_guard_tests {
+    use super::*;
+
+    #[test]
+    fn probe_dir_guard_cleans_up_on_drop() {
+        let base = std::env::temp_dir().join(format!("ulvo-probe-test-{}", std::process::id()));
+        let created_path = {
+            let guard = ProbeDirGuard::new(&base, "unit").expect("create probe dir");
+            let f = guard.path().join("test_ulvo_c.c");
+            std::fs::write(&f, "int main(void){return 0;}").expect("write file");
+            assert!(f.is_file());
+            guard.path().to_path_buf()
+        };
+        assert!(!created_path.exists(), "probe dir must be removed on Drop");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

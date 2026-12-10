@@ -68,8 +68,10 @@ function App() {
   const [selectedPlan, setSelectedPlan] = useState<ProvisioningPlan | null>(null);
   const [isProvisioning, setIsProvisioning] = useState(false);
   const [provisionProgress, setProvisionProgress] = useState<string>("");
+  const [doctorOutput, setDoctorOutput] = useState<string>("");
+  const [gcPreviewOutput, setGcPreviewOutput] = useState<string>("");
   const [activityLog, setActivityLog] = useState<string[]>([
-    "[SYSTEM] ULVO Control Center v1.2.0 initialized.",
+    "[SYSTEM] ULVO Control Center v1.4.0 initialized.",
     "[GATEWAY] Vault configuration is resolved locally. Persistent operation details are available below.",
   ]);
 
@@ -395,7 +397,7 @@ function App() {
           </svg>
           <div className="brand-title">
             ULVO CONTROL CENTER
-            <span className="version-badge">v1.2.0</span>
+            <span className="version-badge">v1.4.0</span>
           </div>
         </div>
 
@@ -959,7 +961,29 @@ function App() {
                   <button className="btn" onClick={handleRecoverStaging}>
                     Purge Staging Crash Leftovers
                   </button>
+                  <button
+                    className="btn"
+                    onClick={async () => {
+                      try {
+                        const res = await invoke<{ stdout: string; stderr: string; exit_code: number }>("run_ulvo_command", {
+                          args: ["--json", "gc", "--dry-run"],
+                          projectDir: null,
+                        });
+                        setGcPreviewOutput(res.stdout || res.stderr || `Exit ${res.exit_code}`);
+                        addLog("Ran previewed reclamation dry-run (ulvo gc --dry-run).");
+                      } catch (e) {
+                        setGcPreviewOutput(`Preview error: ${e}`);
+                      }
+                    }}
+                  >
+                    Preview Reclamation (Dry Run)
+                  </button>
                 </div>
+                {gcPreviewOutput && (
+                  <pre className="eng-terminal" style={{ marginTop: "10px", maxHeight: "220px", overflowY: "auto" }}>
+                    {gcPreviewOutput}
+                  </pre>
+                )}
               </div>
             </div>
           )}
@@ -1015,11 +1039,46 @@ function App() {
           {activeTab === "activity" && (
             <div>
               <div className="card-header">
-                <div className="card-title">Audit Trail & Transaction Journal</div>
-                <button className="btn" onClick={() => setActivityLog([])}>
-                  Clear View
-                </button>
+                <div className="card-title">Diagnostics, Audit Trail & Transaction Journal</div>
+                <div style={{ display: "flex", gap: "8px" }}>
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      try {
+                        const res = await invoke<{ stdout: string; stderr: string; exit_code: number }>("run_ulvo_command", {
+                          args: ["--json", "doctor"],
+                          projectDir: null,
+                        });
+                        setDoctorOutput(res.stdout || res.stderr || `Exit ${res.exit_code}`);
+                        addLog("Executed live ULVO doctor diagnostics.");
+                      } catch (e) {
+                        setDoctorOutput(`Doctor error: ${e}`);
+                      }
+                    }}
+                  >
+                    Run Doctor Diagnostics
+                  </button>
+                  {doctorOutput && (
+                    <button
+                      className="btn"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(doctorOutput).catch(() => {});
+                        addLog("Copied diagnostics JSON to clipboard.");
+                      }}
+                    >
+                      Copy Diagnostics
+                    </button>
+                  )}
+                  <button className="btn" onClick={() => setActivityLog([])}>
+                    Clear View
+                  </button>
+                </div>
               </div>
+              {doctorOutput && (
+                <pre className="eng-terminal" style={{ marginBottom: "12px", maxHeight: "240px", overflowY: "auto" }}>
+                  {doctorOutput}
+                </pre>
+              )}
               <div
                 style={{
                   backgroundColor: "var(--color-bg-surface)",

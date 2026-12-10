@@ -91,9 +91,11 @@ pub fn find_uv_cache_dir() -> Option<PathBuf> {
             return Some(vault_cache);
         }
     }
-    let canonical_vault_cache = PathBuf::from(r"E:\Workspace\Active\ULVO\vault\packages\python\uv-cache");
-    if canonical_vault_cache.is_dir() {
-        return Some(canonical_vault_cache);
+    if let Ok(resolved) = crate::resolve_paths(None, None) {
+        let resolved_cache = resolved.vault_root.join("packages").join("python").join("uv-cache");
+        if resolved_cache.is_dir() {
+            return Some(resolved_cache);
+        }
     }
     // 3. User profile scoop persist directory fallback
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
