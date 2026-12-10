@@ -30,7 +30,14 @@ enum AgentCommands {
 fn main() {
     let cli = Cli::parse();
     let vault = match ulvo_adapters::resolve_paths(cli.vault.as_deref(), None) {
-        Ok(paths) => { ulvo_services::install_crash_handler(paths.config_root.clone(), "agent"); paths.vault_root },
+        Ok(paths) => {
+            std::env::set_var("ULVO_VAULT_ROOT", &paths.vault_root);
+            std::env::set_var("ULVO_CONFIG_ROOT", &paths.config_root);
+            std::env::remove_var("ULVO_VAULT");
+            std::env::remove_var("ULVO_VAULT_PATH");
+            ulvo_services::install_crash_handler(paths.config_root.clone(), "agent");
+            paths.vault_root
+        },
         Err(e) => { eprintln!("Configuration error: {e}"); std::process::exit(2); }
     };
     let _services = UlvoServices::new(&vault);

@@ -35,7 +35,7 @@ pub struct GatewayResolver<'a> {
 impl<'a> GatewayResolver<'a> {
     pub fn new(registry: &'a MemoryVaultRegistry) -> Self {
         let system_path = std::env::var("PATH").unwrap_or_default();
-        let vault_root = std::env::var("ULVO_VAULT_ROOT").ok().map(PathBuf::from).or_else(|| {
+        let vault_root = crate::resolve_paths(None, None).ok().map(|p| p.vault_root).or_else(|| {
             registry.list().iter().find_map(|r| {
                 if r.ownership == ulvo_core::Ownership::Managed {
                     if let Some(ref p) = r.installation_path {

@@ -636,6 +636,8 @@ fn run(cli: Cli) -> Result<i32, String> {
     // Startup-only process configuration, never User/Machine environment state.
     std::env::set_var("ULVO_VAULT_ROOT", &paths.vault_root);
     std::env::set_var("ULVO_CONFIG_ROOT", &paths.config_root);
+    std::env::remove_var("ULVO_VAULT");
+    std::env::remove_var("ULVO_VAULT_PATH");
     let command = match cli.command.unwrap_or(Commands::Status) {
         Commands::Info { project_path } => Commands::Inspect {
             project_path: daily::project_path(&paths.vault_root, project_path.as_deref())?,

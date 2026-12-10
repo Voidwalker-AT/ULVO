@@ -13,10 +13,9 @@ use crate::{
 };
 
 pub fn find_uv_executable() -> Option<PathBuf> {
-    // 0. Check ULVO_VAULT environment variable
-    if let Ok(v) = std::env::var("ULVO_VAULT") {
-        let vault_dir = PathBuf::from(v);
-        let candidate = vault_dir.join("bin").join("uv.exe");
+    // 0. Check authoritative resolved ULVO vault
+    if let Ok(resolved) = crate::resolve_paths(None, None) {
+        let candidate = resolved.vault_root.join("bin").join("uv.exe");
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -85,12 +84,6 @@ pub fn find_uv_cache_dir() -> Option<PathBuf> {
         }
     }
     // 2. Authoritative ULVO vault package cache directory
-    if let Ok(vault_env) = std::env::var("ULVO_VAULT_ROOT") {
-        let vault_cache = PathBuf::from(vault_env).join("packages").join("python").join("uv-cache");
-        if vault_cache.is_dir() {
-            return Some(vault_cache);
-        }
-    }
     if let Ok(resolved) = crate::resolve_paths(None, None) {
         let resolved_cache = resolved.vault_root.join("packages").join("python").join("uv-cache");
         if resolved_cache.is_dir() {
