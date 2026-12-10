@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "ulvo-desktop"
 version = "1.4.0"
 description = "ULVO Control Center"
@@ -22,6 +22,6 @@ ulvo-adapters = { workspace = true }
 ulvo-discovery = { workspace = true }
 ulvo-services = { workspace = true }
 
-
-
-
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
