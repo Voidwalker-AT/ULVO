@@ -1,115 +1,64 @@
-# ULVO v1.2.0-beta.1
+# ULVO v1.3.0 — Canonical Resource-Centric Execution Architecture
 
-Contributor navigation: [maintained tests and development](CONTRIBUTING.md) and
-[historical artifact catalog](docs/HISTORICAL_ARTIFACTS.md).
+Contributor navigation: [maintained tests and development](CONTRIBUTING.md), [canonical architecture guide](docs/ULVO_V1_3_0_CANONICAL_ARCHITECTURE_GUIDE.md), and [agent-first workflow guide](AGENTS.md).
 
-**Windows 11 x64 Early Access · GitHub Pre-release candidate**
+**Windows 11 x64 Stable Release (`ulvo.exe` + `ulvo-agent.exe`)**
 
-ULVO coordinates development runtimes, toolchains, native package managers and
-project environments through a shared local vault. Projects retain their source,
-native manifests and lockfiles; a thin `.ulvo/manifest.toml` connector records their
-relationship to ULVO. The aim is to reuse resources while preserving project
-isolation and existing working environments.
+ULVO (Universal Language & Virtual Environment Orchestrator) permanently stores **unique compatible canonical resources**—language runtimes, compilers/toolchains, canonical package artifacts, resource indexes, and project registry metadata—rather than permanent project-specific dependency environments. Individual projects retain full ownership of their source code, native manifests, lockfiles, persistent application data, and thin `.ulvo/manifest.toml` connector specifications.
 
-This is an early beta with host-qualified portable binaries. Independent clean
-Windows acceptance remains outstanding. Windows 10, Linux, macOS, universal
-clean-machine compatibility and every package-manager workflow are not qualified
-by this release. The root installer is **experimental**.
+## Resource-Centric Architecture & Zero Permanent Environments
 
-## Start with the portable package
+- **ULVO permanently owns**: Unique runtime distributions (`vault/runtimes`), compilers and toolchains (`vault/toolchains`), canonical package artifacts (`vault/packages`), resource indexes/metadata (`vault/registry`), and bounded operational receipts (`vault/receipts`).
+- **Projects permanently own**: Source code, `.ulvo/manifest.toml`, native dependency declarations (`pyproject.toml`, `requirements.txt`, `package.json`, etc.), lockfiles, and persistent application data.
+- **Temporary execution sessions**: Whenever a command runs via `ulvo run`, `ulvo session`, or `ulvo-agent`, ULVO materializes an isolated temporary execution environment under `vault/scratch/sessions/<session_id>/env` with atomic ownership metadata (`.ulvo_session_ownership.json`) and automatically reclaims it on completion, failure, timeout, or cancellation.
+- **Legacy environment retirement & deprecated `--keep-env`**: Permanent project-specific environments under `vault/environments/python` are retired. Legacy `--keep-env` flags and `policy = "persistent"` manifests are normalized to temporary scratch sessions and never create permanent project environments.
 
-1. Extract the entire ZIP into a writable directory. Keep its files together.
-2. Run `bin\ulvo.exe --version`, then `bin\ulvo.exe setup status`.
-3. Open `ULVO Control Center.bat` or `bin\ulvo-desktop.exe` for the desktop wizard.
+## Quick Start, Installation & Migration
 
-The GUI requires **Microsoft Edge WebView2 Evergreen Runtime** already installed.
-The supplied x64 `WebView2Loader.dll` locates that runtime; it does not contain or
-install it. Obtain the runtime from [Microsoft](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
-CLI setup and diagnostics do not require WebView2, Python, Node, Rust, an agent,
-a GPU or a development server. Bootstrap does not download prerequisites.
+1. Place matched `ulvo.exe` and `ulvo-agent.exe` from the `v1.3.0` release in your target `bin/` directory and verify SHA-256 hashes against `SHA256SUMS.txt`.
+2. Confirm binary identity:
+   ```powershell
+   ulvo --version         # ulvo 1.3.0
+   ulvo-agent --version   # ulvo-agent 1.3.0
+   ulvo doctor --deep --json
+   ```
+3. Migrate or initialize a project connector (`.ulvo/manifest.toml`):
+   ```powershell
+   ulvo migrate plan <project-path>
+   ulvo migrate apply <project-path>
+   ```
+4. Run commands in automatically reclaimed disposable environments:
+   ```powershell
+   ulvo run <project-path> -- python script.py
+   ulvo exec -- node -e "console.log(process.version)"
+   ```
+5. Reuse a scoped session across multiple commands, then close deterministically:
+   ```powershell
+   ulvo --json session start <project-path>
+   ulvo session exec <session-id> -- pytest
+   ulvo --json session close <session-id>
+   ```
 
-Use [installation instructions](docs/INSTALLATION.md),
-[CLI Guide](docs/CLI_GUIDE.md),
-[privacy and diagnostics](docs/PRIVACY.md), and
-[troubleshooting and recovery](docs/TROUBLESHOOTING.md).
-Review the [release notes](docs/BETA_RELEASE_NOTES.md),
-[verification matrix](docs/BETA_VERIFICATION.md), and
-[redistribution review](docs/BETA_REDISTRIBUTION_REVIEW.md) before distributing.
+For isolated vaults, pass `--vault-root <path>` / `--config-root <path>` or set `ULVO_VAULT_ROOT` / `ULVO_CONFIG_ROOT`.
 
-## First run and migration
+## Native Agent Interface (Protocol 2)
 
-The GUI and CLI share path resolution, setup planning, consent and metadata
-services. Setup reviews the vault location, optional bounded discovery, capacity,
-ecosystem preferences and migration limitations before apply. Discovery is opt-in
-and metadata-only. Selecting an ecosystem does not install its runtime.
+AI agents and automation tools should use `ulvo-agent.exe` (Protocol 2 authenticated local TCP IPC) rather than spawning repeated CLI processes:
+- Start an agent with `ulvo-agent run --port 0 --vault <vault-path>` (publishes `agent.port` and `agent.token`).
+- Supports `capabilities`, `ping`, `status`, `session_start`, `session_exec`, `session_list`, `session_close`, `job_submit`, `job_status`, `job_cancel`, `reconcile_leases`, `maintenance_run`, and `shutdown`.
+- Every completed execution emits an authoritative `ulvo.execution_receipt.v1` receipt with `cleanup_verdict` and `resolved_resources`. See [AGENTS.md](AGENTS.md) for the complete Protocol 2 workflow.
 
-```powershell
-.\bin\ulvo.exe --help
-.\bin\ulvo.exe setup --help
-.\bin\ulvo.exe doctor --deep --json
-```
+## Automatic Anti-Bloat Maintenance & Offline Reconstruction
 
-For an isolated installation, use absolute `--config-root` and `--vault-root`
-options, or process-local `ULVO_CONFIG_ROOT` and `ULVO_VAULT_ROOT`. Configuration
-precedence is described in the installation guide. Moving the portable application
-directory does not move an explicitly configured vault.
+- **Automatic cleanup**: Disposable sessions are reclaimed immediately after normal exit, non-zero exit, timeout, or cancellation. Dead-owner sessions are safely swept via `ulvo session prune` or automatic maintenance.
+- **Offline reconstruction**: Because canonical runtimes and packages are stored persistently in `vault/runtimes` and `vault/packages` (including GPU/CUDA wheels), projects—including PyTorch/CUDA workloads—reconstruct isolated execution environments completely offline (`UV_OFFLINE=1`) without re-downloading dependencies.
+- **Conservative canonical retention**: Automatic maintenance never evicts required canonical resources, active leased sessions, or unknown directories without verified ULVO ownership metadata.
 
-Migration review is a plan/apply operation. Eligible projects receive a connector;
-their legacy environments, source, native manifests and locks are retained.
-Unsupported or ML-sensitive projects can remain blocked. A connector receipt is
-not functional equivalence and does not authorize removing an old environment.
-Review real project execution, consumers, ABI/GPU compatibility and rollback
-before considering any retirement.
+## Security Boundaries & Troubleshooting
 
-## Runtime management and architecture
-
-The Rust workspace contains seven crates: `ulvo-core` (types and contracts),
-`ulvo-adapters` (storage and platform access), `ulvo-discovery` (local inventory),
-`ulvo-services` (orchestration and safety checks), `ulvo-cli`, `ulvo-agent`, and
-`ulvo-desktop`. The desktop uses Tauri with embedded React frontend assets and
-Windows WebView2. It starts without Vite or another development server.
-
-ULVO coordinates supported Python, Node, Rust, C/C++, Go, JVM and Ruby workflows
-using native ecosystem tools where available. Tool discovery, gateway execution,
-managed provisioning and dependency compatibility are different checks: the
-presence of a tool does not qualify every workflow. Preserve pinned versions and
-existing environments. The portable ZIP contains the ULVO applications and loader,
-not these language runtimes, package caches, GPU drivers or user environments.
-
-The background agent is optional and opt-in. The CLI and desktop can use local
-services without a running agent. Use `agent --help` before managing an agent;
-select the intended configuration/vault so an existing installation is preserved.
-
-## Diagnostics, recovery and limits
-
-Local structured events support listing, inspection and reviewed export.
-Credential-marker redaction is bounded and cannot identify every secret; inspect
-diagnostics before sharing. No automatic telemetry upload is implemented.
-Registry repair accepts a reviewed valid backup with stale-plan protection; it
-does not repair arbitrary project data or automatically reinstall runtimes.
-
-The installation scripts expose optional per-user PATH, shortcuts and registry
-integration. Their packaged root entrypoints remain experimental pending acceptance.
-Use the portable entrypoints for this beta. Keep backups and the previous package;
-never delete a vault to resolve an installation problem.
-
-Executables report application version **1.2.0**; the proposed public tag is
-**v1.2.0-beta.1**. The desktop was rebuilt for the narrowly scoped Adoption repair.
-CLI, agent and WebView2 loader bytes remain from Stage 4 source
-`d112aac3c13c54022ba54e78488de49e019147ff`. The build manifest records per-binary
-source provenance. Executables remain unsigned. Harmless compiler paths remain.
-
-Adoption always displays a disabled, loading, empty, results or error state.
-Discovery remains opt-in. Its explicit permission control persists separately
-from the approved setup plan and does not overwrite other preferences. Previously
-registered tools remain available through Installed. Late replies are ignored
-after navigation or permission changes; unavailable IPC offers an explicit retry.
-
-## License
-
-ULVO's own source is distributed under the standard [MIT License](LICENSE),
-Copyright (c) 2026 Voidwalker-AT. Third-party components retain their own terms;
-MIT does not replace those terms. See [third-party notices](legal/THIRD-PARTY-NOTICES.txt),
-the [dependency inventory](legal/DEPENDENCIES.json) and the redistribution review.
-MPL source archives are included with the distribution. This evidence review is
-not a legal opinion or a claim of complete license clearance.
+- **Fail-closed ownership & containment**: ULVO verifies canonical path containment, rejects symlinks/reparse points on reclamation targets, and refuses to delete directories lacking valid `.ulvo_session_ownership.json` ownership metadata (never age-only deletion of unknown directories).
+- **Canonical mutation isolation**: Mutations inside a disposable session's `site-packages` never corrupt canonical package stores.
+- **Troubleshooting**:
+  - Run `ulvo doctor --deep --json` to inspect vault health, runtimes, GPU, and storage.
+  - Run `ulvo --json session ls` and `ulvo --json session prune` to inspect or safely sweep dead-owner sessions.
+  - See [docs/ULVO_V1_3_0_CANONICAL_ARCHITECTURE_GUIDE.md](docs/ULVO_V1_3_0_CANONICAL_ARCHITECTURE_GUIDE.md) and [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for detailed recovery steps.

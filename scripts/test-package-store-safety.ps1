@@ -106,7 +106,7 @@ public class PackageStoreSafetyChecker {
 $vaultRoot = "E:\Workspace\Active\ULVO\vault"
 $sharedRoot = "$vaultRoot\packages\python\shared"
 $uvCacheRoot = "$vaultRoot\packages\python\uv-cache\archive-v0"
-$scratch = "$vaultRoot\scratch"
+$scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("ulvo_pkg_safety_" + [guid]::NewGuid().ToString("N"))
 if (-not (Test-Path $scratch)) { New-Item -ItemType Directory -Path $scratch -Force | Out-Null }
 $evidenceDir = "E:\Workspace\Active\ULVO\docs\evidence\stage3-4"
 if (-not (Test-Path $evidenceDir)) { New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null }
@@ -321,7 +321,7 @@ $safetyChecks += [PSCustomObject]@{
 # 8. Verify PyTorch CUDA Functionality After Hardening
 Write-Host "`n>>> 8. Verifying PyTorch CUDA Functionality Post-Hardening <<<" -ForegroundColor Yellow
 $ulvo = "E:\Workspace\Active\ULVO\bin\ulvo.exe"
-$cudaOut = & $ulvo run "E:\Workspace\Active\CrossModalLab" python "E:\Workspace\Active\ULVO\vault\scratch\test_cuda.py" 2>&1
+$cudaOut = & $ulvo run "E:\Workspace\Active\CrossModalLab" python "$scratch\test_cuda.py" 2>&1
 $cudaPass = ($LASTEXITCODE -eq 0) -and ($cudaOut -match "CUDA Matmul Verified")
 Write-Host "  CrossModalLab Execution: $(if ($cudaPass) { 'PASS' } else { 'FAIL' })" -ForegroundColor $(if ($cudaPass) { 'Green' } else { 'Red' })
 Write-Host "  Output: $($cudaOut | Out-String)"
@@ -353,3 +353,5 @@ if ($finalReport.overall_status -ne "PASS") {
 } else {
     exit 0
 }
+
+if (Test-Path $scratch) { Remove-Item -Recurse -Force $scratch -ErrorAction SilentlyContinue }

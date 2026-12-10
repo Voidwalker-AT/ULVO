@@ -39,7 +39,7 @@ HWND_BROADCAST = 0xFFFF
 WM_SETTINGCHANGE = 0x001A
 SMTO_ABORTIFHUNG = 0x0002
 
-_MOCK_REGISTRY_FILE = r'E:\Workspace\Active\ULVO\vault\scratch\mock_registry.json'
+import tempfile as _tf; _MOCK_REGISTRY_FILE = os.path.join(_tf.gettempdir(), 'ulvo_mock_registry.json')
 
 def is_mock_registry():
     return bool(os.environ.get('ULVO_TEST_REGISTRY_MOCK'))

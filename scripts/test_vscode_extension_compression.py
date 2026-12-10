@@ -48,7 +48,7 @@ def run_benchmark():
         print(f"ERROR: Source extension {src_ext} not found.")
         return 1
 
-    scratch_dir = r'E:\Workspace\Active\ULVO\vault\scratch\vscode_comp_benchmark'
+    import tempfile; scratch_dir = tempfile.mkdtemp(prefix='ulvo_vscode_comp_bench_')
     if os.path.exists(scratch_dir):
         shutil.rmtree(scratch_dir, ignore_errors=True)
     os.makedirs(scratch_dir, exist_ok=True)
