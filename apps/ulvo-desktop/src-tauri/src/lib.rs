@@ -1,3 +1,4 @@
+mod modern_ops;
 use std::sync::Mutex;
 use tauri::State;
 use ulvo_core::lifecycle::{
@@ -374,6 +375,7 @@ pub fn run() {
             });
             Ok(())
         })
+        .manage(modern_ops::ModernOpsState::default())
         .manage(DesktopState {
             services: Mutex::new(services),
             watcher: Mutex::new(watcher),
@@ -414,7 +416,12 @@ pub fn run() {
             onboard_project,
             start_agent,
             stop_agent,
-            get_agent_diagnostics
+            get_agent_diagnostics,
+            modern_ops::run_ulvo_command,
+            modern_ops::cancel_ulvo_command,
+            modern_ops::list_ulvo_sessions,
+            modern_ops::close_ulvo_session,
+            modern_ops::get_agent_protocol_capabilities
         ])
         .run(tauri::generate_context!())
         .expect("error while running ULVO desktop application");

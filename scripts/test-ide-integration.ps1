@@ -25,7 +25,7 @@ $checks += [PSCustomObject]@{
 }
 
 # 2. Test VS Code settings.json Syntax and Interpreter Resolution
-$mockVscodeDir = "$workspaceRoot\vault\scratch\mock_vscode_project\.vscode"
+$tempIdeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("ulvo_ide_test_" + [guid]::NewGuid().ToString("N")); $mockVscodeDir = Join-Path $tempIdeRoot "mock_vscode_project\.vscode"
 if (-not (Test-Path $mockVscodeDir)) { New-Item -ItemType Directory -Path $mockVscodeDir -Force | Out-Null }
 
 # The verified stable interpreter resolution strategy:
@@ -106,7 +106,7 @@ if not exist "%ULVO_EXE%" (
 "%ULVO_EXE%" run "E:\Workspace\Active\CrossModalLab" python -c "print('[ULVO Pre-commit] Validation passed')"
 exit /b %ERRORLEVEL%
 "@
-$hookPath = "$workspaceRoot\vault\scratch\pre-commit.cmd"
+$hookPath = Join-Path $tempIdeRoot "pre-commit.cmd"
 Set-Content -Path $hookPath -Value $hookContent -Encoding ascii
 
 $hookRuns = $false
@@ -143,3 +143,5 @@ if (-not $allPassed) {
 } else {
     exit 0
 }
+
+if (Test-Path $tempIdeRoot) { Remove-Item -Recurse -Force $tempIdeRoot -ErrorAction SilentlyContinue }

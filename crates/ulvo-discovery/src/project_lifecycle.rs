@@ -1434,6 +1434,10 @@ impl ProjectOrchestrator {
     }
 
     pub fn session_close(&self, session_id: &str) -> Result<SessionCloseReport, String> {
+        self.session_close_inner(session_id, true)
+    }
+
+    fn session_close_inner(&self, session_id: &str, trigger_maintenance: bool) -> Result<SessionCloseReport, String> {
         let close_start = std::time::Instant::now();
         Self::validate_session_id(session_id)?;
         let scratch_root = self.uv.vault_paths().scratch_sessions_dir.clone();
@@ -1497,7 +1501,9 @@ impl ProjectOrchestrator {
 
         match ulvo_adapters::safe_reclaim_environment_hierarchy(&session_dir, &scratch_root) {
             Ok((_bytes, _files)) => {
-                let _ = self.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::SessionComplete, false);
+                if trigger_maintenance {
+                    let _ = self.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::SessionComplete, false);
+                }
                 Ok(SessionCloseReport {
                 schema_version: 1,
                 session_id: record.session_id,
@@ -1596,13 +1602,20 @@ impl ProjectOrchestrator {
         for sess in self.session_list()? {
             let owner_liveness = ulvo_adapters::check_process_liveness(sess.owner_pid, sess.owner_pid_creation_time);
             if !owner_liveness.blocks_reclamation() {
-                if let Ok(rep) = self.session_close(&sess.session_id) {
+                if let Ok(rep) = self.session_close_inner(&sess.session_id, false) {
                     if matches!(rep.cleanup_verdict, CleanupVerdict::ReclaimedSuccess) {
                         reclaimed += 1;
                     }
                 }
             }
         }
+        if reclaimed > 0 {
+            let _ = self.run_automatic_maintenance(ulvo_core::MaintenanceTrigger::SessionComplete, false);
+        }
+        // Safety invariant: NEVER delete metadata-less, corrupted, reparse-point, or unrecognized
+        // sess_* directories based on age or naming alone. Atomic ownership (.ulvo_session_ownership.json)
+        // and Materializing .ulvo_session.json are written before materialization begins; any directory
+        // lacking valid ownership/liveness proof is preserved for explicit operator-reviewed reclamation.
         Ok(reclaimed)
     }
 
@@ -1885,43 +1898,46 @@ impl ProjectOrchestrator {
             });
         }
 
-        // Mode 3: Narrow legacy persistent compatibility (--keep-env or explicit policy = "persistent")
-        let res = self.run_legacy_persistent(path, command_args, keep_env)?;
+        // Mode 3 (Retired permanent environment path): deprecated --keep-env routes to a
+        // reusable leased session under vault/scratch/sessions/ — NEVER creating permanent
+        // project-specific trees under vault/environments/python/.
+        let total_start = std::time::Instant::now();
+        let session = self.session_start(&root, None)?;
+        eprintln!(
+            "[ULVO deprecation] --keep-env is deprecated; routed to reusable scoped session {} under vault/scratch/sessions (close with `ulvo session close {}`).",
+            session.session_id, session.session_id
+        );
+        let mut receipt = self.session_exec_with_cancel(
+            &session.session_id,
+            command_args,
+            None,
+            execution_id,
+            cancel_flag,
+        )?;
+        receipt.materialization_ms = session.materialization_ms;
+        receipt.duration_ms = total_start.elapsed().as_millis() as u64;
+        receipt.cleanup_verdict = CleanupVerdict::RetainedByPolicy;
+        receipt.retained_instances = vec![receipt.materialized_path.clone()];
+        receipt.retention_reason = Some("deprecated_keep_env_routed_to_reusable_session".to_string());
         if let Some(rf) = receipt_file {
-            let resolved_py = self.resolve_runtime_for_manifest(&manifest).unwrap_or_default();
-            let (spec, spec_hash) = self.compute_specification(&root, &manifest, &resolved_py)
-                .map(|(s, h)| (Some(s), h))
-                .unwrap_or((None, String::new()));
-            let receipt = NativeExecutionReceipt {
-                schema_version: NATIVE_EXECUTION_RECEIPT_SCHEMA.to_string(),
-                execution_id: execution_id.map(str::to_string),
-                session_id: format!("legacy_persistent_{}", std::process::id()),
-                instance_id: self.compute_environment_id_with_spec(&root, &spec_hash),
-                project_id: manifest.project_name().unwrap_or("project").to_string(),
-                spec_hash,
-                portable_spec_hash: spec.as_ref().map(|s| s.portable_spec_hash.clone()).unwrap_or_default(),
-                resolved_resources: vec![format!("runtime:python:{resolved_py}")],
-                materialized_path: res.residual_environment_path.clone().unwrap_or_default(),
-                runtime_executable: resolved_py,
-                native_exit_code: res.exit_code,
-                duration_ms: res.duration_ms,
-                materialization_ms: 0,
-                execution_ms: res.duration_ms,
-                cleanup_ms: 0,
-                timed_out: false,
-                lease_state: res.active_lease_state,
-                cleanup_verdict: res.cleanup_verdict.clone(),
-                retained_resources: Vec::new(),
-                retained_instances: res.residual_environment_path.clone().into_iter().collect(),
-                retention_reason: Some("legacy_persistent_mode".to_string()),
-            };
             if let Some(parent) = rf.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let payload = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
             ulvo_adapters::write_atomic(rf, payload.as_bytes())?;
         }
-        Ok(res)
+        Ok(RunExecutionResult {
+            schema_version: 1,
+            exit_code: receipt.native_exit_code,
+            duration_ms: receipt.duration_ms,
+            cleanup_verdict: CleanupVerdict::RetainedByPolicy,
+            residual_environment_path: Some(receipt.materialized_path),
+            active_lease_state: receipt.lease_state,
+            physical_storage_delta_bytes: None,
+            session_id: Some(receipt.session_id),
+            instance_id: Some(receipt.instance_id),
+            portable_spec_hash: Some(receipt.portable_spec_hash),
+        })
     }
 
     pub fn run(
@@ -3369,11 +3385,27 @@ impl ProjectOrchestrator {
                 }
 
                 let target_dest = target_site.join(&name);
-                ulvo_adapters::hardlink_or_copy_tree(&path, &target_dest)
-                    .map_err(|e| format!("failed to materialize verified shared package '{name}': {e}"))?;
+                Self::copy_tree_isolated(&path, &target_dest)
+                    .map_err(|e| format!("failed to materialize isolated copy of shared package '{name}': {e}"))?;
             }
         }
 
+        Ok(())
+    }
+
+    fn copy_tree_isolated(src: &Path, dst: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if ft.is_dir() {
+                Self::copy_tree_isolated(&from, &to)?;
+            } else if ft.is_file() {
+                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
     }
 
@@ -5262,6 +5294,166 @@ Version: 0.1.0
             assert_eq!(rec.retention_reason.as_deref(), Some("runtime_only_no_materialization"));
             assert!(out.trim().starts_with('v'));
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+
+    #[test]
+    fn phase1_reclaim_stale_preserves_slow_materialization_and_metadata_less_and_corrupt_and_unrecognized() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_p1_safe_reclaim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let sessions_root = vault.join("scratch").join("sessions");
+        std::fs::create_dir_all(&sessions_root).unwrap();
+
+        let my_pid = std::process::id();
+        let my_creation = ulvo_adapters::get_process_creation_time(my_pid);
+        let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+        // 1. Slow materialization (>60s old timestamp) with LIVE owner -> MUST BE PRESERVED
+        let slow_id = "sess_slow_mat_live";
+        let slow_dir = sessions_root.join(slow_id);
+        std::fs::create_dir_all(&slow_dir).unwrap();
+        let slow_own = EnvironmentOwnershipRecord::new(
+            "inst_slow".to_string(),
+            tmp.to_string_lossy().into_owned(),
+            sessions_root.to_string_lossy().into_owned(),
+            "hash_slow".to_string(),
+            my_pid,
+            now_unix.saturating_sub(600),
+        );
+        ulvo_adapters::write_atomic(
+            &slow_dir.join(".ulvo_session_ownership.json"),
+            serde_json::to_string_pretty(&slow_own).unwrap().as_bytes(),
+        ).unwrap();
+        let slow_rec = SessionRecord {
+            schema_version: 1,
+            session_id: slow_id.to_string(),
+            instance_id: "inst_slow".to_string(),
+            project_root: tmp.to_string_lossy().into_owned(),
+            project_name: "slow_proj".to_string(),
+            spec_hash: "hash_slow".to_string(),
+            portable_spec_hash: "phash_slow".to_string(),
+            runtime_executable: "python".to_string(),
+            materialized_path: slow_dir.join("env").to_string_lossy().into_owned(),
+            scratch_root: sessions_root.to_string_lossy().into_owned(),
+            owner_pid: my_pid,
+            owner_pid_creation_time: my_creation,
+            created_at_unix: now_unix.saturating_sub(600),
+            updated_at_unix: now_unix.saturating_sub(600),
+            status: SessionStatus::Materializing,
+            command_count: 0,
+            materialization_ms: 0,
+            resolved_resources: Vec::new(),
+        };
+        ulvo_adapters::write_atomic(
+            &slow_dir.join(".ulvo_session.json"),
+            serde_json::to_string_pretty(&slow_rec).unwrap().as_bytes(),
+        ).unwrap();
+
+        // 2. Metadata-less sess_* directory -> MUST BE PRESERVED (never deleted by age/name)
+        let meta_less = sessions_root.join("sess_metadata_less_unrecognized");
+        std::fs::create_dir_all(&meta_less).unwrap();
+        std::fs::write(meta_less.join("important.txt"), "keep").unwrap();
+
+        // 3. Interrupted/truncated .ulvo_session.json -> MUST BE PRESERVED
+        let truncated = sessions_root.join("sess_truncated_meta");
+        std::fs::create_dir_all(&truncated).unwrap();
+        std::fs::write(truncated.join(".ulvo_session.json"), "{\"session_id\": \"sess_trun").unwrap();
+
+        // 4. Corrupted .ulvo_session_ownership.json with dead owner -> MUST BE PRESERVED (fail closed)
+        let corrupt_own = sessions_root.join("sess_corrupt_ownership");
+        std::fs::create_dir_all(&corrupt_own).unwrap();
+        std::fs::write(corrupt_own.join(".ulvo_session_ownership.json"), "{corrupt").unwrap();
+        let corrupt_rec = SessionRecord {
+            session_id: "sess_corrupt_ownership".to_string(),
+            instance_id: "inst_corrupt".to_string(),
+            owner_pid: 999_999_991,
+            owner_pid_creation_time: Some(12345),
+            ..slow_rec.clone()
+        };
+        ulvo_adapters::write_atomic(
+            &corrupt_own.join(".ulvo_session.json"),
+            serde_json::to_string_pretty(&corrupt_rec).unwrap().as_bytes(),
+        ).unwrap();
+
+        // 5. PID reuse (live PID with DIFFERENT creation time) + valid ownership -> provably dead original owner -> RECLAIMED
+        let pid_reuse_id = "sess_pid_reused_dead_owner";
+        let pid_reuse_dir = sessions_root.join(pid_reuse_id);
+        std::fs::create_dir_all(&pid_reuse_dir).unwrap();
+        let reuse_own = EnvironmentOwnershipRecord::new(
+            "inst_reuse".to_string(),
+            tmp.to_string_lossy().into_owned(),
+            sessions_root.to_string_lossy().into_owned(),
+            "hash_reuse".to_string(),
+            my_pid,
+            now_unix.saturating_sub(300),
+        );
+        ulvo_adapters::write_atomic(
+            &pid_reuse_dir.join(".ulvo_session_ownership.json"),
+            serde_json::to_string_pretty(&reuse_own).unwrap().as_bytes(),
+        ).unwrap();
+        let wrong_creation = my_creation.map(|c| c.wrapping_sub(999_999)).or(Some(1));
+        let reuse_rec = SessionRecord {
+            session_id: pid_reuse_id.to_string(),
+            instance_id: "inst_reuse".to_string(),
+            materialized_path: pid_reuse_dir.join("env").to_string_lossy().into_owned(),
+            owner_pid: my_pid,
+            owner_pid_creation_time: wrong_creation,
+            status: SessionStatus::Materializing,
+            ..slow_rec.clone()
+        };
+        ulvo_adapters::write_atomic(
+            &pid_reuse_dir.join(".ulvo_session.json"),
+            serde_json::to_string_pretty(&reuse_rec).unwrap().as_bytes(),
+        ).unwrap();
+
+        // 6. Provably dead owner PID + valid ownership -> RECLAIMED
+        let dead_id = "sess_dead_owner_valid";
+        let dead_dir = sessions_root.join(dead_id);
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        let dead_own = EnvironmentOwnershipRecord::new(
+            "inst_dead".to_string(),
+            tmp.to_string_lossy().into_owned(),
+            sessions_root.to_string_lossy().into_owned(),
+            "hash_dead".to_string(),
+            999_999_993,
+            now_unix.saturating_sub(300),
+        );
+        ulvo_adapters::write_atomic(
+            &dead_dir.join(".ulvo_session_ownership.json"),
+            serde_json::to_string_pretty(&dead_own).unwrap().as_bytes(),
+        ).unwrap();
+        let dead_rec = SessionRecord {
+            session_id: dead_id.to_string(),
+            instance_id: "inst_dead".to_string(),
+            materialized_path: dead_dir.join("env").to_string_lossy().into_owned(),
+            owner_pid: 999_999_993,
+            owner_pid_creation_time: Some(54321),
+            status: SessionStatus::Materializing,
+            ..slow_rec.clone()
+        };
+        ulvo_adapters::write_atomic(
+            &dead_dir.join(".ulvo_session.json"),
+            serde_json::to_string_pretty(&dead_rec).unwrap().as_bytes(),
+        ).unwrap();
+
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+        let reclaimed = orch.session_reclaim_stale().unwrap();
+
+        // Only dead_owner and pid_reused_dead_owner (if creation time supported) should be reclaimed
+        assert!(slow_dir.exists(), "slow live materialization MUST be preserved");
+        assert!(meta_less.exists() && meta_less.join("important.txt").is_file(), "metadata-less sess_* MUST be preserved");
+        assert!(truncated.exists(), "interrupted/truncated metadata session MUST be preserved");
+        assert!(corrupt_own.exists(), "corrupted ownership session MUST be preserved");
+        assert!(!dead_dir.exists(), "provably dead owner with valid ownership MUST be reclaimed");
+        if my_creation.is_some() {
+            assert!(!pid_reuse_dir.exists(), "PID-reused dead owner with mismatched creation_time MUST be reclaimed");
+            assert_eq!(reclaimed, 2);
+        } else {
+            assert!(reclaimed >= 1);
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

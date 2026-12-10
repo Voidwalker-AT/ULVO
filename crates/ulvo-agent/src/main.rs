@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use ulvo_services::{AgentAction, AgentIpcServer, UlvoServices, DEFAULT_AGENT_PORT};
 
 #[derive(Parser, Debug)]
-#[command(name = "ulvo-agent", version = "1.2.0", about = "ULVO Background Reconciliation & Governance Agent")]
+#[command(name = "ulvo-agent", version, about = "ULVO Background Reconciliation & Governance Agent")]
 struct Cli {
     #[arg(long, global = true, help = "Explicit absolute vault path")]
     vault: Option<PathBuf>,

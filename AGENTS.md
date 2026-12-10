@@ -1,4 +1,11 @@
-# AGENTS.md — Using ULVO + UTAVO Agent-First Infrastructure
+# AGENTS.md — Using ULVO v1.3.0 + UTAVO Agent-First Infrastructure
+
+## 0. ULVO v1.3.0 Canonical Zero-Permanent-Environment Contract
+- ULVO permanently stores **unique compatible canonical resources** (`vault/runtimes`, `vault/toolchains`, `vault/packages`, `vault/registry`), never permanent project-specific dependency trees (`vault/environments/python` remains empty).
+- Legacy `--keep-env` flags and `policy = "persistent"` manifests are deprecated and normalized to ephemeral scratch sessions.
+- Development tests, benchmarks, and temporary compilations must use unique OS temp directories (`tempfile.mkdtemp` / `[System.IO.Path]::GetTempPath()`), never writing ad-hoc files directly under `vault/scratch`.
+- Full architecture, offline reconstruction, migration, and troubleshooting guide: `docs/ULVO_V1_3_0_CANONICAL_ARCHITECTURE_GUIDE.md`.
+
 
 Future AI agents should prefer the native **ULVO Agent (Protocol 2)** and **UTAVO MCP / Agent Gateway** interfaces over repeatedly launching human-facing CLI processes. Do not introduce separate wrapper frameworks or parallel execution pipelines.
 
