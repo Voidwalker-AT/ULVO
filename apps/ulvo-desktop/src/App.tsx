@@ -1,3 +1,5 @@
+import { ExecutionPanel } from "./views/ExecutionPanel";
+import { SessionsPanel } from "./views/SessionsPanel";
 import { useState, useEffect } from "react";
 import { invoke } from "./commands";
 import { listen } from "@tauri-apps/api/event";
@@ -31,6 +33,8 @@ type ViewTab =
   | "gpu"
   | "adoption"
   | "activity"
+  | "execution"
+  | "sessions"
   | "settings";
 
 function App() {
@@ -199,6 +203,7 @@ function App() {
 
   // Prune Package Cache
   const handlePruneCache = async () => {
+    if (!window.confirm("Previewed action: Prune unreferenced package cache archives? Proceed?")) return;
     try {
       setStatusMessage("Pruning unreferenced wheel archives...");
       const rep = await invoke<PackageCachePruneReport>("prune_cache");
@@ -213,6 +218,7 @@ function App() {
 
   // GC Package Cache
   const handleGcCache = async (maxGb?: number) => {
+    if (!window.confirm(`Previewed action: Enforce package cache GC budget${maxGb ? ` (${maxGb} GB)` : ""}? Proceed?`)) return;
     try {
       setStatusMessage("Enforcing package cache budget...");
       const rep = await invoke<PackageCacheGcReport>("gc_cache", { maxGb: maxGb || null });
@@ -228,6 +234,12 @@ function App() {
   // Reclaim Inactive Environments
   const handleReclaimEnvs = async () => {
     try {
+      setStatusMessage("Previewing inactive ephemeral environments...");
+      const preview = await invoke<VaultEnvironmentsGcReport>("reclaim_environments", { dryRun: true });
+      if (!window.confirm(`Dry-run preview: ${preview.reclaimed_count} inactive environments (${(preview.reclaimed_bytes / 1048576).toFixed(1)} MB) eligible. Apply reclamation?`)) {
+        setStatusMessage("Reclamation cancelled after preview.");
+        return;
+      }
       setStatusMessage("Reclaiming inactive ephemeral environments...");
       const rep = await invoke<VaultEnvironmentsGcReport>("reclaim_environments", { dryRun: false });
       addLog(`Reclaimed ${rep.reclaimed_count} inactive environments (${(rep.reclaimed_bytes / 1048576).toFixed(1)} MB)`);
@@ -475,6 +487,20 @@ function App() {
             Activity
           </div>
           <div
+            className={`nav-item ${activeTab === "execution" ? "active" : ""}`}
+            onClick={() => setActiveTab("execution")}
+          >
+            <span className="nav-icon">&gt;_</span>
+            Execution
+          </div>
+          <div
+            className={`nav-item ${activeTab === "sessions" ? "active" : ""}`}
+            onClick={() => setActiveTab("sessions")}
+          >
+            <span className="nav-icon">[S]</span>
+            Sessions
+          </div>
+          <div
             className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
             onClick={() => setActiveTab("settings")}
           >
@@ -486,6 +512,8 @@ function App() {
         {/* Viewport Content */}
         <main className="main-viewport">
           {activeTab === "migration" && <MigrationReview />}
+          {activeTab === "execution" && <ExecutionPanel />}
+          {activeTab === "sessions" && <SessionsPanel />}
           {activeTab === "activity" && <section><h2>Persistent local diagnostics</h2><button onClick={() => invoke<typeof operationLogs>("get_operation_logs").then(setOperationLogs).catch(e => addLog(String(e)))}>Load bounded operation logs</button>{operationLogs.map(event => <details key={event.operation_id}><summary>{event.operation_id} · {event.component} · {event.classification}</summary><pre style={{ whiteSpace: "pre-wrap" }}>{event.message}</pre></details>)}</section>}
           {/* Onboarding Banner if Fresh State */}
           {onboarding?.is_first_run && (
