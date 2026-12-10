@@ -309,7 +309,7 @@ impl CatalogService {
                 },
                 download_url: "https://github.com/astral-sh/uv/releases/download/0.5.21/uv-x86_64-pc-windows-msvc.zip".into(),
                 integrity_sha256: "9b4f98129df83ecb2a472901192fa9bd671d17983636fdbda262db8038eb9ee4".into(),
-                environment_variables: [("UV_LINK_MODE".into(), "hardlink".into())].into(),
+                environment_variables: [("UV_LINK_MODE".into(), "copy".into())].into(),
             },
             CatalogEntry {
                 id: "rust".into(),

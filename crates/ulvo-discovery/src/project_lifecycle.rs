@@ -1603,6 +1603,37 @@ impl ProjectOrchestrator {
                 }
             }
         }
+        // Also sweep orphaned/aborted sess_* directories missing .ulvo_session.json (older than 60s)
+        let sessions_root = self.uv.vault_paths().scratch_sessions_dir.clone();
+        if let Ok(entries) = std::fs::read_dir(&sessions_root) {
+            let now = SystemTime::now();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("sess_") {
+                    continue;
+                }
+                let meta_file = p.join(".ulvo_session.json");
+                if meta_file.exists() {
+                    continue;
+                }
+                let age_secs = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mt| now.duration_since(mt).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if age_secs >= 60 {
+                    if ulvo_adapters::safe_reclaim_environment_hierarchy(&p, &sessions_root).is_ok() {
+                        reclaimed += 1;
+                    }
+                }
+            }
+        }
         Ok(reclaimed)
     }
 
@@ -1885,43 +1916,46 @@ impl ProjectOrchestrator {
             });
         }
 
-        // Mode 3: Narrow legacy persistent compatibility (--keep-env or explicit policy = "persistent")
-        let res = self.run_legacy_persistent(path, command_args, keep_env)?;
+        // Mode 3 (Retired permanent environment path): deprecated --keep-env routes to a
+        // reusable leased session under vault/scratch/sessions/ — NEVER creating permanent
+        // project-specific trees under vault/environments/python/.
+        let total_start = std::time::Instant::now();
+        let session = self.session_start(&root, None)?;
+        eprintln!(
+            "[ULVO deprecation] --keep-env is deprecated; routed to reusable scoped session {} under vault/scratch/sessions (close with `ulvo session close {}`).",
+            session.session_id, session.session_id
+        );
+        let mut receipt = self.session_exec_with_cancel(
+            &session.session_id,
+            command_args,
+            None,
+            execution_id,
+            cancel_flag,
+        )?;
+        receipt.materialization_ms = session.materialization_ms;
+        receipt.duration_ms = total_start.elapsed().as_millis() as u64;
+        receipt.cleanup_verdict = CleanupVerdict::RetainedByPolicy;
+        receipt.retained_instances = vec![receipt.materialized_path.clone()];
+        receipt.retention_reason = Some("deprecated_keep_env_routed_to_reusable_session".to_string());
         if let Some(rf) = receipt_file {
-            let resolved_py = self.resolve_runtime_for_manifest(&manifest).unwrap_or_default();
-            let (spec, spec_hash) = self.compute_specification(&root, &manifest, &resolved_py)
-                .map(|(s, h)| (Some(s), h))
-                .unwrap_or((None, String::new()));
-            let receipt = NativeExecutionReceipt {
-                schema_version: NATIVE_EXECUTION_RECEIPT_SCHEMA.to_string(),
-                execution_id: execution_id.map(str::to_string),
-                session_id: format!("legacy_persistent_{}", std::process::id()),
-                instance_id: self.compute_environment_id_with_spec(&root, &spec_hash),
-                project_id: manifest.project_name().unwrap_or("project").to_string(),
-                spec_hash,
-                portable_spec_hash: spec.as_ref().map(|s| s.portable_spec_hash.clone()).unwrap_or_default(),
-                resolved_resources: vec![format!("runtime:python:{resolved_py}")],
-                materialized_path: res.residual_environment_path.clone().unwrap_or_default(),
-                runtime_executable: resolved_py,
-                native_exit_code: res.exit_code,
-                duration_ms: res.duration_ms,
-                materialization_ms: 0,
-                execution_ms: res.duration_ms,
-                cleanup_ms: 0,
-                timed_out: false,
-                lease_state: res.active_lease_state,
-                cleanup_verdict: res.cleanup_verdict.clone(),
-                retained_resources: Vec::new(),
-                retained_instances: res.residual_environment_path.clone().into_iter().collect(),
-                retention_reason: Some("legacy_persistent_mode".to_string()),
-            };
             if let Some(parent) = rf.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let payload = serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?;
             ulvo_adapters::write_atomic(rf, payload.as_bytes())?;
         }
-        Ok(res)
+        Ok(RunExecutionResult {
+            schema_version: 1,
+            exit_code: receipt.native_exit_code,
+            duration_ms: receipt.duration_ms,
+            cleanup_verdict: CleanupVerdict::RetainedByPolicy,
+            residual_environment_path: Some(receipt.materialized_path),
+            active_lease_state: receipt.lease_state,
+            physical_storage_delta_bytes: None,
+            session_id: Some(receipt.session_id),
+            instance_id: Some(receipt.instance_id),
+            portable_spec_hash: Some(receipt.portable_spec_hash),
+        })
     }
 
     pub fn run(
@@ -3369,11 +3403,27 @@ impl ProjectOrchestrator {
                 }
 
                 let target_dest = target_site.join(&name);
-                ulvo_adapters::hardlink_or_copy_tree(&path, &target_dest)
-                    .map_err(|e| format!("failed to materialize verified shared package '{name}': {e}"))?;
+                Self::copy_tree_isolated(&path, &target_dest)
+                    .map_err(|e| format!("failed to materialize isolated copy of shared package '{name}': {e}"))?;
             }
         }
 
+        Ok(())
+    }
+
+    fn copy_tree_isolated(src: &Path, dst: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if ft.is_dir() {
+                Self::copy_tree_isolated(&from, &to)?;
+            } else if ft.is_file() {
+                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
     }
 

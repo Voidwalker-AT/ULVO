@@ -560,7 +560,7 @@ function App() {
                 <div className="metric-card">
                   <div className="metric-label">Active Project Leases</div>
                   <div className="metric-value">{envAudit?.active_environments || 0}</div>
-                  <div className="metric-sub">{envAudit?.reclaimable_environments || 0} inactive reclaimable</div>
+                  <div className="metric-sub">{envAudit?.reclaimable_environments || 0} legacy permanent retirement candidates</div>
                 </div>
               </div>
 
@@ -622,7 +622,7 @@ function App() {
                       ) : (
                         <tr>
                           <td colSpan={5} style={{ textAlign: "center", color: "var(--color-text-muted)" }}>
-                            {envAudit ? "No materialized environments reported." : "Environment audit is loading."}
+                            {envAudit ? "Zero legacy permanent environments (canonical session architecture active)." : "Legacy environment audit is loading."}
                           </td>
                         </tr>
                       )}
