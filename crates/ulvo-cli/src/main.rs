@@ -3420,7 +3420,7 @@ fn run_legal(sub: LegalCommands, json: bool) -> Result<i32, String> {
 
 fn run_telemetry(sub: TelemetryCommands, json: bool) -> Result<i32, String> {
     use ulvo_core::telemetry::{
-        clear_queue, default_telemetry_dir, export_manual_bundle, preview_queue,
+        clear_queue, default_telemetry_dir, disable_telemetry, export_manual_bundle, preview_queue,
         set_telemetry_level, telemetry_status, TelemetryLevel,
     };
     let dir = default_telemetry_dir();
@@ -3453,13 +3453,18 @@ fn run_telemetry(sub: TelemetryCommands, json: bool) -> Result<i32, String> {
             Ok(0)
         }
         TelemetryCommands::Disable => {
-            let pol = set_telemetry_level(&dir, TelemetryLevel::Off)?;
+            let outcome = disable_telemetry(&dir)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&pol).map_err(|e| e.to_string())?);
-            } else {
+                println!("{}", serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?);
+            } else if outcome.queue_purged {
                 println!("ULVO optional diagnostic reporting disabled and unsent local queue cleared.");
+            } else {
+                eprintln!(
+                    "ULVO optional diagnostic reporting disabled (Off persisted), but local queue purge failed: {}. Leftover events will NOT be transmitted; retry with 'ulvo telemetry clear'.",
+                    outcome.purge_error.as_deref().unwrap_or("unknown error")
+                );
             }
-            Ok(0)
+            Ok(if outcome.queue_purged { 0 } else { 1 })
         }
         TelemetryCommands::Preview => {
             let evs = preview_queue(&dir);

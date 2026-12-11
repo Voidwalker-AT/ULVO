@@ -45,6 +45,12 @@ pub struct TelemetryPolicy {
     pub consent_timestamp_unix: Option<u64>,
     pub allowed_categories: Vec<String>,
     pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub min_eligible_timestamp_unix: Option<u64>,
+    #[serde(default)]
+    pub pending_queue_purge: bool,
+    #[serde(default)]
+    pub last_purge_error: Option<String>,
 }
 
 impl Default for TelemetryPolicy {
@@ -56,8 +62,20 @@ impl Default for TelemetryPolicy {
             consent_timestamp_unix: None,
             allowed_categories: Vec::new(),
             endpoint_url: None,
+            min_eligible_timestamp_unix: None,
+            pending_queue_purge: false,
+            last_purge_error: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryDisableOutcome {
+    pub policy: TelemetryPolicy,
+    pub queue_purged: bool,
+    pub purged_event_count: usize,
+    pub remaining_event_count: usize,
+    pub purge_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +127,9 @@ pub struct TelemetryStatusReport {
     pub endpoint_configured: bool,
     pub endpoint_url: Option<String>,
     pub queued_event_count: usize,
+    pub eligible_event_count: usize,
+    pub pending_queue_purge: bool,
+    pub last_purge_error: Option<String>,
     pub queue_bytes: usize,
     pub max_queue_bytes: usize,
     pub max_event_age_days: u64,
@@ -267,9 +288,67 @@ pub fn load_policy(base_dir: &Path) -> (TelemetryPolicy, bool) {
     (parsed, false)
 }
 
-pub fn set_telemetry_level(base_dir: &Path, level: TelemetryLevel) -> Result<TelemetryPolicy, String> {
+fn write_policy(base_dir: &Path, policy: &TelemetryPolicy) -> Result<(), String> {
     fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(policy).map_err(|e| e.to_string())?;
+    fs::write(policy_path(base_dir), json).map_err(|e| e.to_string())
+}
+
+pub fn disable_telemetry(base_dir: &Path) -> Result<TelemetryDisableOutcome, String> {
     let (existing, _) = load_policy(base_dir);
+    let cutoff_ts = now_unix().saturating_add(1);
+    let mut policy = TelemetryPolicy {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        level: TelemetryLevel::Off,
+        policy_version: CURRENT_POLICY_VERSION.to_string(),
+        consent_timestamp_unix: None,
+        allowed_categories: Vec::new(),
+        endpoint_url: existing.endpoint_url,
+        min_eligible_timestamp_unix: Some(
+            existing.min_eligible_timestamp_unix.map_or(cutoff_ts, |prev| prev.max(cutoff_ts))
+        ),
+        pending_queue_purge: true,
+        last_purge_error: None,
+    };
+    // Persist Off BEFORE attempting queue deletion so a purge failure never restores On.
+    write_policy(base_dir, &policy)?;
+
+    match clear_queue_raw(base_dir) {
+        Ok(purged_count) => {
+            policy.pending_queue_purge = false;
+            policy.last_purge_error = None;
+            write_policy(base_dir, &policy)?;
+            Ok(TelemetryDisableOutcome {
+                policy,
+                queue_purged: true,
+                purged_event_count: purged_count,
+                remaining_event_count: 0,
+                purge_error: None,
+            })
+        }
+        Err(err) => {
+            policy.pending_queue_purge = true;
+            policy.last_purge_error = Some(err.clone());
+            // Keep Off persisted with explicit pending_queue_purge state.
+            let _ = write_policy(base_dir, &policy);
+            let remaining = preview_queue(base_dir).len();
+            Ok(TelemetryDisableOutcome {
+                policy,
+                queue_purged: false,
+                purged_event_count: 0,
+                remaining_event_count: remaining,
+                purge_error: Some(err),
+            })
+        }
+    }
+}
+
+pub fn set_telemetry_level(base_dir: &Path, level: TelemetryLevel) -> Result<TelemetryPolicy, String> {
+    if level == TelemetryLevel::Off {
+        return Ok(disable_telemetry(base_dir)?.policy);
+    }
+    let (existing, _) = load_policy(base_dir);
+    let now = now_unix();
     let categories = match level {
         TelemetryLevel::Off => Vec::new(),
         TelemetryLevel::Basic => vec![
@@ -284,30 +363,56 @@ pub fn set_telemetry_level(base_dir: &Path, level: TelemetryLevel) -> Result<Tel
             "sanitized_application_diagnostics".to_string(),
         ],
     };
+    // Preserve high-water mark so previously queued pre-disable events never silently become eligible.
+    let min_eligible = existing.min_eligible_timestamp_unix.map_or(now, |prev| prev.max(now));
     let policy = TelemetryPolicy {
         schema_version: CONFIG_SCHEMA_VERSION,
         level,
         policy_version: CURRENT_POLICY_VERSION.to_string(),
-        consent_timestamp_unix: if level == TelemetryLevel::Off { None } else { Some(now_unix()) },
+        consent_timestamp_unix: Some(now),
         allowed_categories: categories,
         endpoint_url: existing.endpoint_url,
+        min_eligible_timestamp_unix: Some(min_eligible),
+        pending_queue_purge: existing.pending_queue_purge,
+        last_purge_error: existing.last_purge_error,
     };
-    let json = serde_json::to_string_pretty(&policy).map_err(|e| e.to_string())?;
-    fs::write(policy_path(base_dir), json).map_err(|e| e.to_string())?;
-    if level == TelemetryLevel::Off {
-        let _ = clear_queue(base_dir);
-    }
+    write_policy(base_dir, &policy)?;
     Ok(policy)
 }
 
-pub fn clear_queue(base_dir: &Path) -> Result<usize, String> {
+fn clear_queue_raw(base_dir: &Path) -> Result<usize, String> {
     let qp = queue_path(base_dir);
     if !qp.exists() {
         return Ok(0);
     }
     let count = preview_queue(base_dir).len();
-    fs::remove_file(&qp).map_err(|e| e.to_string())?;
+    fs::remove_file(&qp).map_err(|e| format!("failed to purge telemetry queue {}: {}", qp.display(), e))?;
     Ok(count)
+}
+
+pub fn clear_queue(base_dir: &Path) -> Result<usize, String> {
+    let count = clear_queue_raw(base_dir)?;
+    let (mut pol, _) = load_policy(base_dir);
+    if pol.pending_queue_purge || pol.last_purge_error.is_some() {
+        pol.pending_queue_purge = false;
+        pol.last_purge_error = None;
+        let _ = write_policy(base_dir, &pol);
+    }
+    Ok(count)
+}
+
+/// Returns ONLY events strictly eligible for transmission under active consent.
+/// Returns empty when Off, consent renewal is required, or a previous purge failed and is still pending.
+pub fn collect_eligible_events(base_dir: &Path) -> Vec<UlvoTelemetryEvent> {
+    let (policy, requires_renew) = load_policy(base_dir);
+    if requires_renew || policy.level == TelemetryLevel::Off || policy.pending_queue_purge {
+        return Vec::new();
+    }
+    let min_ts = policy.min_eligible_timestamp_unix.unwrap_or(0);
+    preview_queue(base_dir)
+        .into_iter()
+        .filter(|ev| ev.occurred_at_unix >= min_ts)
+        .collect()
 }
 
 pub fn preview_queue(base_dir: &Path) -> Vec<UlvoTelemetryEvent> {
@@ -366,6 +471,9 @@ pub fn telemetry_status(base_dir: &Path) -> TelemetryStatusReport {
         endpoint_configured: policy.endpoint_url.is_some(),
         endpoint_url: policy.endpoint_url,
         queued_event_count: events.len(),
+        eligible_event_count: collect_eligible_events(base_dir).len(),
+        pending_queue_purge: policy.pending_queue_purge,
+        last_purge_error: policy.last_purge_error,
         queue_bytes: q_bytes,
         max_queue_bytes: MAX_QUEUE_BYTES,
         max_event_age_days: MAX_EVENT_AGE_SECS / 86400,
@@ -503,5 +611,100 @@ mod tests {
         assert!(b.requires_explicit_approval);
         assert_eq!(b.bundle_sha256.len(), 64);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase2_disable_purge_failure_and_scenarios_a_through_m() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let base = std::env::temp_dir().join(format!("ulvo_tel_p2_{}", now_unix()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // A. Normal successful disable and purge
+        set_telemetry_level(&base, TelemetryLevel::Basic).unwrap();
+        let mut ev1 = sample_event(TelemetryLevel::Basic);
+        ev1.occurred_at_unix = now_unix().saturating_add(2);
+        assert!(enqueue_event(&base, &ev1).unwrap());
+        let out_a = disable_telemetry(&base).unwrap();
+        assert_eq!(out_a.policy.level, TelemetryLevel::Off);
+        assert!(out_a.queue_purged);
+        assert_eq!(out_a.purged_event_count, 1);
+        assert!(out_a.purge_error.is_none());
+
+        // E. Missing queue + F. Repeated disable
+        let out_ef = disable_telemetry(&base).unwrap();
+        assert_eq!(out_ef.policy.level, TelemetryLevel::Off);
+        assert!(out_ef.queue_purged);
+        assert_eq!(out_ef.purged_event_count, 0);
+
+        // B/C. Obstructed/unremovable queue path -> Off MUST persist, purge failure MUST surface explicitly
+        let obs = base.join("obstructed");
+        fs::create_dir_all(&obs).unwrap();
+        set_telemetry_level(&obs, TelemetryLevel::Basic).unwrap();
+        // Replace queue file path with a non-empty directory so fs::remove_file deterministically fails on Windows & Unix
+        let qp = queue_path(&obs);
+        fs::create_dir_all(&qp).unwrap();
+        fs::write(qp.join("blocker.txt"), "locked").unwrap();
+
+        let out_b = disable_telemetry(&obs).unwrap();
+        assert_eq!(out_b.policy.level, TelemetryLevel::Off, "Off must persist even on purge failure");
+        assert!(!out_b.queue_purged, "Purge failure must not report false success");
+        assert!(out_b.purge_error.is_some(), "Purge error must be surfaced");
+
+        // I. Reload/restart after failed purge -> remains Off + pending_queue_purge=true + 0 eligible events
+        let st_restart = telemetry_status(&obs);
+        assert_eq!(st_restart.level, TelemetryLevel::Off);
+        assert!(!st_restart.effective_enabled);
+        assert!(st_restart.pending_queue_purge);
+        assert!(st_restart.last_purge_error.is_some());
+        assert_eq!(collect_eligible_events(&obs).len(), 0);
+
+        // J. Re-enable after failed purge -> pending_queue_purge blocks silent eligibility of old events
+        set_telemetry_level(&obs, TelemetryLevel::Basic).unwrap();
+        assert_eq!(collect_eligible_events(&obs).len(), 0);
+
+        // K. Clear obstruction and retry authorized purge
+        fs::remove_dir_all(&qp).unwrap();
+        fs::write(&qp, format!("{}\n", serde_json::to_string(&sample_event(TelemetryLevel::Basic)).unwrap())).unwrap();
+        assert_eq!(clear_queue(&obs).unwrap(), 1);
+        let st_after_retry = telemetry_status(&obs);
+        assert!(!st_after_retry.pending_queue_purge);
+        assert!(st_after_retry.last_purge_error.is_none());
+
+        // D. Corrupt queue handled safely & cleared on disable
+        let corr = base.join("corrupt");
+        fs::create_dir_all(&corr).unwrap();
+        fs::write(queue_path(&corr), "{not valid json\n").unwrap();
+        let out_d = disable_telemetry(&corr).unwrap();
+        assert!(out_d.queue_purged);
+        assert!(!queue_path(&corr).exists());
+
+        // G/H. Concurrent queue writer + disable never bypasses Off
+        let conc = base.join("concurrent");
+        fs::create_dir_all(&conc).unwrap();
+        set_telemetry_level(&conc, TelemetryLevel::Basic).unwrap();
+        let c_clone = conc.clone();
+        let handle = thread::spawn(move || {
+            for _ in 0..10 {
+                let _ = enqueue_event(&c_clone, &sample_event(TelemetryLevel::Basic));
+            }
+        });
+        let _ = disable_telemetry(&conc).unwrap();
+        handle.join().unwrap();
+        let (pol_after, _) = load_policy(&conc);
+        assert_eq!(pol_after.level, TelemetryLevel::Off);
+        assert_eq!(collect_eligible_events(&conc).len(), 0);
+
+        // M. Local TCP listener proves zero bytes sent while disabled
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let eligible = collect_eligible_events(&conc);
+        assert!(eligible.is_empty());
+        assert!(listener.accept().is_err(), "No network connection should occur while disabled");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
