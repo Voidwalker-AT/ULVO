@@ -42,11 +42,18 @@ pub struct CoordinationEvidence {
     pub rejection:Option<IntegrationError>,
     #[serde(skip)]pub shadow:Option<GatewayObservation>,
 }
+fn audit_root()->PathBuf{
+    #[cfg(test)]
+    {std::env::var_os("ULVO_PHASE4_AUDIT_ROOT").map(PathBuf::from).unwrap_or_else(||std::env::temp_dir().join("ulvo_phase4_gateway_integration"))}
+    #[cfg(not(test))]
+    {PathBuf::from(AUDIT_ROOT)}
+}
 fn bounded_root(root:&Path)->Result<PathBuf,IntegrationError>{
     if !cfg!(windows)||!root.is_absolute(){return Err(IntegrationError::Boundary);}
     reject_links(root).map_err(|_|IntegrationError::Boundary)?;
-    reject_links(Path::new(AUDIT_ROOT)).map_err(|_|IntegrationError::Boundary)?;
-    let audit=Path::new(AUDIT_ROOT).canonicalize().map_err(|_|IntegrationError::Boundary)?;
+    let audit_base=audit_root();
+    reject_links(&audit_base).map_err(|_|IntegrationError::Boundary)?;
+    let audit=audit_base.canonicalize().map_err(|_|IntegrationError::Boundary)?;
     let parent=root.parent().ok_or(IntegrationError::Boundary)?.canonicalize().map_err(|_|IntegrationError::Boundary)?;
     if !parent.starts_with(&audit)||parent==audit||root.components().count()>24{return Err(IntegrationError::Boundary);}
     let leaf=root.file_name().and_then(|v|v.to_str()).ok_or(IntegrationError::Boundary)?;
