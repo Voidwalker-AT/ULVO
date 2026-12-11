@@ -2,6 +2,8 @@ name: Release ULVO (Windows x64)
 
 on:
   push:
+    branches:
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
@@ -69,9 +71,9 @@ jobs:
       - name: Stage portable ZIP, Inno Setup x64 installer, and SHA256SUMS
         shell: pwsh
         run: |
-          $ver = if ("${{ github.ref }}".StartsWith("refs/tags/v")) { "${{ github.ref_name }}" } else { "v1.4.0-ci" }
+          $ver = if ("${{ github.ref }}".StartsWith("refs/tags/v")) { "${{ github.ref_name }}" } else { "v1.5.0-ci" }
           New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
-          Copy-Item target/release/ulvo.exe, target/release/ulvo-agent.exe, target/release/ulvo-desktop.exe, README.md dist/stage/
+          Copy-Item target/release/ulvo.exe, target/release/ulvo-agent.exe, target/release/ulvo-desktop.exe, README.md, LICENSE, TERMS_OF_USE.md, PRIVACY_POLICY.md, TELEMETRY.md, THIRD_PARTY_NOTICES.md dist/stage/
           if (Test-Path target/release/WebView2Loader.dll) { Copy-Item target/release/WebView2Loader.dll dist/stage/ }
           Compress-Archive -Path dist/stage/* -DestinationPath "dist/ULVO-${ver}-windows-x64-portable.zip" -Force
           if (Test-Path installer/ulvo_installer.iss) {
@@ -87,6 +89,8 @@ jobs:
         run: |
           dist/stage/ulvo.exe --version
           dist/stage/ulvo.exe catalog search pytorch --json | Out-Null
+          dist/stage/ulvo.exe telemetry status --json | Out-Null
+          dist/stage/ulvo.exe legal privacy | Out-Null
 
       - name: Upload immutable verified release artifacts
         uses: actions/upload-artifact@v4
@@ -120,3 +124,15 @@ jobs:
             dist/*.zip
             dist/*.exe
             dist/SHA256SUMS.txt
+
+  linux-portability-assessment:
+    name: Linux CLI Portability Assessment (Ubuntu x64)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check portable core crate on Linux x64
+        run: cargo test -p ulvo-core -- --nocapture
+      - name: Assess workspace CLI crates compilation on Linux x64
+        run: cargo check -p ulvo-core -p ulvo-adapters -p ulvo-discovery -p ulvo-services -p ulvo-cli

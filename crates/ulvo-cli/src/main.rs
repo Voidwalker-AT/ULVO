@@ -170,6 +170,48 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// View local open-source licence, Terms of Use, and Privacy Policy offline
+    Legal {
+        #[command(subcommand)]
+        subcommand: LegalCommands,
+    },
+    /// Manage optional privacy-preserving diagnostic reporting (disabled by default)
+    Telemetry {
+        #[command(subcommand)]
+        subcommand: TelemetryCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum LegalCommands {
+    /// Display the MIT License
+    License,
+    /// Display ULVO Terms of Use
+    Terms,
+    /// Display ULVO Privacy Policy
+    Privacy,
+}
+
+#[derive(Subcommand)]
+enum TelemetryCommands {
+    /// Show current diagnostic reporting status and local queue size
+    Status,
+    /// Explicitly opt in to optional diagnostic reporting (basic or extended)
+    Enable {
+        #[arg(long)]
+        level: String,
+    },
+    /// Disable optional diagnostic reporting and clear unsent local events
+    Disable,
+    /// Preview sanitized local queued events
+    Preview,
+    /// Export a sanitized local diagnostic bundle without transmitting it
+    Export {
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Clear all unsent local diagnostic events
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -2345,6 +2387,8 @@ fn run(cli: Cli) -> Result<i32, String> {
         Commands::Catalog { subcommand } => run_catalog(subcommand, cli.json),
         Commands::Agent { subcommand } => run_agent(subcommand, cli.json),
         Commands::Storage { subcommand, path } => run_storage(subcommand, path, cli.json),
+        Commands::Legal { subcommand } => run_legal(subcommand, cli.json),
+        Commands::Telemetry { subcommand } => run_telemetry(subcommand, cli.json),
     }
 }
 
@@ -3351,5 +3395,108 @@ mod tests {
             assert!(Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
         }
         assert!(Cli::try_parse_from(["ulvo", "run"]).is_err());
+    }
+}
+
+
+fn run_legal(sub: LegalCommands, json: bool) -> Result<i32, String> {
+    let (doc_name, content) = match sub {
+        LegalCommands::License => ("LICENSE", include_str!("../../../LICENSE")),
+        LegalCommands::Terms => ("TERMS_OF_USE.md", include_str!("../../../TERMS_OF_USE.md")),
+        LegalCommands::Privacy => ("PRIVACY_POLICY.md", include_str!("../../../PRIVACY_POLICY.md")),
+    };
+    if json {
+        let out = serde_json::json!({
+            "product": "ulvo",
+            "document": doc_name,
+            "content": content,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+    } else {
+        println!("{}", content);
+    }
+    Ok(0)
+}
+
+fn run_telemetry(sub: TelemetryCommands, json: bool) -> Result<i32, String> {
+    use ulvo_core::telemetry::{
+        clear_queue, default_telemetry_dir, export_manual_bundle, preview_queue,
+        set_telemetry_level, telemetry_status, TelemetryLevel,
+    };
+    let dir = default_telemetry_dir();
+    match sub {
+        TelemetryCommands::Status => {
+            let st = telemetry_status(&dir);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?);
+            } else {
+                println!(
+                    "ULVO Telemetry: {:?} (effective_enabled={}, policy={}, queued={}, bytes={}/{}, endpoint_configured={})",
+                    st.level, st.effective_enabled, st.policy_version, st.queued_event_count,
+                    st.queue_bytes, st.max_queue_bytes, st.endpoint_configured
+                );
+            }
+            Ok(0)
+        }
+        TelemetryCommands::Enable { level } => {
+            let parsed = match level.to_ascii_lowercase().as_str() {
+                "basic" => TelemetryLevel::Basic,
+                "extended" => TelemetryLevel::Extended,
+                _ => return Err("Invalid telemetry level; expected 'basic' or 'extended'.".to_string()),
+            };
+            let pol = set_telemetry_level(&dir, parsed)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&pol).map_err(|e| e.to_string())?);
+            } else {
+                println!("ULVO optional diagnostic reporting enabled at level {:?} (policy {}).", pol.level, pol.policy_version);
+            }
+            Ok(0)
+        }
+        TelemetryCommands::Disable => {
+            let pol = set_telemetry_level(&dir, TelemetryLevel::Off)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&pol).map_err(|e| e.to_string())?);
+            } else {
+                println!("ULVO optional diagnostic reporting disabled and unsent local queue cleared.");
+            }
+            Ok(0)
+        }
+        TelemetryCommands::Preview => {
+            let evs = preview_queue(&dir);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&evs).map_err(|e| e.to_string())?);
+            } else if evs.is_empty() {
+                println!("No unsent diagnostic events queued.");
+            } else {
+                for ev in &evs {
+                    println!("- {} [{}] outcome={}", ev.event, ev.product_version, ev.outcome);
+                }
+            }
+            Ok(0)
+        }
+        TelemetryCommands::Export { output } => {
+            let bundle = export_manual_bundle(&dir, env!("CARGO_PKG_VERSION"));
+            let rendered = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+            if let Some(out_path) = output {
+                std::fs::write(&out_path, &rendered).map_err(|e| e.to_string())?;
+                if json {
+                    println!("{}", serde_json::json!({"exported_path": out_path, "bundle_sha256": bundle.bundle_sha256, "transmitted": false}));
+                } else {
+                    println!("Exported local diagnostic bundle to {} (SHA-256: {}, transmitted=false).", out_path.display(), bundle.bundle_sha256);
+                }
+            } else {
+                println!("{}", rendered);
+            }
+            Ok(0)
+        }
+        TelemetryCommands::Clear => {
+            let cleared = clear_queue(&dir)?;
+            if json {
+                println!("{}", serde_json::json!({"cleared_events": cleared}));
+            } else {
+                println!("Cleared {} queued diagnostic event(s).", cleared);
+            }
+            Ok(0)
+        }
     }
 }

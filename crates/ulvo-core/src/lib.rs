@@ -190,3 +190,4 @@ mod tests {
         assert_eq!(deduplicate(vec![b, c, a]).len(), 1);
     }
 }
+pub mod telemetry;

@@ -383,6 +383,53 @@ fn get_agent_diagnostics(state: State<'_, DesktopState>) -> Result<AgentDiagnost
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+#[tauri::command]
+fn get_telemetry_status() -> Result<ulvo_core::telemetry::TelemetryStatusReport, String> {
+    let dir = ulvo_core::telemetry::default_telemetry_dir();
+    Ok(ulvo_core::telemetry::telemetry_status(&dir))
+}
+
+#[tauri::command]
+fn set_telemetry_level(level: String) -> Result<ulvo_core::telemetry::TelemetryPolicy, String> {
+    let parsed = match level.to_ascii_lowercase().as_str() {
+        "off" => ulvo_core::telemetry::TelemetryLevel::Off,
+        "basic" => ulvo_core::telemetry::TelemetryLevel::Basic,
+        "extended" => ulvo_core::telemetry::TelemetryLevel::Extended,
+        _ => return Err("Invalid telemetry level; expected off, basic, or extended.".to_string()),
+    };
+    let dir = ulvo_core::telemetry::default_telemetry_dir();
+    ulvo_core::telemetry::set_telemetry_level(&dir, parsed)
+}
+
+#[tauri::command]
+fn preview_telemetry_queue() -> Result<Vec<ulvo_core::telemetry::UlvoTelemetryEvent>, String> {
+    let dir = ulvo_core::telemetry::default_telemetry_dir();
+    Ok(ulvo_core::telemetry::preview_queue(&dir))
+}
+
+#[tauri::command]
+fn clear_telemetry_queue() -> Result<usize, String> {
+    let dir = ulvo_core::telemetry::default_telemetry_dir();
+    ulvo_core::telemetry::clear_queue(&dir)
+}
+
+#[tauri::command]
+fn export_diagnostic_bundle() -> Result<ulvo_core::telemetry::ManualDiagnosticBundle, String> {
+    let dir = ulvo_core::telemetry::default_telemetry_dir();
+    Ok(ulvo_core::telemetry::export_manual_bundle(&dir, env!("CARGO_PKG_VERSION")))
+}
+
+#[tauri::command]
+fn get_legal_document(doc: String) -> Result<String, String> {
+    match doc.to_ascii_lowercase().as_str() {
+        "license" => Ok(include_str!("../../../../LICENSE").to_string()),
+        "terms" => Ok(include_str!("../../../../TERMS_OF_USE.md").to_string()),
+        "privacy" => Ok(include_str!("../../../../PRIVACY_POLICY.md").to_string()),
+        _ => Err("Unknown legal document; expected license, terms, or privacy.".to_string()),
+    }
+}
+
 pub fn run() {
     // A failed configured root must never become an unrelated writable vault.
     // Resolve before constructing services, logging, watchers or agent clients.
@@ -467,6 +514,12 @@ pub fn run() {
             get_gpu_telemetry,
             audit_environments,
             preview_reclaim_environments,
+            get_telemetry_status,
+            set_telemetry_level,
+            preview_telemetry_queue,
+            clear_telemetry_queue,
+            export_diagnostic_bundle,
+            get_legal_document,
             apply_reclaim_environments,
             reclaim_environments,
             get_user_preferences,

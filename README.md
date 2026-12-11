@@ -87,3 +87,16 @@ See [docs/INSTALLATION.md](docs/INSTALLATION.md) for full install, upgrade, and 
 ## License
 
 ULVO is licensed under the [MIT License](LICENSE).
+
+## Legal, Privacy & Optional Diagnostics
+
+ULVO operates **locally by default** with optional diagnostic reporting set to **`off`**. No optional telemetry is collected or transmitted without explicit user opt-in.
+
+- [MIT License](./LICENSE)
+- [Terms of Use](./TERMS_OF_USE.md)
+- [Privacy Policy](./PRIVACY_POLICY.md)
+- [Telemetry Overview](./TELEMETRY.md) & [Data Inventory](./docs/privacy/DATA_INVENTORY.md)
+- [Security Policy](./SECURITY.md)
+- [Third-Party Notices](./THIRD_PARTY_NOTICES.md)
+
+Manage local preferences anytime via `ulvo telemetry status --json`, `ulvo telemetry enable --level basic|extended`, `ulvo telemetry disable`, `ulvo telemetry preview`, `ulvo telemetry export`, `ulvo legal privacy`, or `Settings -> Privacy & Diagnostics` in ULVO Desktop.

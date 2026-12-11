@@ -1,3 +1,4 @@
+import { PrivacyView } from "./views/PrivacyView";
 import { ExecutionPanel } from "./views/ExecutionPanel";
 import { SessionsPanel } from "./views/SessionsPanel";
 import { useState, useEffect } from "react";
@@ -1133,6 +1134,7 @@ function App() {
           {/* TAB 9: SETTINGS */}
           {activeTab === "settings" && preferences && (
             <div>
+          <PrivacyView />
               <div className="card">
                 <div className="card-header">
                   <div className="card-title">ULVO Vault & Gateway Configuration</div>
