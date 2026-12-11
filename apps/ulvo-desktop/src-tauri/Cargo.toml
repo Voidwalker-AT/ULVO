@@ -1,6 +1,6 @@
 [package]
 name = "ulvo-desktop"
-version = "1.5.2"
+version = "1.5.3"
 description = "ULVO Control Center"
 authors = ["Voidwalker-AT <anmol392005@gmail.com>"]
 edition = "2021"

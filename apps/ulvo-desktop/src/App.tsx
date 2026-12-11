@@ -4,6 +4,7 @@ import { SessionsPanel } from "./views/SessionsPanel";
 import { useState, useEffect } from "react";
 import { invoke } from "./commands";
 import { listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 import "./App.css";
 import AdoptionView from "./AdoptionView";
 import SetupWizard, { SetupStatus } from "./SetupWizard";
@@ -44,6 +45,8 @@ function App() {
   const [discoveryAllowed, setDiscoveryAllowed] = useState(false);
   const [operationLogs, setOperationLogs] = useState<{ operation_id: string; component: string; classification: string; message: string }[]>([]);
   const [activeTab, setActiveTab] = useState<ViewTab>("dashboard");
+  const [appVersion, setAppVersion] = useState<string>("");
+  useEffect(() => { getVersion().then(setAppVersion).catch(() => {}); }, []);
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState("Ready");
 
@@ -71,7 +74,7 @@ function App() {
   const [doctorOutput, setDoctorOutput] = useState<string>("");
   const [gcPreviewOutput, setGcPreviewOutput] = useState<string>("");
   const [activityLog, setActivityLog] = useState<string[]>([
-    "[SYSTEM] ULVO Control Center v1.4.0 initialized.",
+    "[SYSTEM] ULVO Control Center initialized.",
     "[GATEWAY] Vault configuration is resolved locally. Persistent operation details are available below.",
   ]);
 
@@ -428,7 +431,7 @@ function App() {
           </svg>
           <div className="brand-title">
             ULVO CONTROL CENTER
-            <span className="version-badge">v1.4.0</span>
+            <span className="version-badge" data-testid="desktop-version-badge">{appVersion ? `v${appVersion}` : "Desktop"}</span>
           </div>
         </div>
 

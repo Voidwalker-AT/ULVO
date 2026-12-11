@@ -42,10 +42,10 @@ scoop install ulvo-utavo/ulvo
 
 ### Windows Installer & Portable ZIP
 
-Download the latest release from [GitHub Releases](https://github.com/Voidwalker-AT/ULVO/releases/tag/v1.5.2) and verify against `SHA256SUMS.txt`:
+Download the latest release from [GitHub Releases](https://github.com/Voidwalker-AT/ULVO/releases/tag/v1.5.3) and verify against `SHA256SUMS.txt`:
 
-- **Installer (per-user, unsigned)**: `ULVO-v1.5.2-windows-x64-setup.exe`
-- **Portable Archive**: `ULVO-v1.5.2-windows-x64-portable.zip` (contains `ulvo.exe`, `ulvo-agent.exe`, `ulvo-desktop.exe`, and `WebView2Loader.dll`)
+- **Installer (per-user, unsigned)**: `ULVO-v1.5.3-windows-x64-setup.exe`
+- **Portable Archive**: `ULVO-v1.5.3-windows-x64-portable.zip` (contains `ulvo.exe`, `ulvo-agent.exe`, `ulvo-desktop.exe`, and `WebView2Loader.dll`)
 
 > **WinGet**: Submission PR [`microsoft/winget-pkgs#503310`](https://github.com/microsoft/winget-pkgs/pull/503310) has passed automated validation and is awaiting community review.
 
