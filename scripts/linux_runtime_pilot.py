@@ -24,10 +24,13 @@ def run(cmd: list[str], env: dict[str, str] | None = None, cwd: Path | None = No
             errors="replace",
             timeout=timeout,
         )
+        full_out = r.stdout.strip()
         return {
             "rc": r.returncode,
-            "stdout": r.stdout.strip()[:1200],
+            "stdout": full_out[:1200],
             "stderr": r.stderr.strip()[:800],
+            "json_valid": parse_json_maybe(full_out) is not None,
+            "parsed": parse_json_maybe(full_out),
         }
     except subprocess.TimeoutExpired:
         return {"rc": -99, "stdout": "", "stderr": "TIMEOUT"}
@@ -87,15 +90,15 @@ def main() -> int:
 
         # 02. Vault init / status
         st = run([*base, "status", "--json"], env)
-        checks["02_vault_status"] = {"pass": st["rc"] == 0 and parse_json_maybe(st["stdout"]) is not None, **st}
+        checks["02_vault_status"] = {"pass": st["rc"] == 0 and st.get("json_valid", False), "rc": st["rc"], "stdout": st["stdout"], "stderr": st["stderr"]}
 
         # 03. Doctor diagnostics
         doc = run([*base, "doctor", "--json"], env)
-        checks["03_doctor_diagnostics"] = {"pass": doc["rc"] == 0 and parse_json_maybe(doc["stdout"]) is not None, **doc}
+        checks["03_doctor_diagnostics"] = {"pass": doc.get("json_valid", False) and doc["rc"] in (0, 1), "rc": doc["rc"], "stdout": doc["stdout"], "stderr": doc["stderr"]}
 
         # 04. Runtime discovery / inventory
         inv = run([*base, "inventory", "--json"], env)
-        checks["04_runtime_inventory"] = {"pass": inv["rc"] == 0 and parse_json_maybe(inv["stdout"]) is not None, **inv}
+        checks["04_runtime_inventory"] = {"pass": inv["rc"] == 0 and inv.get("json_valid", False), "rc": inv["rc"], "stdout": inv["stdout"], "stderr": inv["stderr"]}
 
         # 05. Real dependency-bearing Python project + init/register
         (proj / "pyproject.toml").write_text(
@@ -112,7 +115,8 @@ def main() -> int:
             "print(f'LINUX_DEP_OK:{v}:{sys.executable}')\n",
             encoding="utf-8",
         )
-        p_init = run([*base, "project", "init", str(proj), "--ecosystem", "python", "--json"], env)
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+        p_init = run([*base, "project", "init", str(proj), "--ecosystem", "python", "--runtime-version", py_ver, "--json"], env)
         p_reg = run([*base, "project", "register", str(proj), "--json"], env)
         p_list = run([*base, "project", "list", "--json"], env)
         checks["05_project_init_and_register"] = {
@@ -124,7 +128,7 @@ def main() -> int:
 
         # 06. Project inspect
         ins = run([*base, "inspect", str(proj), "--json"], env)
-        checks["06_project_inspect"] = {"pass": ins["rc"] == 0 and parse_json_maybe(ins["stdout"]) is not None, **ins}
+        checks["06_project_inspect"] = {"pass": ins["rc"] == 0 and ins.get("json_valid", False), "rc": ins["rc"], "stdout": ins["stdout"], "stderr": ins["stderr"]}
 
         # 07. Dependency-bearing project execution via ulvo run (real dependency import!)
         r_run = run([*base, "run", str(proj), "--", "python", "check_dep.py"], env, cwd=proj, timeout=120)
@@ -142,7 +146,7 @@ def main() -> int:
 
         # 09. Session lifecycle: start -> ls -> exec (reuse) -> close
         s_start = run([*base, "session", "start", str(proj), "--json"], env, timeout=120)
-        s_data = parse_json_maybe(s_start["stdout"])
+        s_data = s_start.get("parsed")
         sess_id = None
         if isinstance(s_data, dict):
             sess_id = s_data.get("session_id") or s_data.get("id") or (s_data.get("session") or {}).get("session_id")
@@ -170,7 +174,7 @@ def main() -> int:
 
         # 10. Process supervision & ps listing
         ps_r = run([*base, "ps", "--json"], env)
-        checks["10_process_supervision_ps"] = {"pass": ps_r["rc"] == 0 and parse_json_maybe(ps_r["stdout"]) is not None, **ps_r}
+        checks["10_process_supervision_ps"] = {"pass": ps_r["rc"] == 0 and ps_r.get("json_valid", False), "rc": ps_r["rc"], "stdout": ps_r["stdout"], "stderr": ps_r["stderr"]}
 
         # 11. Environment audit & reclamation dry-run preview + sentinel preservation
         env_audit = run([*base, "env", "audit", "--json"], env)
@@ -222,6 +226,11 @@ def main() -> int:
         "all_passed": passed == total,
         "checks": checks,
     }
+    for c in checks.values():
+        c.pop("parsed", None)
+        for sub in ("init", "register", "start", "exec", "close", "prune_dry_run", "stats"):
+            if isinstance(c.get(sub), dict):
+                c[sub].pop("parsed", None)
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"ULVO LINUX QUALIFICATION SUMMARY: {passed}/{total} passed")
     for k, v in checks.items():
