@@ -4,7 +4,7 @@ struct OwnedChild(Child);
 impl Drop for OwnedChild{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
 #[test]
 fn verified_metadata_wrong_native_peer_withholds_token_on_wire(){
-    let audit=Path::new("E:/Workspace/Audits/ULVO/Phase4TCPReliabilityRepair");ulvo_adapters::reject_links(audit).unwrap();
+    let audit_buf=std::env::var_os("ULVO_PHASE4_TCP_AUDIT_ROOT").map(PathBuf::from).unwrap_or_else(||std::env::temp_dir().join("ulvo_phase4_tcp_reliability_repair")); let audit=audit_buf.as_path(); ulvo_adapters::reject_links(audit).unwrap();
     fs::create_dir_all(audit).unwrap();ulvo_adapters::reject_links(audit).unwrap();
     let root=audit.join(format!("_wire_{}_{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&root).unwrap();
     fs::write(root.join("OWNER"),b"ULVO_PHASE4R_WIRE_FIXTURE").unwrap();
