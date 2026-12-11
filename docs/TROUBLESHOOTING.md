@@ -11,3 +11,18 @@ The packaged root installer/uninstaller is experimental and not accepted for thi
 For an offline GUI failure, check that WebView2 Evergreen is installed. The portable archive contains production assets and its loader, not a WebView2 runtime installer. CLI logs and setup remain available. If discovery is partial or permissions are denied, supply explicit project/workspace paths; do not grant broader access to make an inventory appear complete.
 
 Retirement remains blocked without real project execution, consumer identification, native metadata preservation, ABI/GPU checks and a tested rollback receipt. A successful resolver call or connector write is insufficient. No external runtime or legacy environment removal is authorized by setup consent.
+
+## Agent IPC Port Exclusion (`os error 10013` on Windows)
+If `ulvo-agent run` fails to bind `127.0.0.1:48590` with Windows `os error 10013`, Hyper-V / WinNAT has reserved that port range. Pass an explicit port outside excluded ranges:
+```powershell
+ulvo-agent run --port 59721 --vault <VAULT_ROOT>
+```
+`ulvo-agent status`, `reconcile`, and `stop` automatically discover the active port from `<VAULT_ROOT>/agent.instance.json`.
+
+## Clean Installation & Verification
+To verify a standalone installation outside any source checkout:
+```powershell
+ulvo --version
+ulvo --json status
+ulvo --json doctor
+```
