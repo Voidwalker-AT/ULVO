@@ -1,130 +1,233 @@
 #!/usr/bin/env python3
-"""Bounded Ubuntu x64 ULVO Linux CLI Runtime Portability Pilot (20 checks)."""
+"""Corrected Ubuntu x64 ULVO Linux CLI Runtime Qualification Harness (15-point real lifecycle)."""
+from __future__ import annotations
+
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-def run(cmd, env=None, cwd=None, timeout=60):
+
+def run(cmd: list[str], env: dict[str, str] | None = None, cwd: Path | None = None, timeout: int = 90) -> dict:
     try:
-        r = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout)
-        return {"rc": r.returncode, "stdout": r.stdout.strip()[:600], "stderr": r.stderr.strip()[:400]}
+        r = subprocess.run(
+            cmd,
+            env=env,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return {
+            "rc": r.returncode,
+            "stdout": r.stdout.strip()[:1200],
+            "stderr": r.stderr.strip()[:800],
+        }
     except subprocess.TimeoutExpired:
         return {"rc": -99, "stdout": "", "stderr": "TIMEOUT"}
-    except Exception as e:
-        return {"rc": -1, "stdout": "", "stderr": str(e)}
+    except Exception as exc:
+        return {"rc": -1, "stdout": "", "stderr": str(exc)}
+
+
+def parse_json_maybe(text: str):
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
 
 def main() -> int:
-    ulvo_bin = sys.argv[1]
-    out_json = Path(sys.argv[2])
-    checks = {}
-    with tempfile.TemporaryDirectory(prefix="ulvo_linux_pilot_") as td:
-        root = Path(td)
+    if len(sys.argv) < 3:
+        print("Usage: linux_runtime_pilot.py <ulvo_bin> <out_json>", file=sys.stderr)
+        return 2
+
+    ulvo_bin = str(Path(sys.argv[1]).resolve())
+    out_json = Path(sys.argv[2]).resolve()
+    if not Path(ulvo_bin).exists():
+        print(f"ERROR: ulvo binary not found at {ulvo_bin}", file=sys.stderr)
+        return 2
+
+    checks: dict[str, dict] = {}
+    uv_path = shutil.which("uv")
+    py_path = shutil.which("python3")
+
+    with tempfile.TemporaryDirectory(prefix="ulvo_linux_qual_") as td:
+        root = Path(td).resolve()
         vault = root / "vault"
         cfg = root / "cfg"
-        proj = root / "proj"
+        proj = root / "dep_project"
+        sentinel_file = root / "UNRELATED_SENTINEL.txt"
         vault.mkdir()
         cfg.mkdir()
         proj.mkdir()
+        sentinel_file.write_text("DO_NOT_TOUCH_SENTINEL\n", encoding="utf-8")
 
         env = os.environ.copy()
         env["ULVO_VAULT_ROOT"] = str(vault)
         env["ULVO_CONFIG_ROOT"] = str(cfg)
-
         base = [ulvo_bin, "--vault-root", str(vault), "--config-root", str(cfg)]
 
-        # 1. CLI --version and --help
+        # 01. CLI --version and --help
         v = run([ulvo_bin, "--version"], env)
         h = run([ulvo_bin, "--help"], env)
-        checks["01_cli_version_and_help"] = {"pass": v["rc"] == 0 and h["rc"] == 0, "version": v["stdout"]}
+        checks["01_cli_version_and_help"] = {
+            "pass": v["rc"] == 0 and h["rc"] == 0 and "ulvo" in v["stdout"].lower(),
+            "version": v["stdout"],
+            "uv_on_path": uv_path,
+            "python3_on_path": py_path,
+        }
 
-        # 2. Vault init / status
+        # 02. Vault init / status
         st = run([*base, "status", "--json"], env)
-        checks["02_vault_init_status"] = {"pass": st["rc"] == 0, **st}
+        checks["02_vault_status"] = {"pass": st["rc"] == 0 and parse_json_maybe(st["stdout"]) is not None, **st}
 
-        # 3. Vault path resolution (doctor)
+        # 03. Doctor diagnostics
         doc = run([*base, "doctor", "--json"], env)
-        checks["03_vault_path_resolution_doctor"] = {"pass": doc["rc"] == 0, **doc}
+        checks["03_doctor_diagnostics"] = {"pass": doc["rc"] == 0 and parse_json_maybe(doc["stdout"]) is not None, **doc}
 
-        # 4. Runtime discovery (inventory / catalog)
+        # 04. Runtime discovery / inventory
         inv = run([*base, "inventory", "--json"], env)
-        checks["04_runtime_discovery_inventory"] = {"pass": inv["rc"] == 0, **inv}
+        checks["04_runtime_inventory"] = {"pass": inv["rc"] == 0 and parse_json_maybe(inv["stdout"]) is not None, **inv}
 
-        # Create minimal Python project + ULVO connector
-        (proj / ".ulvo").mkdir()
-        (proj / "pyproject.toml").write_text("[project]\nname = 'linux_pilot'\nversion = '0.1.0'\ndependencies = []\n", encoding="utf-8")
-        (proj / ".ulvo" / "manifest.toml").write_text(
-            "schema_version = 1\n[project]\nname = 'linux_pilot'\nversion = '0.1.0'\necosystem = 'python'\n"
-            "[runtimes]\npython = '>=3.10'\n[python]\ninstall_project = false\n",
+        # 05. Real dependency-bearing Python project + init/register
+        (proj / "pyproject.toml").write_text(
+            "[project]\n"
+            "name = 'ulvo-linux-qual'\n"
+            "version = '0.1.0'\n"
+            "requires-python = '>=3.10'\n"
+            "dependencies = ['packaging>=24.0']\n",
             encoding="utf-8",
         )
-        (proj / "hello.py").write_text("import sys; print('LINUX_PILOT_OK', sys.version_info[:2])\n", encoding="utf-8")
+        (proj / "check_dep.py").write_text(
+            "import sys, packaging.version\n"
+            "v = packaging.version.Version('1.5.2')\n"
+            "print(f'LINUX_DEP_OK:{v}:{sys.executable}')\n",
+            encoding="utf-8",
+        )
+        p_init = run([*base, "project", "init", str(proj), "--ecosystem", "python", "--json"], env)
+        p_reg = run([*base, "project", "register", str(proj), "--json"], env)
+        p_list = run([*base, "project", "list", "--json"], env)
+        checks["05_project_init_and_register"] = {
+            "pass": p_init["rc"] == 0 and p_reg["rc"] == 0 and p_list["rc"] == 0 and (proj / ".ulvo" / "manifest.toml").exists(),
+            "init": p_init,
+            "register": p_reg,
+            "list_rc": p_list["rc"],
+        }
 
-        # 5. Basic Python runtime execution via ulvo run
-        r5 = run([*base, "run", "--project", str(proj), "--", "python3", "hello.py"], env, cwd=proj)
-        checks["05_basic_python_execution"] = {"pass": r5["rc"] == 0 and "LINUX_PILOT_OK" in r5["stdout"], **r5}
+        # 06. Project inspect
+        ins = run([*base, "inspect", str(proj), "--json"], env)
+        checks["06_project_inspect"] = {"pass": ins["rc"] == 0 and parse_json_maybe(ins["stdout"]) is not None, **ins}
 
-        # 6. Dependency-bearing execution (stdlib/pytest check)
-        r6 = run([*base, "exec", "--project", str(proj), "--", "python3", "-c", "import json; print('EXEC_OK')"], env, cwd=proj)
-        checks["06_exec_gateway"] = {"pass": r6["rc"] == 0 and "EXEC_OK" in r6["stdout"], **r6}
+        # 07. Dependency-bearing project execution via ulvo run (real dependency import!)
+        r_run = run([*base, "run", str(proj), "--", "python", "check_dep.py"], env, cwd=proj, timeout=120)
+        checks["07_dependency_bearing_run"] = {
+            "pass": r_run["rc"] == 0 and "LINUX_DEP_OK:1.5.2:" in r_run["stdout"],
+            **r_run,
+        }
 
-        # 7. Project inspect
-        r7 = run([*base, "inspect", str(proj), "--json"], env)
-        checks["07_project_inspect"] = {"pass": r7["rc"] == 0, **r7}
+        # 08. Unified execution gateway via ulvo exec
+        r_exec = run([*base, "exec", "--", "python3", "-c", "import json; print('GATEWAY_EXEC_OK')"], env, cwd=proj)
+        checks["08_gateway_exec"] = {
+            "pass": r_exec["rc"] == 0 and "GATEWAY_EXEC_OK" in r_exec["stdout"],
+            **r_exec,
+        }
 
-        # 8-9. Session start / list / close & cleanup
-        s_start = run([*base, "session", "list", "--json"], env)
-        checks["08_09_session_management"] = {"pass": s_start["rc"] == 0, **s_start}
+        # 09. Session lifecycle: start -> ls -> exec (reuse) -> close
+        s_start = run([*base, "session", "start", str(proj), "--json"], env, timeout=120)
+        s_data = parse_json_maybe(s_start["stdout"])
+        sess_id = None
+        if isinstance(s_data, dict):
+            sess_id = s_data.get("session_id") or s_data.get("id") or (s_data.get("session") or {}).get("session_id")
+        s_ls = run([*base, "session", "ls", "--json"], env)
+        s_exec = {"rc": -1, "stdout": "", "stderr": "no session_id"}
+        s_close = {"rc": -1, "stdout": "", "stderr": "no session_id"}
+        if sess_id:
+            s_exec = run([*base, "session", "exec", str(sess_id), "--", "python", "check_dep.py"], env, cwd=proj)
+            s_close = run([*base, "session", "close", str(sess_id), "--json"], env)
+        checks["09_session_start_reuse_close"] = {
+            "pass": (
+                s_start["rc"] == 0
+                and bool(sess_id)
+                and s_ls["rc"] == 0
+                and s_exec["rc"] == 0
+                and "LINUX_DEP_OK:1.5.2:" in s_exec["stdout"]
+                and s_close["rc"] == 0
+            ),
+            "session_id": sess_id,
+            "start": s_start,
+            "ls_rc": s_ls["rc"],
+            "exec": s_exec,
+            "close": s_close,
+        }
 
-        # 10-11. Process supervision / ps
+        # 10. Process supervision & ps listing
         ps_r = run([*base, "ps", "--json"], env)
-        checks["10_11_process_supervision_ps"] = {"pass": ps_r["rc"] == 0, **ps_r}
+        checks["10_process_supervision_ps"] = {"pass": ps_r["rc"] == 0 and parse_json_maybe(ps_r["stdout"]) is not None, **ps_r}
 
-        # 12-13. Env / vault lease inspection
-        env_r = run([*base, "env", "--json"], env)
-        checks["12_13_env_lease_handling"] = {"pass": env_r["rc"] == 0, **env_r}
+        # 11. Environment audit & reclamation dry-run preview + sentinel preservation
+        env_audit = run([*base, "env", "audit", "--json"], env)
+        env_prune_dry = run([*base, "env", "prune", "--dry-run", "--json"], env)
+        sentinel_intact = sentinel_file.exists() and sentinel_file.read_text(encoding="utf-8") == "DO_NOT_TOUCH_SENTINEL\n"
+        checks["11_env_audit_reclaim_preview_and_sentinel"] = {
+            "pass": env_audit["rc"] == 0 and env_prune_dry["rc"] == 0 and sentinel_intact,
+            "audit_rc": env_audit["rc"],
+            "prune_dry_run": env_prune_dry,
+            "sentinel_intact": sentinel_intact,
+        }
 
-        # 14-15. Symlink containment & canonical isolation (vault inspect)
-        v_ins = run([*base, "vault", "--json"], env)
-        checks["14_15_vault_containment_inspect"] = {"pass": v_ins["rc"] == 0, **v_ins}
+        # 12. Vault list & stats
+        v_ls = run([*base, "vault", "list", "--json"], env)
+        v_st = run([*base, "vault", "stats", "--json"], env)
+        checks["12_vault_list_and_stats"] = {
+            "pass": v_ls["rc"] == 0 and v_st["rc"] == 0,
+            "list_rc": v_ls["rc"],
+            "stats": v_st,
+        }
 
-        # 16. Resource inventory (catalog)
+        # 13. Catalog & storage accounting
         cat = run([*base, "catalog", "--json"], env)
-        checks["16_resource_catalog"] = {"pass": cat["rc"] == 0, **cat}
-
-        # 17. Storage accounting
         stor = run([*base, "storage", "--json"], env)
-        checks["17_storage_accounting"] = {"pass": stor["rc"] == 0, **stor}
+        checks["13_catalog_and_storage"] = {
+            "pass": cat["rc"] == 0 and stor["rc"] == 0,
+            "catalog_rc": cat["rc"],
+            "storage_rc": stor["rc"],
+        }
 
-        # 18. Agent status
-        ag = run([*base, "agent", "status", "--json"], env)
-        checks["18_agent_ipc_status"] = {"pass": ag["rc"] == 0, **ag}
-
-        # 19. Telemetry default-off
+        # 14. Telemetry default-off
         tel = run([*base, "telemetry", "status", "--json"], env)
-        tel_off = (tel["rc"] == 0) and ('"off"' in tel["stdout"].lower())
-        checks["19_telemetry_default_off"] = {"pass": tel_off, **tel}
+        tel_json = parse_json_maybe(tel["stdout"]) or {}
+        tel_off = (tel["rc"] == 0) and (str(tel_json.get("level", "")).lower() == "off" or '"off"' in tel["stdout"].lower())
+        checks["14_telemetry_default_off"] = {"pass": tel_off, **tel}
 
-        # 20. No permanent project environments created in proj
+        # 15. No permanent project .venv / venv created inside target project
         no_perm_venv = not (proj / ".venv").exists() and not (proj / "venv").exists()
-        checks["20_no_permanent_project_envs"] = {"pass": no_perm_venv}
+        checks["15_no_permanent_project_envs"] = {"pass": no_perm_venv}
 
     passed = sum(1 for c in checks.values() if c.get("pass"))
+    total = len(checks)
     summary = {
         "platform": sys.platform,
         "ulvo_bin": ulvo_bin,
+        "uv_on_path": uv_path,
         "passed_count": passed,
-        "total_checks": len(checks),
+        "total_checks": total,
+        "all_passed": passed == total,
         "checks": checks,
     }
     out_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"ULVO LINUX PILOT SUMMARY: {passed}/{len(checks)} passed")
+    print(f"ULVO LINUX QUALIFICATION SUMMARY: {passed}/{total} passed")
     for k, v in checks.items():
-        print(f"  {k}: {'PASS' if v.get('pass') else 'FAIL'} (rc={v.get('rc')})")
-    return 0
+        print(f"  {k}: {'PASS' if v.get('pass') else 'FAIL'} (rc={v.get('rc', 'n/a')})")
+    return 0 if passed == total else 1
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

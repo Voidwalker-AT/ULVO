@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - phase8-linux-runtime-pilot
+      - v1.5.2-freeze
     tags:
       - 'v*'
   workflow_dispatch:
@@ -138,11 +139,18 @@ jobs:
       - name: Assess workspace CLI crates compilation on Linux x64
         run: cargo check -p ulvo-core -p ulvo-adapters -p ulvo-discovery -p ulvo-services -p ulvo-cli
 
-      - name: Run bounded ULVO Linux CLI runtime pilot (Ubuntu x64)
+      - name: Provision uv on PATH (Ubuntu x64)
         run: |
+          python3 -m pip install --user --upgrade uv || pipx install uv || (curl -LsSf https://astral.sh/uv/install.sh | sh)
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Run corrected 15-point ULVO Linux CLI qualification (Ubuntu x64)
+        run: |
+          which uv || true
           cargo build --bin ulvo
-          python3 scripts/linux_runtime_pilot.py target/debug/ulvo ulvo_linux_runtime_pilot.json
+          python3 scripts/linux_runtime_pilot.py "$PWD/target/debug/ulvo" "$PWD/ulvo_linux_runtime_pilot.json"
       - name: Upload ULVO Linux runtime pilot results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ulvo-linux-runtime-pilot
