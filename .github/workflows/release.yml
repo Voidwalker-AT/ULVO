@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - phase8-linux-runtime-pilot
     tags:
       - 'v*'
   workflow_dispatch:
@@ -136,3 +137,13 @@ jobs:
         run: cargo test -p ulvo-core -- --nocapture
       - name: Assess workspace CLI crates compilation on Linux x64
         run: cargo check -p ulvo-core -p ulvo-adapters -p ulvo-discovery -p ulvo-services -p ulvo-cli
+
+      - name: Run bounded ULVO Linux CLI runtime pilot (Ubuntu x64)
+        run: |
+          cargo build --bin ulvo
+          python3 scripts/linux_runtime_pilot.py target/debug/ulvo ulvo_linux_runtime_pilot.json
+      - name: Upload ULVO Linux runtime pilot results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ulvo-linux-runtime-pilot
+          path: ulvo_linux_runtime_pilot.json
