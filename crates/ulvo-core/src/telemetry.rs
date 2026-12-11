@@ -590,6 +590,7 @@ mod tests {
             consent_timestamp_unix: Some(100),
             allowed_categories: vec![],
             endpoint_url: None,
+            ..TelemetryPolicy::default()
         };
         fs::write(policy_path(&dir), serde_json::to_string(&old).unwrap()).unwrap();
         let (pol2, renew) = load_policy(&dir);
@@ -615,7 +616,6 @@ mod tests {
 
     #[test]
     fn test_phase2_disable_purge_failure_and_scenarios_a_through_m() {
-        use std::io::Read;
         use std::net::TcpListener;
         use std::thread;
 
