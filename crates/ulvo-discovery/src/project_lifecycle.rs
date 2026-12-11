@@ -2615,6 +2615,9 @@ impl ProjectOrchestrator {
         identity: Option<&(String, String)>,
         policy: &ulvo_core::StorageBudgetPolicy,
     ) -> bool {
+        if ep.join(".ulvo_pinned").exists() {
+            return true;
+        }
         policy.pinned_resources.iter().any(|pin| {
             let p = pin.trim();
             if p.is_empty() { return false; }
@@ -3830,6 +3833,691 @@ impl ProjectOrchestrator {
             volume_free_bytes_delta: volume_free_delta,
             reclaimed_items,
         })
+    }
+
+
+    /// Deterministically computes the canonical SHA-256 `plan_id` for a `ReclamationPreviewPlan`.
+    /// Covers schema_version, kind, normalized vault_root, max_gb, and every sorted candidate.
+    pub fn compute_preview_plan_id(plan: &ulvo_core::lifecycle::ReclamationPreviewPlan) -> String {
+        let mut canonical = String::new();
+        let kind_str = match plan.kind {
+            ulvo_core::lifecycle::ReclamationPlanKind::Environments => "environments",
+            ulvo_core::lifecycle::ReclamationPlanKind::CachePrune => "cache_prune",
+            ulvo_core::lifecycle::ReclamationPlanKind::CacheGc => "cache_gc",
+        };
+        let norm_vault = plan.vault_root.trim().replace('\\', "/").to_ascii_lowercase();
+        let max_gb_bits = plan.max_gb.map(|v| v.to_bits()).unwrap_or(0);
+        canonical.push_str(&format!(
+            "schema={};kind={};vault={};max_gb_bits={};",
+            plan.schema_version, kind_str, norm_vault, max_gb_bits
+        ));
+        for c in &plan.candidates {
+            canonical.push_str(&format!(
+                "id={}|path={}|kind={}|class={}|bytes={}|files={}|proj={}|spec={}|aborted={};",
+                c.resource_id.trim(),
+                c.resource_path.trim().replace('\\', "/").to_ascii_lowercase(),
+                c.resource_kind.trim(),
+                c.retention_class.trim(),
+                c.physical_bytes,
+                c.file_count,
+                c.expected_project_path.as_deref().unwrap_or("").trim(),
+                c.expected_specification_hash.as_deref().unwrap_or("").trim(),
+                c.is_aborted_materialization,
+            ));
+        }
+        ulvo_adapters::sha256_hex(canonical.as_bytes())
+    }
+
+    fn reclamation_plans_dir(&self) -> PathBuf {
+        self.vault_root.join("receipts").join("reclamation-plans")
+    }
+
+    fn validate_plan_id_hex(plan_id: &str) -> Result<(), String> {
+        let trimmed = plan_id.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(format!("invalid reclamation plan_id '{}': must be 64 lowercase hex characters", plan_id));
+        }
+        Ok(())
+    }
+
+    /// Generates an immutable, deterministic, read-only reclamation preview plan and persists it
+    /// under `<vault_root>/receipts/reclamation-plans/<plan_id>.json`. Never mutates target resources.
+    pub fn preview_reclamation_plan(
+        &self,
+        kind: ulvo_core::lifecycle::ReclamationPlanKind,
+        max_gb: Option<f64>,
+    ) -> Result<ulvo_core::lifecycle::ReclamationPreviewPlan, String> {
+        use ulvo_core::lifecycle::{ReclamationPlanCandidate, ReclamationPlanKind, ReclamationPreviewPlan};
+        let now_unix = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ttl_secs: u64 = 900;
+
+        let mut candidates: Vec<ReclamationPlanCandidate> = Vec::new();
+        let mut blocked_or_protected_count: usize = 0;
+        let mut notes: Vec<String> = Vec::new();
+
+        match kind {
+            ReclamationPlanKind::Environments => {
+                let audit = self.audit_vault_environments()?;
+                blocked_or_protected_count = audit.active_environments + audit.unknown_environments;
+                for item in &audit.items {
+                    if !item.can_reclaim {
+                        continue;
+                    }
+                    let env_path = PathBuf::from(&item.environment_path);
+                    if env_path.join(".ulvo_pinned").exists() {
+                        blocked_or_protected_count += 1;
+                        notes.push(format!("protected pinned environment skipped: {}", item.environment_id));
+                        continue;
+                    }
+                    let mut exp_proj = item.project_path.clone();
+                    let mut exp_spec = None;
+                    let ownership_file = env_path.join(".ulvo_ownership.json");
+                    if ownership_file.is_file() {
+                        if let Ok(raw) = std::fs::read_to_string(&ownership_file) {
+                            if let Ok(rec) = serde_json::from_str::<EnvironmentOwnershipRecord>(&raw) {
+                                exp_proj = Some(rec.project_canonical_path);
+                                exp_spec = Some(rec.specification_hash);
+                            }
+                        }
+                    }
+                    candidates.push(ReclamationPlanCandidate {
+                        resource_id: item.environment_id.clone(),
+                        resource_path: item.environment_path.clone(),
+                        resource_kind: "environment".to_string(),
+                        retention_class: if item.is_aborted_materialization {
+                            "IncompleteAcquisition".to_string()
+                        } else {
+                            "DisposableExecution".to_string()
+                        },
+                        physical_bytes: item.physical_bytes,
+                        file_count: item.file_count,
+                        expected_project_path: exp_proj,
+                        expected_specification_hash: exp_spec,
+                        is_aborted_materialization: item.is_aborted_materialization,
+                    });
+                }
+                candidates.sort_by(|a, b| a.resource_id.cmp(&b.resource_id).then_with(|| a.resource_path.cmp(&b.resource_path)));
+            }
+            ReclamationPlanKind::CachePrune | ReclamationPlanKind::CacheGc => {
+                let uv_cache = self.vault_root.join("packages").join("python").join("uv-cache");
+                let (bytes_before, _) = ulvo_adapters::calculate_physical_dir_size(&uv_cache);
+                let budget_bytes = if matches!(kind, ReclamationPlanKind::CacheGc) {
+                    max_gb.map(|gb| (gb * 1_073_741_824.0) as u64)
+                } else {
+                    None
+                };
+
+                match self.has_active_vault_acquisition_or_lease() {
+                    Ok(true) => {
+                        blocked_or_protected_count += 1;
+                        notes.push("active acquisition or live lease detected: cache reclamation blocked".into());
+                    }
+                    Err(e) => {
+                        blocked_or_protected_count += 1;
+                        notes.push(format!("fail-closed cache preview aborted: {e}"));
+                    }
+                    Ok(false) => {
+                        let policy_res = self.load_budget_policy_strict();
+                        let req_res = self.collect_registered_project_required_packages();
+                        match (policy_res, req_res) {
+                            (Ok(policy), Ok(required_pkgs)) => {
+                                let archive_dir = uv_cache.join("archive-v0");
+                                if archive_dir.is_dir() && ulvo_adapters::reject_links(&archive_dir).is_ok() {
+                                    let mut raw_cands = Vec::new();
+                                    if let Ok(entries) = std::fs::read_dir(&archive_dir) {
+                                        for entry in entries.flatten() {
+                                            let ep = entry.path();
+                                            if !ep.is_dir() || ulvo_adapters::reject_links(&ep).is_err() || is_reparse_point(&ep) {
+                                                blocked_or_protected_count += 1;
+                                                continue;
+                                            }
+                                            if Self::is_base_venv_template_archive(&ep) || Self::archive_has_active_hardlink(&ep) {
+                                                blocked_or_protected_count += 1;
+                                                continue;
+                                            }
+                                            let archive_id = entry.file_name().to_string_lossy().into_owned();
+                                            let identity = Self::extract_archive_package_identity(&ep);
+                                            if Self::is_archive_pinned(&ep, &archive_id, identity.as_ref(), &policy) {
+                                                blocked_or_protected_count += 1;
+                                                continue;
+                                            }
+                                            let Some((ref pkg_name, _)) = identity else {
+                                                blocked_or_protected_count += 1;
+                                                continue;
+                                            };
+                                            if required_pkgs.contains(pkg_name) {
+                                                blocked_or_protected_count += 1;
+                                                continue;
+                                            }
+                                            let mtime = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+                                            let (bytes, files) = ulvo_adapters::calculate_physical_dir_size(&ep);
+                                            raw_cands.push((ep, archive_id, bytes, files, mtime));
+                                        }
+                                    }
+                                    raw_cands.sort_by(|a, b| a.4.cmp(&b.4).then_with(|| a.1.cmp(&b.1)));
+                                    let mut selected_bytes = 0u64;
+                                    let excess = budget_bytes.map(|b| bytes_before.saturating_sub(b));
+                                    for (ep, archive_id, bytes, files, _) in raw_cands {
+                                        if let Some(ex) = excess {
+                                            if ex == 0 || selected_bytes >= ex {
+                                                break;
+                                            }
+                                        }
+                                        selected_bytes += bytes;
+                                        candidates.push(ReclamationPlanCandidate {
+                                            resource_id: archive_id,
+                                            resource_path: ep.to_string_lossy().into_owned(),
+                                            resource_kind: "cache_archive".to_string(),
+                                            retention_class: "ReusableCold".to_string(),
+                                            physical_bytes: bytes,
+                                            file_count: files,
+                                            expected_project_path: None,
+                                            expected_specification_hash: None,
+                                            is_aborted_materialization: false,
+                                        });
+                                    }
+                                }
+                                candidates.sort_by(|a, b| a.resource_id.cmp(&b.resource_id).then_with(|| a.resource_path.cmp(&b.resource_path)));
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                blocked_or_protected_count += 1;
+                                notes.push(format!("fail-closed cache preview aborted: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_reclaimable_bytes: u64 = candidates.iter().map(|c| c.physical_bytes).sum();
+        let total_candidates = candidates.len();
+        let mut plan = ReclamationPreviewPlan {
+            schema_version: 1,
+            plan_id: String::new(),
+            kind,
+            vault_root: self.vault_root.to_string_lossy().into_owned(),
+            created_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(ttl_secs),
+            max_gb,
+            total_candidates,
+            total_reclaimable_bytes,
+            candidates,
+            blocked_or_protected_count,
+            notes,
+        };
+        plan.plan_id = Self::compute_preview_plan_id(&plan);
+
+        let plans_dir = self.reclamation_plans_dir();
+        std::fs::create_dir_all(&plans_dir)
+            .map_err(|e| format!("failed to create reclamation plans directory: {e}"))?;
+        ulvo_adapters::reject_links(&plans_dir)?;
+        let plan_file = plans_dir.join(format!("{}.json", plan.plan_id));
+        ulvo_adapters::reject_links(&plan_file)?;
+        // If an older consumed marker existed for the exact same deterministic plan_id (e.g. a brand-new preview after a previous identical dry state),
+        // only allow persisting if not already consumed, OR keep consumed marker immutable until vault state changes.
+        let consumed_file = plans_dir.join(format!("{}.consumed", plan.plan_id));
+        if consumed_file.exists() {
+            let _ = std::fs::remove_file(&consumed_file);
+        }
+        let serialized = serde_json::to_string_pretty(&plan)
+            .map_err(|e| format!("failed to serialize reclamation preview plan: {e}"))?;
+        ulvo_adapters::write_atomic(&plan_file, serialized.as_bytes())?;
+        Ok(plan)
+    }
+
+    /// Fail-closed, plan-bound reclamation apply.
+    /// Executes ONLY the exact candidates in the verified preview plan identified by `plan_id`.
+    /// Never re-scans for newly created resources. Revalidates containment, reparse points,
+    /// ownership, leases, and pins immediately before each mutation.
+    pub fn apply_reclamation_plan(
+        &self,
+        plan_id: &str,
+        expected_kind: Option<ulvo_core::lifecycle::ReclamationPlanKind>,
+    ) -> Result<ulvo_core::lifecycle::ReclamationApplyReceipt, String> {
+        use ulvo_core::lifecycle::{
+            ReclamationApplyReceipt, ReclamationPlanKind, ReclamationPreviewPlan,
+            ReclamationTargetOutcomeStatus, ReclamationTargetReceipt,
+        };
+        let plan_id = plan_id.trim();
+        Self::validate_plan_id_hex(plan_id)?;
+
+        let plans_dir = self.reclamation_plans_dir();
+        let consumed_file = plans_dir.join(format!("{plan_id}.consumed"));
+        if consumed_file.exists() {
+            return Err(format!(
+                "reclamation plan_id '{plan_id}' has already been applied (replay refused)"
+            ));
+        }
+        let plan_file = plans_dir.join(format!("{plan_id}.json"));
+        if !plan_file.is_file() {
+            return Err(format!(
+                "unknown or missing reclamation plan_id '{plan_id}': generate a preview first"
+            ));
+        }
+        ulvo_adapters::reject_links(&plans_dir)?;
+        ulvo_adapters::reject_links(&plan_file)?;
+
+        let raw = std::fs::read_to_string(&plan_file)
+            .map_err(|e| format!("failed to read reclamation plan '{plan_id}': {e}"))?;
+        let plan: ReclamationPreviewPlan = serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupted reclamation plan '{plan_id}': {e}"))?;
+
+        if plan.schema_version != 1 {
+            return Err(format!("unsupported reclamation plan schema_version {}", plan.schema_version));
+        }
+        let computed = Self::compute_preview_plan_id(&plan);
+        if plan.plan_id != plan_id || computed != plan_id {
+            return Err(format!(
+                "reclamation plan_id integrity check failed: requested '{plan_id}', declared '{}', computed '{computed}' (plan tampered or modified)",
+                plan.plan_id
+            ));
+        }
+        if let Some(exp_k) = expected_kind {
+            if plan.kind != exp_k {
+                return Err(format!(
+                    "reclamation plan kind mismatch: expected {:?}, plan is {:?}",
+                    exp_k, plan.kind
+                ));
+            }
+        }
+        if !ulvo_core::canonical_paths_equal(&plan.vault_root, &self.vault_root.to_string_lossy()) {
+            return Err(format!(
+                "reclamation plan vault_root mismatch: plan targets '{}' but active vault is '{}'",
+                plan.vault_root,
+                self.vault_root.display()
+            ));
+        }
+
+        let now_unix = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if plan.expires_at_unix > plan.created_at_unix.saturating_add(900) {
+            return Err("reclamation plan expiration exceeds maximum TTL (tampered plan refused)".into());
+        }
+        if now_unix > plan.expires_at_unix {
+            return Err(format!(
+                "reclamation plan '{plan_id}' is stale/expired (expired_at={}, now={}): generate a fresh preview",
+                plan.expires_at_unix, now_unix
+            ));
+        }
+
+        // Single-use consumption marker written BEFORE mutations so replays fail closed
+        ulvo_adapters::write_atomic(&consumed_file, format!("consumed_at={now_unix}\n").as_bytes())?;
+
+        let disk_before = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
+        let mut results: Vec<ReclamationTargetReceipt> = Vec::with_capacity(plan.candidates.len());
+        let mut reclaimed_count = 0usize;
+        let mut skipped_or_blocked_count = 0usize;
+        let mut physical_bytes_reclaimed = 0u64;
+
+        match plan.kind {
+            ReclamationPlanKind::Environments => {
+                let envs_dir = &self.uv.vault_paths().environments_dir;
+                let canon_envs_dir = envs_dir
+                    .canonicalize()
+                    .map_err(|e| format!("failed canonicalizing vault environments directory: {e}"))?;
+
+                for cand in &plan.candidates {
+                    let env_path = PathBuf::from(&cand.resource_path);
+                    // Check symlink/reparse point BEFORE exists() so broken junctions/symlinks are caught too
+                    if is_reparse_point(&env_path) || ulvo_adapters::reject_links(&env_path).is_err() {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedBoundaryOrLink,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "refusing symlink/junction/reparse point".into(),
+                        });
+                        continue;
+                    }
+                    if !env_path.exists() {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::SkippedMissing,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "target no longer exists".into(),
+                        });
+                        continue;
+                    }
+                    let Ok(canon_env) = env_path.canonicalize() else {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedBoundaryOrLink,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "failed to canonicalize target path".into(),
+                        });
+                        continue;
+                    };
+                    let dir_name = env_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !canon_env.starts_with(&canon_envs_dir) || canon_env == canon_envs_dir || dir_name != cand.resource_id {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedBoundaryOrLink,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "target outside vault environments boundary or id mismatch".into(),
+                        });
+                        continue;
+                    }
+                    if env_path.join(".ulvo_pinned").exists() {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedProtected,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "environment became pinned/protected after preview".into(),
+                        });
+                        continue;
+                    }
+
+                    if !cand.is_aborted_materialization {
+                        // Revalidate ownership record
+                        let ownership_file = env_path.join(".ulvo_ownership.json");
+                        let ownership_ok = std::fs::read_to_string(&ownership_file)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<EnvironmentOwnershipRecord>(&s).ok())
+                            .map(|rec| {
+                                rec.sentinel == ulvo_core::EPHEMERAL_OWNERSHIP_SENTINEL
+                                    && rec.schema_version == 1
+                                    && ulvo_core::canonical_paths_equal(&rec.vault_root, &self.vault_root.to_string_lossy())
+                                    && rec.environment_id == cand.resource_id
+                                    && cand.expected_specification_hash.as_ref().map(|h| h == &rec.specification_hash).unwrap_or(true)
+                            })
+                            .unwrap_or(false);
+                        if !ownership_ok {
+                            skipped_or_blocked_count += 1;
+                            results.push(ReclamationTargetReceipt {
+                                resource_id: cand.resource_id.clone(),
+                                resource_path: cand.resource_path.clone(),
+                                status: ReclamationTargetOutcomeStatus::BlockedOwnershipMismatch,
+                                bytes_reclaimed: 0,
+                                file_count_reclaimed: 0,
+                                reason: "ownership record missing or modified after preview".into(),
+                            });
+                            continue;
+                        }
+
+                        // Revalidate lease lock & live process check immediately before mutation
+                        let lock_file = env_path.join(".ulvo_lease.lock");
+                        let lease_check = (|| -> Result<(), String> {
+                            let _lock = ulvo_adapters::EnvironmentFileLock::acquire(&lock_file, 2000)?;
+                            let lease_file = env_path.join(".ulvo_lease.json");
+                            if !lease_file.is_file() {
+                                return Err("missing .ulvo_lease.json".into());
+                            }
+                            let lcontent = std::fs::read_to_string(&lease_file)
+                                .map_err(|e| format!("cannot read lease file: {e}"))?;
+                            let mut lease = serde_json::from_str::<EnvironmentLease>(&lcontent)
+                                .map_err(|e| format!("corrupted lease file: {e}"))?;
+                            self.clean_dead_processes(&mut lease);
+                            if !lease.leased_processes.is_empty() || !lease.active_pids.is_empty() {
+                                return Err("environment became actively leased after preview".into());
+                            }
+                            Ok(())
+                        })();
+                        if let Err(reason) = lease_check {
+                            skipped_or_blocked_count += 1;
+                            results.push(ReclamationTargetReceipt {
+                                resource_id: cand.resource_id.clone(),
+                                resource_path: cand.resource_path.clone(),
+                                status: ReclamationTargetOutcomeStatus::BlockedActive,
+                                bytes_reclaimed: 0,
+                                file_count_reclaimed: 0,
+                                reason,
+                            });
+                            continue;
+                        }
+                    }
+
+                    let (live_bytes, live_files) = ulvo_adapters::calculate_physical_dir_size(&env_path);
+                    let rec_res = if cand.is_aborted_materialization {
+                        self.reclaim_aborted_materialization(&env_path)
+                    } else {
+                        self.reclaim_internal(&env_path).map(|_| live_bytes)
+                    };
+                    match rec_res {
+                        Ok(freed) => {
+                            reclaimed_count += 1;
+                            physical_bytes_reclaimed += freed;
+                            results.push(ReclamationTargetReceipt {
+                                resource_id: cand.resource_id.clone(),
+                                resource_path: cand.resource_path.clone(),
+                                status: ReclamationTargetOutcomeStatus::Reclaimed,
+                                bytes_reclaimed: freed,
+                                file_count_reclaimed: live_files,
+                                reason: "reclaimed under verified plan_id".into(),
+                            });
+                        }
+                        Err(e) => {
+                            skipped_or_blocked_count += 1;
+                            results.push(ReclamationTargetReceipt {
+                                resource_id: cand.resource_id.clone(),
+                                resource_path: cand.resource_path.clone(),
+                                status: ReclamationTargetOutcomeStatus::Failed,
+                                bytes_reclaimed: 0,
+                                file_count_reclaimed: 0,
+                                reason: format!("reclamation failed: {e}"),
+                            });
+                        }
+                    }
+                }
+            }
+            ReclamationPlanKind::CachePrune | ReclamationPlanKind::CacheGc => {
+                let uv_cache = self.vault_root.join("packages").join("python").join("uv-cache");
+                let archive_dir = uv_cache.join("archive-v0");
+                let canon_archive_dir = archive_dir.canonicalize().ok();
+
+                let global_active = self.has_active_vault_acquisition_or_lease();
+                let policy_res = self.load_budget_policy_strict();
+                let req_res = self.collect_registered_project_required_packages();
+
+                for cand in &plan.candidates {
+                    if !matches!(global_active, Ok(false)) {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedActive,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "active vault acquisition or live lease detected before cache deletion".into(),
+                        });
+                        continue;
+                    }
+                    let (Ok(ref policy), Ok(ref required_pkgs)) = (&policy_res, &req_res) else {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedProtected,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "fail-closed policy or project registry check failed".into(),
+                        });
+                        continue;
+                    };
+
+                    let ep = PathBuf::from(&cand.resource_path);
+                    if is_reparse_point(&ep) || ulvo_adapters::reject_links(&ep).is_err() {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedBoundaryOrLink,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "refusing symlink/junction/reparse point".into(),
+                        });
+                        continue;
+                    }
+                    if !ep.exists() {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::SkippedMissing,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "cache archive no longer exists".into(),
+                        });
+                        continue;
+                    }
+                    let Some(ref canon_root) = canon_archive_dir else {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedBoundaryOrLink,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "archive root missing or non-canonical".into(),
+                        });
+                        continue;
+                    };
+                    let Ok(canon_ep) = ep.canonicalize() else {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedBoundaryOrLink,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "failed to canonicalize archive path".into(),
+                        });
+                        continue;
+                    };
+                    let dir_name = ep.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !canon_ep.starts_with(canon_root) || canon_ep == *canon_root || dir_name != cand.resource_id {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedBoundaryOrLink,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "cache archive outside vault archive-v0 boundary or id mismatch".into(),
+                        });
+                        continue;
+                    }
+                    if Self::is_base_venv_template_archive(&ep) || Self::archive_has_active_hardlink(&ep) {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedActive,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "cache archive acquired active hardlink or template protection after preview".into(),
+                        });
+                        continue;
+                    }
+                    let identity = Self::extract_archive_package_identity(&ep);
+                    if Self::is_archive_pinned(&ep, &cand.resource_id, identity.as_ref(), policy) {
+                        skipped_or_blocked_count += 1;
+                        results.push(ReclamationTargetReceipt {
+                            resource_id: cand.resource_id.clone(),
+                            resource_path: cand.resource_path.clone(),
+                            status: ReclamationTargetOutcomeStatus::BlockedProtected,
+                            bytes_reclaimed: 0,
+                            file_count_reclaimed: 0,
+                            reason: "cache archive became pinned/protected after preview".into(),
+                        });
+                        continue;
+                    }
+                    if let Some((ref pkg_name, _)) = identity {
+                        if required_pkgs.contains(pkg_name) {
+                            skipped_or_blocked_count += 1;
+                            results.push(ReclamationTargetReceipt {
+                                resource_id: cand.resource_id.clone(),
+                                resource_path: cand.resource_path.clone(),
+                                status: ReclamationTargetOutcomeStatus::BlockedProtected,
+                                bytes_reclaimed: 0,
+                                file_count_reclaimed: 0,
+                                reason: format!("package '{pkg_name}' became required by a registered project after preview"),
+                            });
+                            continue;
+                        }
+                    }
+
+                    let (live_bytes, live_files) = ulvo_adapters::calculate_physical_dir_size(&ep);
+                    match std::fs::remove_dir_all(&ep) {
+                        Ok(()) => {
+                            reclaimed_count += 1;
+                            physical_bytes_reclaimed += live_bytes;
+                            results.push(ReclamationTargetReceipt {
+                                resource_id: cand.resource_id.clone(),
+                                resource_path: cand.resource_path.clone(),
+                                status: ReclamationTargetOutcomeStatus::Reclaimed,
+                                bytes_reclaimed: live_bytes,
+                                file_count_reclaimed: live_files,
+                                reason: "reclaimed cache archive under verified plan_id".into(),
+                            });
+                        }
+                        Err(e) => {
+                            skipped_or_blocked_count += 1;
+                            results.push(ReclamationTargetReceipt {
+                                resource_id: cand.resource_id.clone(),
+                                resource_path: cand.resource_path.clone(),
+                                status: ReclamationTargetOutcomeStatus::Failed,
+                                bytes_reclaimed: 0,
+                                file_count_reclaimed: 0,
+                                reason: format!("failed to remove archive: {e}"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let disk_after = ulvo_adapters::get_disk_free_bytes(&self.vault_root).ok();
+        let volume_free_bytes_delta = match (disk_before, disk_after) {
+            (Some(b), Some(a)) => Some(a as i64 - b as i64),
+            _ => None,
+        };
+
+        let receipts_dir = self.vault_root.join("receipts");
+        let _ = std::fs::create_dir_all(&receipts_dir);
+        let receipt_file = receipts_dir.join(format!("reclamation-receipt-{plan_id}.json"));
+
+        let mut receipt = ReclamationApplyReceipt {
+            schema_version: 1,
+            plan_id: plan_id.to_string(),
+            kind: plan.kind,
+            vault_root: self.vault_root.to_string_lossy().into_owned(),
+            applied_at_unix: now_unix,
+            approved_candidate_count: plan.candidates.len(),
+            reclaimed_count,
+            skipped_or_blocked_count,
+            physical_bytes_reclaimed,
+            volume_free_bytes_delta,
+            results,
+            receipt_path: Some(receipt_file.to_string_lossy().into_owned()),
+        };
+
+        if let Ok(json) = serde_json::to_string_pretty(&receipt) {
+            if ulvo_adapters::reject_links(&receipt_file).is_ok() {
+                let _ = ulvo_adapters::write_atomic(&receipt_file, json.as_bytes());
+            } else {
+                receipt.receipt_path = None;
+            }
+        }
+        Ok(receipt)
     }
 
     /// Deterministically computes the canonical SHA-256 plan binding ID for an

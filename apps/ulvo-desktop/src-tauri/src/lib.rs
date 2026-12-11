@@ -2,8 +2,8 @@ mod modern_ops;
 use std::sync::Mutex;
 use tauri::State;
 use ulvo_core::lifecycle::{
-    PackageCacheGcReport, PackageCachePruneReport, VaultEnvironmentsAuditReport,
-    VaultEnvironmentsGcReport,
+    PackageCacheGcReport, PackageCachePruneReport, ReclamationApplyReceipt, ReclamationPreviewPlan,
+    VaultEnvironmentsAuditReport, VaultEnvironmentsGcReport,
 };
 use ulvo_services::*;
 
@@ -133,20 +133,53 @@ async fn get_storage_report(state: State<'_, DesktopState>) -> Result<Comprehens
 }
 
 #[tauri::command]
-fn prune_cache(
+fn preview_prune_cache(
     state: State<'_, DesktopState>,
-) -> Result<PackageCachePruneReport, String> {
+) -> Result<ReclamationPreviewPlan, String> {
     let svc = state.services.lock().map_err(|e| e.to_string())?;
-    svc.storage().prune_cache(false)
+    svc.storage().preview_prune_cache()
+}
+
+#[tauri::command]
+fn apply_prune_cache(
+    state: State<'_, DesktopState>,
+    plan_id: String,
+) -> Result<ReclamationApplyReceipt, String> {
+    let svc = state.services.lock().map_err(|e| e.to_string())?;
+    svc.storage().apply_prune_cache(&plan_id)
+}
+
+#[tauri::command]
+fn preview_gc_cache(
+    state: State<'_, DesktopState>,
+    max_gb: Option<f64>,
+) -> Result<ReclamationPreviewPlan, String> {
+    let svc = state.services.lock().map_err(|e| e.to_string())?;
+    svc.storage().preview_gc_cache(max_gb)
+}
+
+#[tauri::command]
+fn apply_gc_cache(
+    state: State<'_, DesktopState>,
+    plan_id: String,
+) -> Result<ReclamationApplyReceipt, String> {
+    let svc = state.services.lock().map_err(|e| e.to_string())?;
+    svc.storage().apply_gc_cache(&plan_id)
+}
+
+#[tauri::command]
+fn prune_cache(
+    _state: State<'_, DesktopState>,
+) -> Result<PackageCachePruneReport, String> {
+    Err("Unbound prune_cache is disabled for safety. Use preview_prune_cache followed by apply_prune_cache(plan_id).".into())
 }
 
 #[tauri::command]
 fn gc_cache(
-    state: State<'_, DesktopState>,
-    max_gb: Option<f64>,
+    _state: State<'_, DesktopState>,
+    _max_gb: Option<f64>,
 ) -> Result<PackageCacheGcReport, String> {
-    let svc = state.services.lock().map_err(|e| e.to_string())?;
-    svc.storage().gc_cache(max_gb, false)
+    Err("Unbound gc_cache is disabled for safety. Use preview_gc_cache followed by apply_gc_cache(plan_id).".into())
 }
 
 // A separate consent override leaves the reviewed setup plan and other preferences intact.
@@ -215,12 +248,32 @@ async fn audit_environments(state: State<'_, DesktopState>) -> Result<VaultEnvir
 }
 
 #[tauri::command]
+fn preview_reclaim_environments(
+    state: State<'_, DesktopState>,
+) -> Result<ReclamationPreviewPlan, String> {
+    let svc = state.services.lock().map_err(|e| e.to_string())?;
+    svc.projects().preview_reclaim_environments()
+}
+
+#[tauri::command]
+fn apply_reclaim_environments(
+    state: State<'_, DesktopState>,
+    plan_id: String,
+) -> Result<ReclamationApplyReceipt, String> {
+    let svc = state.services.lock().map_err(|e| e.to_string())?;
+    svc.projects().apply_reclaim_environments(&plan_id)
+}
+
+#[tauri::command]
 fn reclaim_environments(
     state: State<'_, DesktopState>,
     dry_run: bool,
 ) -> Result<VaultEnvironmentsGcReport, String> {
+    if !dry_run {
+        return Err("Unbound reclaim_environments(dry_run=false) is disabled for safety. Use preview_reclaim_environments followed by apply_reclaim_environments(plan_id).".into());
+    }
     let svc = state.services.lock().map_err(|e| e.to_string())?;
-    svc.projects().prune_inactive_environments(dry_run)
+    svc.projects().prune_inactive_environments(true)
 }
 
 #[tauri::command]
@@ -401,6 +454,10 @@ pub fn run() {
             execute_provision,
             recover_staging_transactions,
             get_storage_report,
+            preview_prune_cache,
+            apply_prune_cache,
+            preview_gc_cache,
+            apply_gc_cache,
             prune_cache,
             gc_cache,
             get_discovery_permission,
@@ -409,6 +466,8 @@ pub fn run() {
             adopt_tool,
             get_gpu_telemetry,
             audit_environments,
+            preview_reclaim_environments,
+            apply_reclaim_environments,
             reclaim_environments,
             get_user_preferences,
             save_user_preferences,

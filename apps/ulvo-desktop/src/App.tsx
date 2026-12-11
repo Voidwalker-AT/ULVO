@@ -13,11 +13,10 @@ import {
   SearchResolution,
   ProvisioningPlan,
   ComprehensiveStorageReport,
-  PackageCachePruneReport,
-  PackageCacheGcReport,
+  ReclamationPreviewPlan,
+  ReclamationApplyReceipt,
   GpuTelemetry,
   VaultEnvironmentsAuditReport,
-  VaultEnvironmentsGcReport,
   UserPreferences,
   AgentStatusSummary,
   RegisteredProject,
@@ -203,14 +202,30 @@ function App() {
     }
   };
 
-  // Prune Package Cache
+  const formatPlanSummary = (label: string, plan: ReclamationPreviewPlan) => {
+    const sample = plan.candidates.slice(0, 5).map((c) => `- ${c.resource_id} (${(c.physical_bytes / 1048576).toFixed(2)} MB)`).join("\n");
+    const more = plan.candidates.length > 5 ? `\n... and ${plan.candidates.length - 5} more` : "";
+    return `${label}\nPlan ID: ${plan.plan_id.slice(0, 16)}...\nCandidates: ${plan.total_candidates} (${(plan.total_reclaimable_bytes / 1048576).toFixed(2)} MB)\nProtected/Skipped: ${plan.blocked_or_protected_count}${sample ? "\n\n" + sample + more : ""}\n\nApply this exact approved plan?`;
+  };
+
+  // Plan-Bound Prune Package Cache
   const handlePruneCache = async () => {
-    if (!window.confirm("Previewed action: Prune unreferenced package cache archives? Proceed?")) return;
     try {
-      setStatusMessage("Pruning unreferenced wheel archives...");
-      const rep = await invoke<PackageCachePruneReport>("prune_cache");
-      addLog(`Pruned ${rep.pruned_archives_count} package archives, reclaimed ${rep.reclaimed_human}`);
-      setStatusMessage(`Prune complete: ${rep.reclaimed_human} reclaimed`);
+      setStatusMessage("Generating plan-bound package cache prune preview...");
+      const preview = await invoke<ReclamationPreviewPlan>("preview_prune_cache");
+      if (preview.total_candidates === 0) {
+        setStatusMessage(`Prune preview (${preview.plan_id.slice(0, 12)}): 0 eligible archives.`);
+        addLog(`Prune preview plan=${preview.plan_id}: 0 eligible, ${preview.blocked_or_protected_count} protected`);
+        return;
+      }
+      if (!window.confirm(formatPlanSummary("Plan-Bound Package Cache Prune", preview))) {
+        setStatusMessage("Cache prune cancelled after preview.");
+        return;
+      }
+      setStatusMessage(`Applying approved cache prune plan ${preview.plan_id.slice(0, 12)}...`);
+      const receipt = await invoke<ReclamationApplyReceipt>("apply_prune_cache", { planId: preview.plan_id });
+      addLog(`Cache prune applied (plan=${receipt.plan_id}): reclaimed=${receipt.reclaimed_count}, blocked=${receipt.skipped_or_blocked_count}, bytes=${receipt.physical_bytes_reclaimed}`);
+      setStatusMessage(`Prune complete (${receipt.plan_id.slice(0, 12)}): ${receipt.reclaimed_count} reclaimed, ${(receipt.physical_bytes_reclaimed / 1048576).toFixed(2)} MB`);
       await refreshAllData();
     } catch (err: any) {
       setStatusMessage(`Prune failed: ${err}`);
@@ -218,14 +233,24 @@ function App() {
     }
   };
 
-  // GC Package Cache
+  // Plan-Bound GC Package Cache
   const handleGcCache = async (maxGb?: number) => {
-    if (!window.confirm(`Previewed action: Enforce package cache GC budget${maxGb ? ` (${maxGb} GB)` : ""}? Proceed?`)) return;
     try {
-      setStatusMessage("Enforcing package cache budget...");
-      const rep = await invoke<PackageCacheGcReport>("gc_cache", { maxGb: maxGb || null });
-      addLog(`Cache GC complete: reclaimed ${rep.physical_bytes_reclaimed} bytes (${rep.deleted_items_count} items)`);
-      setStatusMessage(`GC complete: reclaimed ${(rep.physical_bytes_reclaimed / 1048576).toFixed(1)} MB`);
+      setStatusMessage("Generating plan-bound package cache GC preview...");
+      const preview = await invoke<ReclamationPreviewPlan>("preview_gc_cache", { maxGb: maxGb ?? null });
+      if (preview.total_candidates === 0) {
+        setStatusMessage(`Cache GC preview (${preview.plan_id.slice(0, 12)}): 0 eligible archives.`);
+        addLog(`Cache GC preview plan=${preview.plan_id}: 0 eligible, ${preview.blocked_or_protected_count} protected`);
+        return;
+      }
+      if (!window.confirm(formatPlanSummary(`Plan-Bound Package Cache GC${maxGb ? ` (${maxGb} GB budget)` : ""}`, preview))) {
+        setStatusMessage("Cache GC cancelled after preview.");
+        return;
+      }
+      setStatusMessage(`Applying approved cache GC plan ${preview.plan_id.slice(0, 12)}...`);
+      const receipt = await invoke<ReclamationApplyReceipt>("apply_gc_cache", { planId: preview.plan_id });
+      addLog(`Cache GC applied (plan=${receipt.plan_id}): reclaimed=${receipt.reclaimed_count}, blocked=${receipt.skipped_or_blocked_count}, bytes=${receipt.physical_bytes_reclaimed}`);
+      setStatusMessage(`GC complete (${receipt.plan_id.slice(0, 12)}): ${receipt.reclaimed_count} reclaimed, ${(receipt.physical_bytes_reclaimed / 1048576).toFixed(2)} MB`);
       await refreshAllData();
     } catch (err: any) {
       setStatusMessage(`GC failed: ${err}`);
@@ -233,19 +258,24 @@ function App() {
     }
   };
 
-  // Reclaim Inactive Environments
+  // Plan-Bound Reclaim Inactive Environments
   const handleReclaimEnvs = async () => {
     try {
-      setStatusMessage("Previewing inactive ephemeral environments...");
-      const preview = await invoke<VaultEnvironmentsGcReport>("reclaim_environments", { dryRun: true });
-      if (!window.confirm(`Dry-run preview: ${preview.reclaimed_count} inactive environments (${(preview.reclaimed_bytes / 1048576).toFixed(1)} MB) eligible. Apply reclamation?`)) {
+      setStatusMessage("Generating plan-bound environment reclamation preview...");
+      const preview = await invoke<ReclamationPreviewPlan>("preview_reclaim_environments");
+      if (preview.total_candidates === 0) {
+        setStatusMessage(`Reclaim preview (${preview.plan_id.slice(0, 12)}): 0 eligible environments.`);
+        addLog(`Reclaim preview plan=${preview.plan_id}: 0 eligible, ${preview.blocked_or_protected_count} protected/active`);
+        return;
+      }
+      if (!window.confirm(formatPlanSummary("Plan-Bound Environment Reclamation", preview))) {
         setStatusMessage("Reclamation cancelled after preview.");
         return;
       }
-      setStatusMessage("Reclaiming inactive ephemeral environments...");
-      const rep = await invoke<VaultEnvironmentsGcReport>("reclaim_environments", { dryRun: false });
-      addLog(`Reclaimed ${rep.reclaimed_count} inactive environments (${(rep.reclaimed_bytes / 1048576).toFixed(1)} MB)`);
-      setStatusMessage(`Reclaimed ${rep.reclaimed_count} environments`);
+      setStatusMessage(`Applying approved environment reclamation plan ${preview.plan_id.slice(0, 12)}...`);
+      const receipt = await invoke<ReclamationApplyReceipt>("apply_reclaim_environments", { planId: preview.plan_id });
+      addLog(`Environments reclaimed (plan=${receipt.plan_id}): reclaimed=${receipt.reclaimed_count}, blocked=${receipt.skipped_or_blocked_count}, bytes=${receipt.physical_bytes_reclaimed}`);
+      setStatusMessage(`Reclaimed ${receipt.reclaimed_count} environments (${receipt.plan_id.slice(0, 12)})`);
       await refreshAllData();
     } catch (err: any) {
       setStatusMessage(`Reclamation failed: ${err}`);

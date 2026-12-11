@@ -137,6 +137,42 @@ impl StorageService {
         }
         res
     }
+
+    /// Generates an immutable, plan-bound preview of unreferenced cache archives.
+    pub fn preview_prune_cache(&self) -> Result<ulvo_core::lifecycle::ReclamationPreviewPlan, String> {
+        let orchestrator = ProjectOrchestrator::new(self.vault_root.clone())?;
+        orchestrator.preview_reclamation_plan(ulvo_core::lifecycle::ReclamationPlanKind::CachePrune, None)
+    }
+
+    /// Applies an exact approved cache prune plan by `plan_id`.
+    pub fn apply_prune_cache(&self, plan_id: &str) -> Result<ulvo_core::lifecycle::ReclamationApplyReceipt, String> {
+        let orchestrator = ProjectOrchestrator::new(self.vault_root.clone())?;
+        let res = orchestrator.apply_reclamation_plan(plan_id, Some(ulvo_core::lifecycle::ReclamationPlanKind::CachePrune));
+        if res.is_ok() {
+            if let Ok(mut guard) = self.cache.lock() {
+                *guard = None;
+            }
+        }
+        res
+    }
+
+    /// Generates an immutable, plan-bound preview of cache GC under an optional GB budget.
+    pub fn preview_gc_cache(&self, max_gb: Option<f64>) -> Result<ulvo_core::lifecycle::ReclamationPreviewPlan, String> {
+        let orchestrator = ProjectOrchestrator::new(self.vault_root.clone())?;
+        orchestrator.preview_reclamation_plan(ulvo_core::lifecycle::ReclamationPlanKind::CacheGc, max_gb)
+    }
+
+    /// Applies an exact approved cache GC plan by `plan_id`.
+    pub fn apply_gc_cache(&self, plan_id: &str) -> Result<ulvo_core::lifecycle::ReclamationApplyReceipt, String> {
+        let orchestrator = ProjectOrchestrator::new(self.vault_root.clone())?;
+        let res = orchestrator.apply_reclamation_plan(plan_id, Some(ulvo_core::lifecycle::ReclamationPlanKind::CacheGc));
+        if res.is_ok() {
+            if let Ok(mut guard) = self.cache.lock() {
+                *guard = None;
+            }
+        }
+        res
+    }
 }
 
 #[cfg(test)]

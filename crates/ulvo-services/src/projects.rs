@@ -163,6 +163,18 @@ manifest = "requirements.txt"
         let orchestrator = ProjectOrchestrator::new(self.vault_root.clone())?;
         orchestrator.reclaim_all_inactive_environments(dry_run)
     }
+
+    /// Generates an immutable, plan-bound preview of reclaimable inactive environments.
+    pub fn preview_reclaim_environments(&self) -> Result<ulvo_core::lifecycle::ReclamationPreviewPlan, String> {
+        let orchestrator = ProjectOrchestrator::new(self.vault_root.clone())?;
+        orchestrator.preview_reclamation_plan(ulvo_core::lifecycle::ReclamationPlanKind::Environments, None)
+    }
+
+    /// Applies an exact approved environment reclamation plan by `plan_id`.
+    pub fn apply_reclaim_environments(&self, plan_id: &str) -> Result<ulvo_core::lifecycle::ReclamationApplyReceipt, String> {
+        let orchestrator = ProjectOrchestrator::new(self.vault_root.clone())?;
+        orchestrator.apply_reclamation_plan(plan_id, Some(ulvo_core::lifecycle::ReclamationPlanKind::Environments))
+    }
 }
 
 #[cfg(test)]

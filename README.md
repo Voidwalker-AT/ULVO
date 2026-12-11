@@ -1,6 +1,6 @@
 # ULVO — Universal Language & Virtual Environment Orchestrator
 
-[![Release](https://img.shields.io/badge/release-v1.4.0-blue.svg)](https://github.com/Voidwalker-AT/ULVO/releases)
+[![Release](https://img.shields.io/badge/release-v1.4.1-blue.svg)](https://github.com/Voidwalker-AT/ULVO/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/INSTALLATION.md)
 [![Built with Rust](https://img.shields.io/badge/language-Rust-DEA584.svg)](Cargo.toml)
@@ -63,9 +63,9 @@ See [docs/QUICK_START.md](docs/QUICK_START.md) for a complete walkthrough.
 ## Installation & Distribution Status
 
 - **Supported Platform**: Windows 10/11 x64 (`x86_64`). **Windows x86 (32-bit) is unsupported.**
-- **Windows x64 Installer & Portable ZIP**: Built with Inno Setup 6 (`ULVO-v1.4.0-windows-x64-setup.exe`, unsigned per-user installer) and portable archive (`ULVO-v1.4.0-windows-x64-portable.zip`), bundling `ulvo.exe`, `ulvo-agent.exe`, `ulvo-desktop.exe`, and `WebView2Loader.dll`.
+- **Windows x64 Installer & Portable ZIP**: Built with Inno Setup 6 (`ULVO-v1.4.1-windows-x64-setup.exe`, unsigned per-user installer) and portable archive (`ULVO-v1.4.1-windows-x64-portable.zip`), bundling `ulvo.exe`, `ulvo-agent.exe`, `ulvo-desktop.exe`, and `WebView2Loader.dll`.
 - **Package Managers (Current Status)**:
-  - **GitHub Releases**: Release binaries, installer, portable ZIP, and `SHA256SUMS.txt` are staged and locally verified; public `v1.4.0` release publication depends on authenticated GitHub release upload.
+  - **GitHub Releases**: Published at `https://github.com/Voidwalker-AT/ULVO/releases` with verified `SHA256SUMS.txt` (`v1.4.1` adds fail-closed, deterministic `plan_id`-bound reclamation preview/apply safety across Desktop and services).
   - **WinGet (`VoidwalkerAT.ULVO`)**: Manifests validated locally via `winget validate`; not yet submitted to `microsoft/winget-pkgs`.
   - **Scoop**: Manifest prepared; not yet published to a public Scoop bucket.
 

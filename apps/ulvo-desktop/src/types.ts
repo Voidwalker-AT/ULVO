@@ -238,3 +238,54 @@ export interface AgentDiagnosticsReport {
   active_leases: number;
   message: string;
 }
+
+export interface ReclamationPlanCandidate {
+  resource_id: string;
+  resource_path: string;
+  resource_kind: string;
+  retention_class: string;
+  physical_bytes: number;
+  file_count: number;
+  expected_project_path?: string | null;
+  expected_specification_hash?: string | null;
+  is_aborted_materialization: boolean;
+}
+
+export interface ReclamationPreviewPlan {
+  schema_version: number;
+  plan_id: string;
+  kind: "environments" | "cache_prune" | "cache_gc";
+  vault_root: string;
+  created_at_unix: number;
+  expires_at_unix: number;
+  max_gb?: number | null;
+  total_candidates: number;
+  total_reclaimable_bytes: number;
+  candidates: ReclamationPlanCandidate[];
+  blocked_or_protected_count: number;
+  notes: string[];
+}
+
+export interface ReclamationTargetReceipt {
+  resource_id: string;
+  resource_path: string;
+  status: string;
+  bytes_reclaimed: number;
+  file_count_reclaimed: number;
+  reason: string;
+}
+
+export interface ReclamationApplyReceipt {
+  schema_version: number;
+  plan_id: string;
+  kind: "environments" | "cache_prune" | "cache_gc";
+  vault_root: string;
+  applied_at_unix: number;
+  approved_candidate_count: number;
+  reclaimed_count: number;
+  skipped_or_blocked_count: number;
+  physical_bytes_reclaimed: number;
+  volume_free_bytes_delta?: number | null;
+  results: ReclamationTargetReceipt[];
+  receipt_path?: string | null;
+}

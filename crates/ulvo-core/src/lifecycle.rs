@@ -863,6 +863,87 @@ pub struct BuildOwnershipRecord {
     pub required_outputs_preserved: bool,
 }
 
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReclamationPlanKind {
+    Environments,
+    CachePrune,
+    CacheGc,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReclamationPlanCandidate {
+    pub resource_id: String,
+    pub resource_path: String,
+    pub resource_kind: String,
+    pub retention_class: String,
+    pub physical_bytes: u64,
+    pub file_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_project_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_specification_hash: Option<String>,
+    #[serde(default)]
+    pub is_aborted_materialization: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReclamationPreviewPlan {
+    pub schema_version: u32,
+    pub plan_id: String,
+    pub kind: ReclamationPlanKind,
+    pub vault_root: String,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gb: Option<f64>,
+    pub total_candidates: usize,
+    pub total_reclaimable_bytes: u64,
+    pub candidates: Vec<ReclamationPlanCandidate>,
+    pub blocked_or_protected_count: usize,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReclamationTargetOutcomeStatus {
+    Reclaimed,
+    SkippedMissing,
+    BlockedActive,
+    BlockedProtected,
+    BlockedBoundaryOrLink,
+    BlockedOwnershipMismatch,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReclamationTargetReceipt {
+    pub resource_id: String,
+    pub resource_path: String,
+    pub status: ReclamationTargetOutcomeStatus,
+    pub bytes_reclaimed: u64,
+    pub file_count_reclaimed: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReclamationApplyReceipt {
+    pub schema_version: u32,
+    pub plan_id: String,
+    pub kind: ReclamationPlanKind,
+    pub vault_root: String,
+    pub applied_at_unix: u64,
+    pub approved_candidate_count: usize,
+    pub reclaimed_count: usize,
+    pub skipped_or_blocked_count: usize,
+    pub physical_bytes_reclaimed: u64,
+    pub volume_free_bytes_delta: Option<i64>,
+    pub results: Vec<ReclamationTargetReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_path: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
