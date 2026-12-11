@@ -121,7 +121,7 @@ pub fn probe(path: &Path, tool: &str, backend: &Backend) -> Result<String, Strin
     // Only fixed installation roots may be probed; PATH does not confer trust.
     let trusted = if cfg!(windows) {
         text.starts_with("c:/program files/") || text.starts_with("c:/windows/")
-            || std::env::var("ULVO_VAULT_ROOT").ok().is_some_and(|v| text.starts_with(&v.replace('\\', "/").to_lowercase()))
+            || crate::resolve_paths(None, None).ok().is_some_and(|p| text.starts_with(&p.vault_root.to_string_lossy().replace('\\', "/").to_lowercase()))
     } else {
         text.starts_with("/usr/bin/") || text.starts_with("/usr/lib/") ||
         std::env::var("HOME").ok().is_some_and(|h| text.starts_with(&format!("{h}/.rustup/toolchains/")))

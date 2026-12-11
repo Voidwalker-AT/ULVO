@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -63,23 +63,37 @@ impl DirectoryWatcher {
             let worker_running = is_running.clone();
             let worker_stop_event = stop_event.clone();
 
+            let (ready_tx, ready_rx) = sync_channel::<Result<(), String>>(1);
+
             let handle = thread::Builder::new()
                 .name(format!(
                     "ulvo-watcher-{}",
                     clean_root.file_name().unwrap_or_default().to_string_lossy()
                 ))
                 .spawn(move || {
-                    Self::windows_watch_loop(worker_root, worker_running, worker_stop_event, tx);
+                    Self::windows_watch_loop(worker_root, worker_running, worker_stop_event, tx, ready_tx);
                 })
                 .map_err(|e| format!("cannot spawn directory watcher worker thread: {e}"))?;
 
-            Ok(Self {
+            let mut watcher = Self {
                 root: clean_root,
                 is_running,
                 rx,
                 worker_handle: Some(handle),
                 stop_event,
-            })
+            };
+
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(watcher),
+                Ok(Err(err)) => {
+                    watcher.stop();
+                    Err(err)
+                }
+                Err(_) => {
+                    watcher.stop();
+                    Err("directory watcher timed out waiting for kernel watch readiness".into())
+                }
+            }
         }
 
         #[cfg(not(windows))]
@@ -339,7 +353,9 @@ impl DirectoryWatcher {
         is_running: Arc<AtomicBool>,
         stop_event: Arc<std::sync::atomic::AtomicUsize>,
         tx: Sender<FsWatchEvent>,
+        ready_tx: SyncSender<Result<(), String>>,
     ) {
+        let mut ready_tx = Some(ready_tx);
         use std::os::windows::ffi::OsStrExt;
 
         let wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
@@ -358,13 +374,20 @@ impl DirectoryWatcher {
 
         if dir_handle == INVALID_HANDLE_VALUE {
             let err = unsafe { GetLastError() };
-            eprintln!("[ULVO Watcher] CreateFileW failed on {}: err {}", root.display(), err);
+            let msg = format!("CreateFileW failed on {}: err {err}", root.display());
+            eprintln!("[ULVO Watcher] {msg}");
+            if let Some(r) = ready_tx.take() {
+                let _ = r.send(Err(msg));
+            }
             return;
         }
 
         // Create an event for the overlapped I/O structure
         let io_event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
         if io_event == std::ptr::null_mut() {
+            if let Some(r) = ready_tx.take() {
+                let _ = r.send(Err("CreateEventW failed for watcher io_event".into()));
+            }
             unsafe {
                 CloseHandle(dir_handle);
             }
@@ -416,6 +439,9 @@ impl DirectoryWatcher {
                     // Completed synchronously: harvest immediately, no wait needed.
                     match Self::harvest(dir_handle, &mut overlapped) {
                         Harvest::Bytes(n) => {
+                            if let Some(r) = ready_tx.take() {
+                                let _ = r.send(Ok(()));
+                            }
                             if n == 0 {
                                 Self::send_overflow(&root, &tx);
                             } else {
@@ -425,9 +451,15 @@ impl DirectoryWatcher {
                         }
                         Harvest::Incomplete => {
                             io_pending = true;
+                            if let Some(r) = ready_tx.take() {
+                                let _ = r.send(Ok(()));
+                            }
                         }
                         Harvest::Failed(err) => {
                             if err == ERROR_OPERATION_ABORTED || err == ERROR_INVALID_HANDLE {
+                                if let Some(r) = ready_tx.take() {
+                                    let _ = r.send(Err(format!("ReadDirectoryChangesW aborted before arming: err {err}")));
+                                }
                                 break;
                             }
                             if err == ERROR_NOTIFY_ENUM_DIR {
@@ -441,7 +473,13 @@ impl DirectoryWatcher {
                     let last_err = unsafe { GetLastError() };
                     if last_err == ERROR_IO_PENDING {
                         io_pending = true;
+                        if let Some(r) = ready_tx.take() {
+                            let _ = r.send(Ok(()));
+                        }
                     } else if last_err == ERROR_OPERATION_ABORTED || last_err == ERROR_INVALID_HANDLE {
+                        if let Some(r) = ready_tx.take() {
+                            let _ = r.send(Err(format!("ReadDirectoryChangesW aborted before arming: err {last_err}")));
+                        }
                         break;
                     } else {
                         if last_err == ERROR_NOTIFY_ENUM_DIR {

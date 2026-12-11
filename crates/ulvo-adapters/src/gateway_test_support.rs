@@ -4,7 +4,7 @@ use std::{path::{Path,PathBuf},sync::OnceLock,fs,process::Command,time::{SystemT
 use super::reject_links;
 pub fn stage()->PathBuf {
     static ROOT:OnceLock<PathBuf>=OnceLock::new();ROOT.get_or_init(||{
-        let audit=Path::new("E:/Workspace/Audits/ULVO/Phase4GatewayIntegration");
+        let audit_buf=std::env::var_os("ULVO_PHASE4_AUDIT_ROOT").map(PathBuf::from).unwrap_or_else(||std::env::temp_dir().join("ulvo_phase4_gateway_integration")); let audit=audit_buf.as_path();
         reject_links(audit).expect("test audit ancestors cannot be reparses");
         if let Some(root)=std::env::var_os("ULVO_PHASE4_ROOT"){
             let root=PathBuf::from(root);assert!(root.is_absolute());reject_links(&root).unwrap();

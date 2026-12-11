@@ -52,3 +52,14 @@ Secondary vaults, browser profiles, external runtimes and caches remain separate
 resources until ownership, consumers, compatibility and rollback are reviewed.
 NTFS file identities, not directory byte sums, determine shared physical data;
 unseen hardlinks and inaccessible metadata are uncertainties, not free space.
+
+## Authoritative Environment Variable Reconciliation (v1.4.0)
+
+ULVO reconciles `ULVO_VAULT_ROOT` (canonical) and legacy aliases `ULVO_VAULT` /
+`ULVO_VAULT_PATH` through a single authoritative resolver (`ulvo_adapters::resolve_paths`).
+If multiple vault environment variables are set to distinct normalized paths and no
+explicit `--vault-root` CLI override is provided, ULVO fails closed with a configuration
+conflict error rather than silently picking one or creating a fallback vault. CLI,
+background agent, and Desktop backend all normalize startup process state to
+`ULVO_VAULT_ROOT` and `ULVO_CONFIG_ROOT` without mutating user or machine environment
+variables.

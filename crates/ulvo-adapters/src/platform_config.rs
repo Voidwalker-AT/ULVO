@@ -84,16 +84,85 @@ pub fn user_data_root() -> Result<PathBuf, String> {
         .map(|p| p.join("ulvo")).ok_or("user data directory unavailable".into())
 }
 
+fn normalize_vault_compare_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let trimmed = if stripped.len() > 3 { stripped.trim_end_matches('/') } else { stripped };
+    if cfg!(windows) { trimmed.to_lowercase() } else { trimmed.to_string() }
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).and_then(|v| {
+        let s = v.to_string_lossy();
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+    })
+}
+
+/// Authoritative reconciliation of ULVO_VAULT_ROOT and legacy ULVO_VAULT / ULVO_VAULT_PATH.
+/// Fails closed if multiple variables are set to distinct normalized paths.
+pub fn reconcile_vault_env(
+    vault_root: Option<&Path>,
+    legacy_vault: Option<&Path>,
+    legacy_vault_path: Option<&Path>,
+) -> Result<Option<(PathBuf, &'static str)>, String> {
+    let candidates: Vec<(&'static str, &Path)> = [
+        ("ULVO_VAULT_ROOT", vault_root),
+        ("ULVO_VAULT", legacy_vault),
+        ("ULVO_VAULT_PATH", legacy_vault_path),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.and_then(|p| if p.as_os_str().is_empty() { None } else { Some((k, p)) }))
+    .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let (first_name, first_path) = candidates[0];
+    let first_key = normalize_vault_compare_key(first_path);
+    for (other_name, other_path) in &candidates[1..] {
+        if normalize_vault_compare_key(other_path) != first_key {
+            return Err(format!(
+                "conflicting vault environment variables: {}='{}' vs {}='{}'; unify on ULVO_VAULT_ROOT or pass --vault-root",
+                first_name,
+                first_path.display(),
+                other_name,
+                other_path.display()
+            ));
+        }
+    }
+    let label = match first_name {
+        "ULVO_VAULT_ROOT" => "process_environment",
+        "ULVO_VAULT" => "process_environment:ULVO_VAULT",
+        _ => "process_environment:ULVO_VAULT_PATH",
+    };
+    Ok(Some((first_path.to_path_buf(), label)))
+}
+
 pub fn resolve_paths(explicit_vault: Option<&Path>, explicit_config: Option<&Path>) -> Result<ResolvedPaths, String> {
     let config = explicit_config.map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("ULVO_CONFIG_ROOT").map(PathBuf::from))
+        .or_else(|| non_empty_env_path("ULVO_CONFIG_ROOT"))
         .map(Ok).unwrap_or_else(user_data_root)?;
-    let process_vault = std::env::var_os("ULVO_VAULT_ROOT").map(PathBuf::from);
-    resolve_paths_in(explicit_vault, process_vault.as_deref(), &config, std::env::current_exe().ok().as_deref())
+    let env_resolved = if explicit_vault.is_some() {
+        None
+    } else {
+        let vr = non_empty_env_path("ULVO_VAULT_ROOT");
+        let lv = non_empty_env_path("ULVO_VAULT");
+        let vp = non_empty_env_path("ULVO_VAULT_PATH");
+        reconcile_vault_env(vr.as_deref(), lv.as_deref(), vp.as_deref())?
+    };
+    let (env_path, env_label) = match env_resolved {
+        Some((p, l)) => (Some(p), l),
+        None => (None, "process_environment"),
+    };
+    resolve_paths_in_with_env_label(explicit_vault, env_path.as_deref(), env_label, &config, std::env::current_exe().ok().as_deref())
 }
 
 /// Explicit inputs make precedence testable without changing process environment.
 pub fn resolve_paths_in(explicit: Option<&Path>, environment: Option<&Path>, config: &Path, exe: Option<&Path>) -> Result<ResolvedPaths, String> {
+    resolve_paths_in_with_env_label(explicit, environment, "process_environment", config, exe)
+}
+
+fn resolve_paths_in_with_env_label(explicit: Option<&Path>, environment: Option<&Path>, env_label: &'static str, config: &Path, exe: Option<&Path>) -> Result<ResolvedPaths, String> {
     let config = validate_absolute_directory(config)?;
     let settings = config.join("preferences.json");
     let mut prefs: BootstrapPreferences = if settings.exists() {
@@ -125,7 +194,7 @@ pub fn resolve_paths_in(explicit: Option<&Path>, environment: Option<&Path>, con
     } else { source = "user_preferences"; }
     let configured = prefs.vault_path.is_some();
     let root = if let Some(path) = explicit { source = "command_line"; path.to_path_buf() }
-        else if let Some(path) = environment { source = "process_environment"; path.to_path_buf() }
+        else if let Some(path) = environment { source = env_label; path.to_path_buf() }
         else { prefs.vault_path.unwrap_or_else(|| config.join("vault")) };
     let root = validate_absolute_directory(&root)?;
     if explicit.is_none() && environment.is_none() && configured && !root.is_dir() {
@@ -241,5 +310,41 @@ mod tests {
         }
         let result = resolve_paths_in(None, None, &base.join("user"), Some(&base.join("target/release/ulvo.exe"))).unwrap();
         assert_eq!(result.vault_root, original);
+    }
+
+    #[test]
+    fn env_reconciliation_detects_conflicts_and_accepts_matching_aliases() {
+        let a = PathBuf::from(r"E:\Workspace\Active\ULVO\vault");
+        let a_slash = PathBuf::from("e:/workspace/active/ulvo/vault/");
+        let b = PathBuf::from(r"C:\Users\hp\AppData\Local\ULVO\vault");
+
+        let ok = reconcile_vault_env(Some(&a), Some(&a_slash), None).unwrap().unwrap();
+        assert_eq!(ok.0, a);
+        assert_eq!(ok.1, "process_environment");
+
+        let legacy = reconcile_vault_env(None, Some(&a), None).unwrap().unwrap();
+        assert_eq!(legacy.0, a);
+        assert_eq!(legacy.1, "process_environment:ULVO_VAULT");
+
+        let legacy_path = reconcile_vault_env(None, None, Some(&a)).unwrap().unwrap();
+        assert_eq!(legacy_path.0, a);
+        assert_eq!(legacy_path.1, "process_environment:ULVO_VAULT_PATH");
+
+        let err = reconcile_vault_env(Some(&a), Some(&b), None).unwrap_err();
+        assert!(err.contains("conflicting vault environment variables"));
+
+        let err2 = reconcile_vault_env(None, Some(&a), Some(&b)).unwrap_err();
+        assert!(err2.contains("conflicting vault environment variables"));
+    }
+
+    #[test]
+    fn fresh_installation_without_preferences_uses_config_vault_and_supports_unicode() {
+        let base = root("fresh_unicode_\u{03A9}");
+        std::fs::create_dir_all(&base).unwrap();
+        let resolved = resolve_paths_in(None, None, &base, None).unwrap();
+        assert_eq!(resolved.source, "user_default");
+        assert_eq!(resolved.vault_root, base.join("vault"));
+        assert!(!resolved.vault_root.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

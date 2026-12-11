@@ -338,6 +338,10 @@ pub fn run() {
         std::process::exit(2);
     });
     let configuration_error = None;
+    std::env::set_var("ULVO_VAULT_ROOT", &paths.vault_root);
+    std::env::set_var("ULVO_CONFIG_ROOT", &paths.config_root);
+    std::env::remove_var("ULVO_VAULT");
+    std::env::remove_var("ULVO_VAULT_PATH");
     let default_vault = paths.vault_root.clone();
     install_crash_handler(paths.config_root.clone(), "gui");
     let configured = configuration_error.is_none() && SetupService::new(paths).status().map(|s| s.configured).unwrap_or(false);

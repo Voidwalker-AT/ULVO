@@ -417,10 +417,9 @@ fn find_uv_executable(vault_root: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    // 1. Check ULVO_VAULT environment variable
-    if let Ok(v) = std::env::var("ULVO_VAULT") {
-        let vault_dir = PathBuf::from(v);
-        let candidate = vault_dir.join("bin").join("uv.exe");
+    // 1. Check authoritative resolved ULVO vault
+    if let Ok(resolved) = crate::resolve_paths(None, None) {
+        let candidate = resolved.vault_root.join("bin").join("uv.exe");
         if candidate.is_file() {
             return Some(candidate);
         }

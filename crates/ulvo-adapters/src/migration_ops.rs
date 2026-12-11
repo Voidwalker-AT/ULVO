@@ -512,14 +512,16 @@ mod process_output_tests {
             fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
         }
         let root = std::env::temp_dir().join(format!("ulvo_process_reference_{}", std::process::id()));
-        let active = root.join("active");
+        let active_raw = root.join("active");
         let idle = root.join("unused");
-        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&active_raw).unwrap();
+        let active = std::fs::canonicalize(&active_raw).unwrap_or(active_raw);
         let child = OwnedChild(std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "migration_ops::process_output_tests::waiting_child", "--skip"])
             .arg(&active).env("ULVO_PROCESS_TEST_WAIT", "1")
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()).spawn().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(200));
         // Its executable is outside the candidate; only command-line inspection
         // can find this unleased reference. Keep the owned handle until checked.
         let pids = super::check_active_processes_for_env(&active).unwrap();
