@@ -69,6 +69,19 @@ export interface ProvisioningResult {
   final_stage: string;
 }
 
+export interface QuickStorageSummary {
+  drive_letter: string;
+  total_capacity_bytes: number;
+  available_free_bytes: number;
+  safety_reserve_bytes: number;
+  safety_floor_satisfied: boolean;
+  scan_in_progress: boolean;
+  is_stale: boolean;
+  cached_age_secs?: number | null;
+  last_error?: string | null;
+  detailed_report?: ComprehensiveStorageReport | null;
+}
+
 export interface ComprehensiveStorageReport {
   drive_letter: string;
   total_capacity_bytes: number;

@@ -14,6 +14,7 @@ import {
   CatalogEntry,
   SearchResolution,
   ProvisioningPlan,
+  QuickStorageSummary,
   ComprehensiveStorageReport,
   ReclamationPreviewPlan,
   ReclamationApplyReceipt,
@@ -55,6 +56,7 @@ function App() {
   const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResolution, setSearchResolution] = useState<SearchResolution | null>(null);
+  const [quickStorage, setQuickStorage] = useState<QuickStorageSummary | null>(null);
   const [storageReport, setStorageReport] = useState<ComprehensiveStorageReport | null>(null);
   const [gpuTelemetry, setGpuTelemetry] = useState<GpuTelemetry | null>(null);
   const [envAudit, setEnvAudit] = useState<VaultEnvironmentsAuditReport | null>(null);
@@ -119,10 +121,25 @@ function App() {
         /* running outside Tauri (e.g. vite dev in plain browser) */
       });
 
+    let unlistenStorage: (() => void) | undefined;
+    listen<QuickStorageSummary>("storage-report-updated", (event) => {
+      if (disposed) return;
+      setQuickStorage(event.payload);
+      if (event.payload.detailed_report) {
+        setStorageReport(event.payload.detailed_report);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenStorage = fn;
+      })
+      .catch(() => {});
+
     return () => {
       disposed = true;
       if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
       if (unlisten) unlisten();
+      if (unlistenStorage) unlistenStorage();
     };
   }, []);
 
@@ -138,12 +155,25 @@ function App() {
       invoke<AgentStatusSummary>("get_agent_status").then(setAgentStatus).catch((err) => addLog(`Agent status load: ${err}`));
       invoke<RegisteredProject[]>("get_project_registry").then(setProjectRegistry).catch((err) => addLog(`Project registry load: ${err}`));
 
-      // 2. Heavy storage intelligence and adoption telemetry
-      const [stor] = await Promise.allSettled([
-        invoke<ComprehensiveStorageReport>("get_storage_report"),
+      // 2. Fast drive capacity & health summary (< 2s) before async detailed vault accounting
+      const [quickRes] = await Promise.allSettled([
+        invoke<QuickStorageSummary>("get_quick_storage_summary"),
       ]);
 
-      if (stor.status === "fulfilled") setStorageReport(stor.value);
+      if (quickRes.status === "fulfilled") {
+        setQuickStorage(quickRes.value);
+        if (quickRes.value.detailed_report) {
+          setStorageReport(quickRes.value.detailed_report);
+        }
+      }
+
+      // 3. Deduplicated background detailed vault accounting (non-blocking)
+      invoke<QuickStorageSummary>("start_storage_scan", { force: false })
+        .then((summary) => {
+          setQuickStorage(summary);
+          if (summary.detailed_report) setStorageReport(summary.detailed_report);
+        })
+        .catch((err) => addLog(`Storage scan: ${err}`));
 
       setStatusMessage("System synchronized with Universal Vault");
     } catch (err: any) {
@@ -410,9 +440,21 @@ function App() {
     return matchesSearch && matchesState;
   });
 
-  const freeGb = storageReport ? (storageReport.available_free_bytes / 1073741824).toFixed(2) : "...";
-  const vaultGb = storageReport ? (storageReport.vault_physical_bytes / 1073741824).toFixed(2) : "...";
-  const ratio = storageReport ? storageReport.hardlink_sharing_ratio.toFixed(2) : "...";
+  const activeFreeBytes = quickStorage?.available_free_bytes ?? storageReport?.available_free_bytes ?? null;
+  const activeCapacityBytes = quickStorage?.total_capacity_bytes ?? storageReport?.total_capacity_bytes ?? null;
+  const activeSafetyOk = quickStorage?.safety_floor_satisfied ?? storageReport?.safety_floor_satisfied ?? null;
+  const detailedReport = quickStorage?.detailed_report ?? storageReport;
+  const isStorageScanning = quickStorage?.scan_in_progress ?? false;
+  const freeGb = activeFreeBytes !== null ? (activeFreeBytes / 1073741824).toFixed(2) : "...";
+  const vaultGb = detailedReport ? (detailedReport.vault_physical_bytes / 1073741824).toFixed(2) : (isStorageScanning ? "Scanning..." : "...");
+  const ratio = detailedReport ? detailedReport.hardlink_sharing_ratio.toFixed(2) : (isStorageScanning ? "..." : "...");
+  const storageAccountingSubtitle = quickStorage?.last_error
+    ? `Scan error: ${quickStorage.last_error}`
+    : isStorageScanning
+      ? (detailedReport ? "Cached - Refreshing vault breakdown..." : "Scanning NTFS vault breakdown...")
+      : detailedReport
+        ? (quickStorage?.is_stale ? "Cached - Stale" : "Excludes filesystem metadata")
+        : "Detailed accounting pending";
   const configuredVault = setup?.plan?.request.vault_path ?? preferences?.vault_path ?? setup?.paths.vault_root ?? "Loading configured vault…";
 
   if (setupError) return <main style={{ padding: 32 }}><h1>ULVO configuration needs attention</h1><p role="alert">{setupError}</p><p>No discovery or setup changes were applied. Use an explicit configuration directory for headless repair.</p></main>;
@@ -578,13 +620,13 @@ function App() {
                 <div className="metric-card">
                   <div className="metric-label">Vault volume available free</div>
                   <div className="metric-value">{freeGb} GiB</div>
-                  <div className="metric-sub">{storageReport ? (storageReport.safety_floor_satisfied ? "Safety reserve satisfied" : "Below safety reserve") : "Storage measurement is loading"}</div>
+                  <div className="metric-sub">{activeSafetyOk !== null ? (activeSafetyOk ? "Safety reserve satisfied" : "Below safety reserve") : "Storage measurement is loading"}</div>
                 </div>
 
                 <div className="metric-card">
                   <div className="metric-label">Vault Unique File Allocation</div>
-                  <div className="metric-value">{vaultGb} GiB</div>
-                  <div className="metric-sub">Excludes filesystem metadata</div>
+                  <div className="metric-value">{detailedReport ? `${vaultGb} GiB` : vaultGb}</div>
+                  <div className="metric-sub">{storageAccountingSubtitle}</div>
                 </div>
 
                 <div className="metric-card">
@@ -952,12 +994,32 @@ function App() {
           )}
 
           {/* TAB 5: STORAGE */}
-          {activeTab === "storage" && storageReport && (
+          {activeTab === "storage" && (quickStorage || detailedReport) && (
             <div>
+              <div className="card" style={{ marginBottom: "14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+                <div>
+                  <strong>Detailed Vault Accounting:</strong>{" "}
+                  <span>{storageAccountingSubtitle}</span>
+                </div>
+                <button
+                  className="btn"
+                  disabled={isStorageScanning}
+                  onClick={() => {
+                    invoke<QuickStorageSummary>("start_storage_scan", { force: true })
+                      .then((summary) => {
+                        setQuickStorage(summary);
+                        if (summary.detailed_report) setStorageReport(summary.detailed_report);
+                      })
+                      .catch((err) => addLog(`Storage refresh: ${err}`));
+                  }}
+                >
+                  {isStorageScanning ? "Scanning Vault..." : "Refresh Detailed Breakdown"}
+                </button>
+              </div>
               <div className="metric-grid">
                 <div className="metric-card">
                   <div className="metric-label">Vault volume capacity</div>
-                  <div className="metric-value">{(storageReport.total_capacity_bytes / 1073741824).toFixed(1)} GiB</div>
+                  <div className="metric-value">{activeCapacityBytes !== null ? `${(activeCapacityBytes / 1073741824).toFixed(1)} GiB` : "..."}</div>
                   <div className="metric-sub">NTFS Volume</div>
                 </div>
 
@@ -969,13 +1031,13 @@ function App() {
 
                 <div className="metric-card">
                   <div className="metric-label">Package Cache (uv)</div>
-                  <div className="metric-value">{(storageReport.package_cache_physical_bytes / 1073741824).toFixed(2)} GiB</div>
-                  <div className="metric-sub">{storageReport.package_cache_status.archive_count} wheel archives</div>
+                  <div className="metric-value">{detailedReport ? `${(detailedReport.package_cache_physical_bytes / 1073741824).toFixed(2)} GiB` : (isStorageScanning ? "Scanning..." : "...")}</div>
+                  <div className="metric-sub">{detailedReport ? `${detailedReport.package_cache_status.archive_count} wheel archives` : storageAccountingSubtitle}</div>
                 </div>
 
                 <div className="metric-card">
                   <div className="metric-label">Hardlink Sharing Ratio</div>
-                  <div className="metric-value">{ratio}x</div>
+                  <div className="metric-value">{detailedReport ? `${ratio}x` : ratio}</div>
                   <div className="metric-sub">Zero-copy deduplication</div>
                 </div>
               </div>

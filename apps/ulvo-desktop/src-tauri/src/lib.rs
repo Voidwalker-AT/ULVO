@@ -126,6 +126,41 @@ fn recover_staging_transactions(
 }
 
 #[tauri::command]
+async fn get_quick_storage_summary(state: State<'_, DesktopState>) -> Result<QuickStorageSummary, String> {
+    let storage = state.services.lock().map_err(|e| e.to_string())?.storage().clone();
+    tauri::async_runtime::spawn_blocking(move || storage.get_quick_storage_summary())
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn start_storage_scan(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    force: Option<bool>,
+) -> Result<QuickStorageSummary, String> {
+    use tauri::Emitter;
+    let storage = state.services.lock().map_err(|e| e.to_string())?.storage().clone();
+    if storage.try_begin_detailed_scan(force.unwrap_or(false)) {
+        let scan_storage = storage.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = scan_storage.execute_claimed_scan();
+            if let Ok(summary) = scan_storage.get_quick_storage_summary() {
+                let _ = app.emit("storage-report-updated", summary);
+            }
+        });
+    }
+    tauri::async_runtime::spawn_blocking(move || storage.get_quick_storage_summary())
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_storage_scan(state: State<'_, DesktopState>) -> Result<(), String> {
+    let svc = state.services.lock().map_err(|e| e.to_string())?;
+    svc.storage().cancel_active_scan();
+    Ok(())
+}
+
+#[tauri::command]
 async fn get_storage_report(state: State<'_, DesktopState>) -> Result<ComprehensiveStorageReport, String> {
     let storage = state.services.lock().map_err(|e| e.to_string())?.storage().clone();
     tauri::async_runtime::spawn_blocking(move || storage.get_storage_report())
@@ -261,7 +296,9 @@ fn apply_reclaim_environments(
     plan_id: String,
 ) -> Result<ReclamationApplyReceipt, String> {
     let svc = state.services.lock().map_err(|e| e.to_string())?;
-    svc.projects().apply_reclaim_environments(&plan_id)
+    let res = svc.projects().apply_reclaim_environments(&plan_id);
+    if res.is_ok() { svc.storage().invalidate_cache(); }
+    res
 }
 
 #[tauri::command]
@@ -500,6 +537,9 @@ pub fn run() {
             plan_provision,
             execute_provision,
             recover_staging_transactions,
+            get_quick_storage_summary,
+            start_storage_scan,
+            cancel_storage_scan,
             get_storage_report,
             preview_prune_cache,
             apply_prune_cache,
@@ -539,6 +579,16 @@ pub fn run() {
             modern_ops::close_ulvo_session,
             modern_ops::get_agent_protocol_capabilities
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ULVO desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building ULVO desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+                if let Some(state) = app_handle.try_state::<DesktopState>() {
+                    if let Ok(svc) = state.services.lock() {
+                        svc.storage().cancel_active_scan();
+                    }
+                }
+            }
+        });
 }
