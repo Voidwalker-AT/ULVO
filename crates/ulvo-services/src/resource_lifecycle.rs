@@ -73,6 +73,10 @@ pub struct ExecResourceResult {
     pub actual_executable_sha256: Option<String>,
     #[serde(default)]
     pub effective_vault: String,
+    #[serde(default)]
+    pub requested_command: String,
+    #[serde(default)]
+    pub verification_level: String,
 }
 
 pub struct ResourceLifecycleService {
@@ -1260,6 +1264,26 @@ impl ResourceLifecycleService {
         Ok(rec)
     }
 
+    fn read_project_bindings_strict(project_path: &Path) -> Result<Option<ProjectResourceBindings>, String> {
+        let binding_path = project_path.join(".ulvo").join("resource-bindings.json");
+        if !binding_path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&binding_path).map_err(|e| {
+            format!(
+                "PROJECT_BINDING_UNREADABLE: '{}' could not be read ({e}). File preserved; check permissions or repair before retrying.",
+                binding_path.display()
+            )
+        })?;
+        let parsed: ProjectResourceBindings = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "PROJECT_BINDING_CORRUPT: '{}' failed to parse ({e}). File preserved for recovery; fix or remove it before retrying.",
+                binding_path.display()
+            )
+        })?;
+        Ok(Some(parsed))
+    }
+
     fn write_project_binding(
         &self,
         project_path: &Path,
@@ -1267,13 +1291,10 @@ impl ResourceLifecycleService {
         canonical_id: &str,
     ) -> Result<(), String> {
         let binding_path = project_path.join(".ulvo").join("resource-bindings.json");
-        let mut bindings: ProjectResourceBindings = fs::read_to_string(&binding_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(ProjectResourceBindings {
-                schema_version: 1,
-                bindings: BTreeMap::new(),
-            });
+        let mut bindings = Self::read_project_bindings_strict(project_path)?.unwrap_or(ProjectResourceBindings {
+            schema_version: 1,
+            bindings: BTreeMap::new(),
+        });
         bindings.schema_version = 1;
         bindings.bindings.insert(
             ecosystem.to_string(),
@@ -1287,10 +1308,7 @@ impl ResourceLifecycleService {
     }
 
     fn read_project_bindings(project_path: &Path) -> Option<ProjectResourceBindings> {
-        let binding_path = project_path.join(".ulvo").join("resource-bindings.json");
-        fs::read_to_string(&binding_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+        Self::read_project_bindings_strict(project_path).ok().flatten()
     }
 
     pub fn check_compatibility(
@@ -1402,7 +1420,21 @@ impl ResourceLifecycleService {
         }
 
         if let Some(proj) = project_path {
-            if let Some(bindings) = Self::read_project_bindings(proj) {
+            let parsed_bindings = match Self::read_project_bindings_strict(proj) {
+                Ok(b) => b,
+                Err(err) => {
+                    return SelectionResolution {
+                        ecosystem: eco,
+                        project_path: Some(proj.to_string_lossy().to_string()),
+                        selected_canonical_id: None,
+                        selected_record: None,
+                        scope: None,
+                        reason: err,
+                        candidates_evaluated: count,
+                    };
+                }
+            };
+            if let Some(bindings) = parsed_bindings {
                 if let Some(entry) = bindings.bindings.get(&eco) {
                     if let Some(rec) = candidates.iter().find(|r| r.canonical_id == entry.canonical_id) {
                         return SelectionResolution {
@@ -1514,10 +1546,22 @@ impl ResourceLifecycleService {
             (rec.identity.ecosystem.as_str(), cmd0.as_str()),
             ("python", "python" | "python.exe" | "python3" | "python3.exe") | ("java", "java" | "java.exe") | ("node", "node" | "node.exe")
         );
-        let actual_exe = if is_alias { resolved_exe_path.clone().unwrap_or_else(|| command[0].clone()) } else { command[0].clone() };
-        let actual_sha = if Path::new(&actual_exe).is_file() { sha256_file(Path::new(&actual_exe)).ok() } else { None };
+        let requested_command = command[0].clone();
+        let (launch_exe, reported_exe_path, actual_sha, verification_level) = if is_alias {
+            if let Some(ref resolved) = resolved_exe_path {
+                let sha = if Path::new(resolved).is_file() { sha256_file(Path::new(resolved)).ok() } else { None };
+                (resolved.clone(), Some(resolved.clone()), sha, "exact_bound_runtime".to_string())
+            } else {
+                (requested_command.clone(), None, None, "unverified_arbitrary_command".to_string())
+            }
+        } else if Path::new(&requested_command).is_file() {
+            let sha = sha256_file(Path::new(&requested_command)).ok();
+            (requested_command.clone(), Some(requested_command.clone()), sha, "resolved_path_command".to_string())
+        } else {
+            (requested_command.clone(), None, None, "unverified_arbitrary_command".to_string())
+        };
 
-        let mut cmd = Command::new(&actual_exe);
+        let mut cmd = Command::new(&launch_exe);
         if command.len() > 1 { cmd.args(&command[1..]); }
         cmd.env("PATH", new_path);
         if rec.identity.ecosystem == "java" { cmd.env("JAVA_HOME", &rec.install_path); }
@@ -1526,7 +1570,7 @@ impl ResourceLifecycleService {
         let output = cmd.output();
         let _ = self.release_lease(&lease.lease_id);
 
-        let out = output.map_err(|e| format!("failed to execute '{actual_exe}': {e}"))?;
+        let out = output.map_err(|e| format!("failed to execute '{launch_exe}': {e}"))?;
         Ok(ExecResourceResult {
             selected_canonical_id: rec.canonical_id,
             scope,
@@ -1534,9 +1578,11 @@ impl ResourceLifecycleService {
             exit_code: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).to_string(),
             stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-            actual_executable_path: Some(actual_exe),
+            actual_executable_path: reported_exe_path,
             actual_executable_sha256: actual_sha,
             effective_vault: self.vault_root.to_string_lossy().to_string(),
+            requested_command,
+            verification_level,
         })
     }
 
@@ -2331,5 +2377,27 @@ mod tests {
         assert_eq!(acq.record.metadata.get("resource_state").map(|s| s.as_str()), Some("metadata_only"));
         let err = svc.select_global(&acq.record.canonical_id).unwrap_err();
         assert!(err.contains("WRONG_RESOURCE_KIND"), "got: {err}");
+    }
+
+    #[test]
+    fn test_corrupt_project_binding_fails_closed_and_preserves_file() {
+        let tmp = std::env::temp_dir().join(format!("ulvo_test_corrupt_bind_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let proj = tmp.join("project");
+        fs::create_dir_all(proj.join(".ulvo")).unwrap();
+        let bind_file = proj.join(".ulvo").join("resource-bindings.json");
+        let corrupt_content = "{ truncated corrupt json";
+        fs::write(&bind_file, corrupt_content).unwrap();
+
+        let svc = ResourceLifecycleService::new(vault);
+        let res = svc.resolve("python", Some(&proj), None);
+        assert!(res.selected_canonical_id.is_none(), "Corrupt binding must fail closed");
+        assert!(res.reason.contains("PROJECT_BINDING_CORRUPT"), "Unexpected reason: {}", res.reason);
+        assert_eq!(fs::read_to_string(&bind_file).unwrap(), corrupt_content);
+        let werr = svc.write_project_binding(&proj, "python", "python:python@astral:3.12:windows-x86_64:default:default");
+        assert!(werr.is_err() && werr.unwrap_err().contains("PROJECT_BINDING_CORRUPT"));
+        assert_eq!(fs::read_to_string(&bind_file).unwrap(), corrupt_content);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

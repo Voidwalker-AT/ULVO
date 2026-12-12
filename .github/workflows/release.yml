@@ -106,7 +106,7 @@ jobs:
 
   publish-release:
     needs: build-and-verify
-    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_GITHUB_RELEASE == 'true'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     environment: ${{ contains(github.ref_name, '-') && 'prerelease' || 'production' }}
     permissions:

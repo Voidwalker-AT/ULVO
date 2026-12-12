@@ -305,31 +305,96 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
         </div>
       )}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-title">Acquire Verified Runtime or JDK</div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <select value={acqName} onChange={(e) => setAcqName(e.target.value)} style={{ padding: "4px 8px" }}>
-            <option value="python">Python</option>
-            <option value="java">Java JDK</option>
-            <option value="node">Node.js</option>
-          </select>
-          <input
-            placeholder="Vendor (optional, e.g. eclipse-temurin)"
-            value={acqVendor}
-            onChange={(e) => setAcqVendor(e.target.value)}
-            style={{ padding: "4px 8px", minWidth: 210 }}
-          />
-          <input
-            placeholder="Version (e.g. 3.12, 21, 22)"
-            value={acqVersion}
-            onChange={(e) => setAcqVersion(e.target.value)}
-            style={{ padding: "4px 8px", width: 150 }}
-          />
-          <button className="btn btn-primary" disabled={busy} onClick={handleAcquire}>
-            Acquire Resource
-          </button>
-        </div>
-      </div>
+      {(() => {
+        const darkCtrl: React.CSSProperties = {
+          padding: "6px 10px",
+          background: "#0f172a",
+          color: "#e2e8f0",
+          border: "1px solid #334155",
+          borderRadius: 6,
+          fontSize: 13,
+        };
+        const ecoDists = distributions.filter((d) => d.ecosystem === acqName && d.vendor !== "pytorch-wheels");
+        const selectedDist = ecoDists.find((d) => d.vendor === acqVendor) ?? ecoDists[0];
+        const isDiscoveryOnly = selectedDist?.acquisition_support === "discovery_only";
+        const availVersions = selectedDist?.supported_versions ?? [];
+        return (
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="card-title">Acquire Verified Runtime or JDK</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <select
+                aria-label="Ecosystem"
+                value={acqName}
+                onChange={(e) => {
+                  const nextEco = e.target.value;
+                  setAcqName(nextEco);
+                  const first = distributions.find((d) => d.ecosystem === nextEco && d.vendor !== "pytorch-wheels");
+                  setAcqVendor(first?.vendor ?? "");
+                  setAcqVersion(first?.supported_versions?.[0] ?? "");
+                }}
+                style={darkCtrl}
+              >
+                <option value="python">Python</option>
+                <option value="java">Java JDK</option>
+                <option value="node">Node.js</option>
+              </select>
+              <select
+                aria-label="Distribution Vendor"
+                value={selectedDist?.vendor ?? acqVendor}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setAcqVendor(v);
+                  const d = ecoDists.find((x) => x.vendor === v);
+                  if (d && d.supported_versions.length > 0) setAcqVersion(d.supported_versions[0]);
+                }}
+                style={{ ...darkCtrl, minWidth: 250 }}
+              >
+                {ecoDists.map((d) => (
+                  <option key={d.vendor} value={d.vendor}>
+                    {d.display_name} ({d.acquisition_support === "full_managed" ? "Managed" : "License Gate"})
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Version"
+                value={availVersions.includes(acqVersion) ? acqVersion : "__custom__"}
+                onChange={(e) => {
+                  if (e.target.value !== "__custom__") setAcqVersion(e.target.value);
+                }}
+                style={{ ...darkCtrl, minWidth: 110 }}
+              >
+                {availVersions.map((v) => (
+                  <option key={v} value={v}>{v}</option>
+                ))}
+                <option value="__custom__">Custom...</option>
+              </select>
+              <input
+                aria-label="Custom Version"
+                placeholder="Version (e.g. 3.12, 21)"
+                value={acqVersion}
+                onChange={(e) => setAcqVersion(e.target.value)}
+                style={{ ...darkCtrl, width: 140 }}
+              />
+              <button
+                className="btn btn-primary"
+                disabled={busy || isDiscoveryOnly}
+                title={isDiscoveryOnly ? "License-gated distribution: discovery only" : "Acquire side-by-side without removing existing versions"}
+                onClick={handleAcquire}
+              >
+                {isDiscoveryOnly ? "License Gate (Discovery Only)" : "Acquire Side-by-Side"}
+              </button>
+            </div>
+            {selectedDist && (
+              <div style={{ marginTop: 8, fontSize: 12, color: isDiscoveryOnly ? "#fbbf24" : "#94a3b8" }}>
+                <strong>License:</strong> {selectedDist.license_name} ?{" "}
+                {isDiscoveryOnly
+                  ? "Discovery-only distribution (manual vendor download & license acceptance required)."
+                  : "Side-by-side verified acquisition (existing versions and project bindings are preserved)."}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {pendingRepairPlan && (
         <div className="card" style={{ marginBottom: 16, border: "1px solid #3b82f6" }}>
@@ -389,13 +454,13 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
               placeholder="Search name, vendor, version..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              style={{ padding: "4px 8px" }}
+              style={{ padding: "6px 10px", background: "#0f172a", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6, fontSize: 13 }}
             />
-            <select value={ecosystemFilter} onChange={(e) => setEcosystemFilter(e.target.value)} style={{ padding: "4px 8px" }}>
+            <select value={ecosystemFilter} onChange={(e) => setEcosystemFilter(e.target.value)} style={{ padding: "6px 10px", background: "#0f172a", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6, fontSize: 13 }}>
               <option value="all">All Ecosystems</option>
               {ecosystems.map((e) => <option key={e} value={e}>{e}</option>)}
             </select>
-            <select value={ownershipFilter} onChange={(e) => setOwnershipFilter(e.target.value)} style={{ padding: "4px 8px" }}>
+            <select value={ownershipFilter} onChange={(e) => setOwnershipFilter(e.target.value)} style={{ padding: "6px 10px", background: "#0f172a", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6, fontSize: 13 }}>
               <option value="all">All Ownership</option>
               <option value="managed">ULVO Managed</option>
               <option value="external">External Only</option>

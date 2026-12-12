@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.2] - 2026-12-12
+
+### Fixed
+- **Fail-Closed Corrupt Project Bindings**: Corrupt or unreadable `.ulvo/resource-bindings.json` files now fail closed with explicit `PROJECT_BINDING_CORRUPT` / `PROJECT_BINDING_UNREADABLE` errors across resolve, exec, remove-plan, and binding mutations while preserving the file intact on disk instead of silently discarding it.
+- **Honest Execution Provenance**: `ExecResourceResult` now records `requested_command` and `verification_level` alongside `actual_executable_path`, `actual_executable_sha256`, and `effective_vault`.
+- **Desktop GUI Sync Status, Legacy Install Retirement & Catalog-Driven Acquire Form**: Fixed premature `"System synchronized"` status while a storage scan is still running (`!scan_in_progress && detailed_report`), redirected the legacy Dashboard install trigger to the authoritative `Resources` view, and upgraded the `Resources` Acquire form to dark-themed catalog-driven Ecosystem/Vendor/Version selectors with explicit license-gate guards.
+- **Release Workflow Publishing Gate**: Fixed `.github/workflows/release.yml` so `publish-release` runs whenever `build-and-verify` succeeds on `refs/tags/v*` instead of being skipped when advisory jobs fail.
+
+### Changed
+- **Non-Invasive UTAVO Qualification Boundary**: Removed UTAVO-owned `qualification/` harnesses from the ULVO repository; ULVO qualification packs now live exclusively under UTAVO-owned external storage (`%LOCALAPPDATA%\UTAVO\qualification_packs\ulvo\`).
+- **Verified M8ven Security Badge**: Added the verified-only M8ven MCP security badge to `README.md`.
+
 ## [1.6.1] - 2026-12-12
 
 ### Fixed

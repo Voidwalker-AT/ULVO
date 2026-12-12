@@ -4,6 +4,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Voidwalker-AT/ULVO?color=3b82f6)](https://github.com/Voidwalker-AT/ULVO/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![M8ven Verified](https://m8ven.ai/badge/mcp/voidwalker-at/ulvo?variant=verified)](https://m8ven.ai/mcp/voidwalker-at/ulvo?s=readme)
 
 ULVO centralizes language runtimes and shared dependency caches in a canonical local vault, runs projects in isolated session-scoped environments without littering repositories with redundant `.venv` directories, and enforces fail-closed, plan-bound storage reclamation so unrelated files and active workloads are never touched.
 

@@ -130,6 +130,13 @@ function App() {
       if (event.payload.detailed_report) {
         setStorageReport(event.payload.detailed_report);
       }
+      if (event.payload.last_error) {
+        setStatusMessage(`Detailed storage scan failed: ${event.payload.last_error}`);
+      } else if (!event.payload.scan_in_progress && event.payload.detailed_report) {
+        setStatusMessage(`System synchronized with Universal Vault at ${new Date().toLocaleTimeString()}`);
+      } else if (event.payload.scan_in_progress) {
+        setStatusMessage("Capacity ready ? detailed storage scan running...");
+      }
     })
       .then((fn) => {
         if (disposed) fn();
@@ -181,8 +188,12 @@ function App() {
         .then((summary) => {
           setQuickStorage(summary);
           if (summary.detailed_report) setStorageReport(summary.detailed_report);
-          if (quickOk) {
+          if (summary.last_error) {
+            setStatusMessage(`Detailed storage scan failed: ${summary.last_error}`);
+          } else if (quickOk && !summary.scan_in_progress && summary.detailed_report) {
             setStatusMessage(`System synchronized with Universal Vault at ${new Date().toLocaleTimeString()}`);
+          } else if (quickOk) {
+            setStatusMessage("Capacity ready ? detailed storage scan running...");
           }
         })
         .catch((err) => {
@@ -214,20 +225,12 @@ function App() {
     }
   };
 
-  // Plan Provisioning
-  const handlePlanProvision = async (itemId: string, version?: string) => {
-    try {
-      setStatusMessage(`Planning provisioning for ${itemId}...`);
-      const plan = await invoke<ProvisioningPlan>("plan_provision", {
-        itemId,
-        version: version || null,
-      });
-      setSelectedPlan(plan);
-      addLog(`Plan prepared for '${plan.display_name}': transaction ${plan.transaction_id}`);
-    } catch (err: any) {
-      setStatusMessage(`Planning failed: ${err}`);
-      addLog(`PLAN ERROR: ${err}`);
-    }
+  // Legacy simulated provisioning is retired; redirect users to the authoritative Resources view.
+  const handlePlanProvision = async (itemId: string, _version?: string) => {
+    setActiveTab("resources");
+    const msg = `Legacy simulated provisioning is retired. Use Resources to acquire verified ${itemId} runtimes or JDKs.`;
+    setStatusMessage(msg);
+    addLog(msg);
   };
 
   // Execute Provisioning
