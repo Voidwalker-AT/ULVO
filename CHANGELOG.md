@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.1] - 2026-12-12
+
+### Fixed
+- **Retired Simulated Legacy Provisioning & Hardened Verification**: Disabled simulated fallback provisioning in production builds (`LEGACY_PROVISIONING_RETIRED`) and enforced fail-closed SHA-256 verification so missing or placeholder checksums are never reported as verified.
+- **Honest Package Metadata Descriptors**: Marked offline package variant descriptors (`torch`, `numpy`, etc.) explicitly as `metadata_only` (`verified: false`, `archive_sha256: null`, `marker_sha256`) rather than presenting synthetic hashes as verified package archives.
+- **Crash-Safe Atomic Persistence & PID-Liveness Lock Governance**: Replaced delete-before-rename state writes with `sync_all()` + Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` (and POSIX `rename`), replaced age-based lock stealing with OS PID-liveness checks, and made mutating resource operations fail closed with `STATE_CORRUPT` instead of silently wiping corrupted state.
+- **Strict Selection & Execution Provenance**: Rejected non-runnable package/metadata-only entries from global defaults and project runtime bindings (`WRONG_RESOURCE_KIND`), enforced fail-closed resolution for missing explicit overrides (`EXPLICIT_OVERRIDE_UNAVAILABLE`), unsatisfied project bindings (`PROJECT_BINDING_UNSATISFIED`), and unsatisfied compatibility files (`PROJECT_COMPATIBILITY_UNSATISFIED`), and launched resolved runtime executables directly while recording `actual_executable_path`, `actual_executable_sha256`, and `effective_vault`.
+- **Portable `uv` Resolution**: Removed hardcoded workstation vault fallback paths in favor of explicit `ULVO_UV_PATH`, selected vault lookup, and ambient `PATH` provenance.
+- **Truthful Storage Governance & Desktop GUI**: Added `unique_merged_identities_count` and `duplicate_disk_directories` to storage governance reports; fixed dashboard false sync success and stale async refresh races in `ResourcesView.tsx`; standardized `MiB` units, distinct managed/external/shown counters, search/ecosystem/ownership filters, guarded `Set ULVO Global Default`, plain-language external ownership messaging, and `Plan Repair` -> `Apply Repair` review.
+
+### Added
+- **Permanent Portable Qualification Suite (`qualification/`)**: Committed the reusable ULVO domain qualification matrix and black-box verification runner integrated with UTAVO Workbench.
+
 ## [1.6.0] - 2026-12-12
 
 ### Added

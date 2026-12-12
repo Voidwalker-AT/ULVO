@@ -162,11 +162,18 @@ function App() {
         invoke<QuickStorageSummary>("get_quick_storage_summary"),
       ]);
 
+      let quickOk = false;
       if (quickRes.status === "fulfilled") {
+        quickOk = true;
         setQuickStorage(quickRes.value);
         if (quickRes.value.detailed_report) {
           setStorageReport(quickRes.value.detailed_report);
         }
+        setStatusMessage(`Capacity synced at ${new Date().toLocaleTimeString()} (detailed scan running)`);
+      } else {
+        const msg = `Capacity sync failed: ${quickRes.reason}`;
+        setStatusMessage(msg);
+        addLog(`ERROR: ${msg}`);
       }
 
       // 3. Deduplicated background detailed vault accounting (non-blocking)
@@ -174,10 +181,15 @@ function App() {
         .then((summary) => {
           setQuickStorage(summary);
           if (summary.detailed_report) setStorageReport(summary.detailed_report);
+          if (quickOk) {
+            setStatusMessage(`System synchronized with Universal Vault at ${new Date().toLocaleTimeString()}`);
+          }
         })
-        .catch((err) => addLog(`Storage scan: ${err}`));
-
-      setStatusMessage("System synchronized with Universal Vault");
+        .catch((err) => {
+          const msg = `Detailed storage scan failed: ${err}`;
+          setStatusMessage(msg);
+          addLog(`ERROR: ${msg}`);
+        });
     } catch (err: any) {
       console.error(err);
       setStatusMessage(`Sync error: ${err}`);

@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "product": "ULVO",
+  "suites": [
+    {
+      "id": "ulvo.domain.identity_and_catalog",
+      "domains": [
+        "A",
+        "B",
+        "C"
+      ],
+      "module": "ulvo-cli",
+      "network": false,
+      "destructive": false,
+      "command": "python qualification/scripts/run_ulvo_domain_suite.py --suite identity_catalog"
+    },
+    {
+      "id": "ulvo.domain.durable_state_and_selection",
+      "domains": [
+        "E",
+        "G",
+        "H"
+      ],
+      "module": "ulvo-services",
+      "network": false,
+      "destructive": false,
+      "command": "python qualification/scripts/run_ulvo_domain_suite.py --suite state_selection"
+    },
+    {
+      "id": "ulvo.domain.removal_ownership_storage",
+      "domains": [
+        "J",
+        "L",
+        "O"
+      ],
+      "module": "ulvo-services",
+      "network": false,
+      "destructive": false,
+      "command": "python qualification/scripts/run_ulvo_domain_suite.py --suite removal_storage"
+    },
+    {
+      "id": "ulvo.domain.multiversion_acquisition_and_provenance",
+      "domains": [
+        "D",
+        "F",
+        "I",
+        "K"
+      ],
+      "module": "ulvo-services",
+      "network": true,
+      "destructive": false,
+      "command": "python qualification/scripts/run_ulvo_domain_suite.py --suite live_acquisition"
+    },
+    {
+      "id": "ulvo.domain.agent_ipc_and_parity",
+      "domains": [
+        "M",
+        "Q"
+      ],
+      "module": "ulvo-agent",
+      "network": false,
+      "destructive": false,
+      "command": "python qualification/scripts/run_ulvo_domain_suite.py --suite agent_ipc"
+    }
+  ]
+}

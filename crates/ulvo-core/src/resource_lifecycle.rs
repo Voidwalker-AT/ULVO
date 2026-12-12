@@ -345,10 +345,14 @@ pub struct ResourceStorageGovernanceReport {
     pub vault_root: String,
     pub managed_count: usize,
     pub external_count: usize,
+    #[serde(default)]
+    pub unique_merged_identities_count: usize,
     pub total_managed_bytes: u64,
     pub cas_download_cache_bytes: u64,
     pub staging_bytes: u64,
     pub exact_identity_duplicates: Vec<String>,
+    #[serde(default)]
+    pub duplicate_disk_directories: Vec<String>,
     pub coexistence_groups: Vec<CoexistenceGroup>,
     pub bytes_by_ecosystem: BTreeMap<String, u64>,
 }

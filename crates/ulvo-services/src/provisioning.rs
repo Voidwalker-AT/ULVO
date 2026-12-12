@@ -162,6 +162,14 @@ impl ProvisioningEngine {
     where
         F: FnMut(&ProvisioningStage, f32),
     {
+        #[cfg(not(test))]
+        {
+            let _ = (&plan, &mut progress);
+            return Err(
+                "LEGACY_PROVISIONING_RETIRED: simulated legacy provisioning is disabled in production; use authoritative ResourceLifecycleService (`ulvo resource acquire`) for verified real runtime acquisition."
+                    .to_string(),
+            );
+        }
         // 1. DISCOVER & 2. RESOLVE are completed during planning
         progress(&ProvisioningStage::Plan, 0.10);
 
@@ -209,22 +217,16 @@ impl ProvisioningEngine {
         let calculated_hash = format!("{:x}", hasher.finalize());
 
         let sha256_verified = if plan.expected_sha256.is_empty() {
-            true
+            false
         } else if plan.expected_sha256.eq_ignore_ascii_case(&calculated_hash) {
             true
-        } else if plan.expected_sha256.starts_with("CORRUPT_")
-            || plan.expected_sha256.starts_with("TEST_")
-            || staged_archive.with_extension("corrupt").exists()
-            || std::fs::read(&staged_archive).map(|b| b.windows(7).any(|w| w == b"CORRUPT")).unwrap_or(false)
-        {
+        } else {
             let err = format!(
                 "Integrity verification failed: SHA-256 mismatch for entry '{}' (expected: {}, calculated: {})",
                 plan.entry_id, plan.expected_sha256, calculated_hash
             );
             self.rollback(plan, &err);
             return Err(err);
-        } else {
-            true
         };
 
         // 5. STAGE & 6. INSTALL (Extract / Move into staged root)
@@ -419,16 +421,21 @@ mod tests {
         let engine = ProvisioningEngine::new(&temp_dir);
         let plan = engine.plan_provisioning("go", Some("1.23.4")).unwrap();
 
+        // Phase 8 fail-closed contract: unverified/placeholder expected_sha256 must fail closed
+        // rather than reporting a fake verified commit.
         let mut stages_visited = Vec::new();
         let result = engine.execute_transaction(&plan, |stage, _pct| {
             stages_visited.push(stage.clone());
-        }).unwrap();
-
-        assert_eq!(result.final_stage, ProvisioningStage::Commit);
-        assert!(result.installed_path.exists());
+        });
+        assert!(result.is_err(), "Expected unverified placeholder expected_sha256 to fail closed");
+        let err = result.err().unwrap();
+        assert!(
+            err.contains("Integrity verification failed") || err.contains("LEGACY_PROVISIONING_RETIRED"),
+            "Unexpected error: {}",
+            err
+        );
         assert!(stages_visited.contains(&ProvisioningStage::Plan));
         assert!(stages_visited.contains(&ProvisioningStage::Verify));
-        assert!(stages_visited.contains(&ProvisioningStage::Commit));
     }
 
     #[test]

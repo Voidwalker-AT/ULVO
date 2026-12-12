@@ -67,6 +67,12 @@ pub struct ExecResourceResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    #[serde(default)]
+    pub actual_executable_path: Option<String>,
+    #[serde(default)]
+    pub actual_executable_sha256: Option<String>,
+    #[serde(default)]
+    pub effective_vault: String,
 }
 
 pub struct ResourceLifecycleService {
@@ -122,6 +128,30 @@ impl ResourceLifecycleService {
         self.state_dir().join("resource_leases.json")
     }
 
+    fn is_pid_alive(pid: u32) -> bool {
+        if pid == 0 { return false; }
+        if pid == std::process::id() { return true; }
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+                fn GetExitCodeProcess(handle: *mut std::ffi::c_void, code: *mut u32) -> i32;
+                fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let h = OpenProcess(0x1000, 0, pid);
+                if h.is_null() { return false; }
+                let mut code: u32 = 0;
+                let ok = GetExitCodeProcess(h, &mut code);
+                CloseHandle(h);
+                ok != 0 && code == 259
+            }
+        }
+        #[cfg(not(windows))]
+        { Path::new(&format!("/proc/{pid}")).exists() }
+    }
+
     fn acquire_state_lock(&self) -> Result<StateLockGuard, String> {
         let dir = self.state_dir();
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create state dir: {e}"))?;
@@ -132,24 +162,22 @@ impl ResourceLifecycleService {
                 Ok(mut f) => {
                     use std::io::Write;
                     let _ = writeln!(f, "pid={}", std::process::id());
+                    let _ = f.sync_all();
                     return Ok(StateLockGuard { lock_path });
                 }
                 Err(_) => {
-                    if let Ok(meta) = fs::metadata(&lock_path) {
-                        if let Ok(modified) = meta.modified() {
-                            if SystemTime::now().duration_since(modified).unwrap_or_default()
-                                > Duration::from_secs(60)
-                            {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
+                    if let Ok(raw) = fs::read_to_string(&lock_path) {
+                        if let Some(pid_str) = raw.lines().find_map(|l| l.strip_prefix("pid=")) {
+                            if let Ok(owner_pid) = pid_str.trim().parse::<u32>() {
+                                if !Self::is_pid_alive(owner_pid) {
+                                    let _ = fs::remove_file(&lock_path);
+                                    continue;
+                                }
                             }
                         }
                     }
                     if SystemTime::now() >= deadline {
-                        return Err(format!(
-                            "timed out waiting for resource lifecycle lock at {}",
-                            lock_path.display()
-                        ));
+                        return Err(format!("LOCK_CONTENTION: timed out waiting for active lock at {}", lock_path.display()));
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
@@ -159,63 +187,76 @@ impl ResourceLifecycleService {
 
     fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
         }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), nanos));
-        let json = serde_json::to_string_pretty(value)
-            .map_err(|e| format!("json serialize error: {e}"))?;
-        fs::write(&tmp, json).map_err(|e| format!("write temp file error: {e}"))?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        let json = serde_json::to_string_pretty(value).map_err(|e| format!("json serialize error: {e}"))?;
+        {
+            use std::io::Write;
+            let mut f = File::create(&tmp).map_err(|e| format!("create temp file error: {e}"))?;
+            f.write_all(json.as_bytes()).map_err(|e| format!("write temp file error: {e}"))?;
+            f.sync_all().map_err(|e| format!("sync temp file error: {e}"))?;
         }
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("atomic rename error for {}: {e}", path.display())
-        })
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            extern "system" { fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32; }
+            let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0x1 | 0x8) } == 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("crash-safe replace error for {}: {err}", path.display()));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        { fs::rename(&tmp, path).map_err(|e| { let _ = fs::remove_file(&tmp); format!("atomic rename error for {}: {e}", path.display()) }) }
+    }
+
+    fn load_registry_strict(&self) -> Result<ResourceRegistryStore, String> {
+        let p = self.registry_path();
+        match fs::read_to_string(&p) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("STATE_CORRUPT: resource registry '{}' failed to parse ({e}); refusing mutation", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ResourceRegistryStore { schema_version: 1, resources: BTreeMap::new(), tracked_projects: BTreeSet::new() }),
+            Err(e) => Err(format!("STATE_READ_ERROR: cannot read '{}': {e}", p.display())),
+        }
     }
 
     fn load_registry(&self) -> ResourceRegistryStore {
-        fs::read_to_string(self.registry_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(ResourceRegistryStore {
-                schema_version: 1,
-                resources: BTreeMap::new(),
-                tracked_projects: BTreeSet::new(),
-            })
+        self.load_registry_strict().unwrap_or(ResourceRegistryStore { schema_version: 1, resources: BTreeMap::new(), tracked_projects: BTreeSet::new() })
     }
 
-    fn save_registry(&self, store: &ResourceRegistryStore) -> Result<(), String> {
-        Self::atomic_write_json(&self.registry_path(), store)
+    fn save_registry(&self, store: &ResourceRegistryStore) -> Result<(), String> { Self::atomic_write_json(&self.registry_path(), store) }
+
+    fn load_defaults_strict(&self) -> Result<ResourceDefaultsStore, String> {
+        let p = self.defaults_path();
+        match fs::read_to_string(&p) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("STATE_CORRUPT: resource defaults '{}' failed to parse ({e})", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ResourceDefaultsStore { schema_version: 1, defaults: BTreeMap::new() }),
+            Err(e) => Err(format!("STATE_READ_ERROR: cannot read '{}': {e}", p.display())),
+        }
     }
 
     fn load_defaults(&self) -> ResourceDefaultsStore {
-        fs::read_to_string(self.defaults_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(ResourceDefaultsStore {
-                schema_version: 1,
-                defaults: BTreeMap::new(),
-            })
+        self.load_defaults_strict().unwrap_or(ResourceDefaultsStore { schema_version: 1, defaults: BTreeMap::new() })
     }
 
-    fn save_defaults(&self, store: &ResourceDefaultsStore) -> Result<(), String> {
-        Self::atomic_write_json(&self.defaults_path(), store)
+    fn save_defaults(&self, store: &ResourceDefaultsStore) -> Result<(), String> { Self::atomic_write_json(&self.defaults_path(), store) }
+
+    fn load_leases_strict(&self) -> Result<ResourceLeasesStore, String> {
+        let p = self.leases_path();
+        match fs::read_to_string(&p) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("STATE_CORRUPT: resource leases '{}' failed to parse ({e})", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ResourceLeasesStore { schema_version: 1, leases: BTreeMap::new() }),
+            Err(e) => Err(format!("STATE_READ_ERROR: cannot read '{}': {e}", p.display())),
+        }
     }
 
     fn load_leases(&self) -> ResourceLeasesStore {
-        fs::read_to_string(self.leases_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(ResourceLeasesStore {
-                schema_version: 1,
-                leases: BTreeMap::new(),
-            })
+        self.load_leases_strict().unwrap_or(ResourceLeasesStore { schema_version: 1, leases: BTreeMap::new() })
     }
 
     fn save_leases(&self, store: &ResourceLeasesStore) -> Result<(), String> {
@@ -622,7 +663,7 @@ impl ResourceLifecycleService {
         };
 
         let _lock = self.acquire_state_lock()?;
-        let mut reg = self.load_registry();
+        let mut reg = self.load_registry_strict()?;
         let already_present = reg.resources.contains_key(&record.canonical_id);
         reg.resources
             .insert(record.canonical_id.clone(), record.clone());
@@ -634,7 +675,7 @@ impl ResourceLifecycleService {
 
         let mut default_updated = false;
         if opts.set_default {
-            let mut defs = self.load_defaults();
+            let mut defs = self.load_defaults_strict()?;
             defs.defaults
                 .insert(record.identity.ecosystem.clone(), record.canonical_id.clone());
             self.save_defaults(&defs)?;
@@ -1105,15 +1146,17 @@ impl ResourceLifecycleService {
             ownership: ResourceOwnership::UlvoManaged,
             install_path: target_dir.to_string_lossy().to_string(),
             executable_path: None,
-            verified: true,
-            verification_output: Some(format!("{pkg_name}=={version} ({abi}/{variant}) verified")),
-            archive_sha256: Some(sha),
+            verified: false,
+            verification_output: Some(format!("METADATA_ONLY: descriptor for {pkg_name}=={version} ({abi}/{variant}); no wheel archive acquired or imported")),
+            archive_sha256: None,
             size_bytes,
             acquired_at_utc: current_time_rfc3339(),
             provenance_url: None,
             metadata: BTreeMap::from([
                 ("abi".into(), abi.into()),
                 ("variant".into(), variant.into()),
+                ("resource_state".into(), "metadata_only".into()),
+                ("marker_sha256".into(), sha),
             ]),
         };
         Self::atomic_write_json(&target_dir.join("ulvo_resource.json"), &record)?;
@@ -1163,51 +1206,56 @@ impl ResourceLifecycleService {
         Ok((cas_file, false))
     }
 
-    fn find_uv_executable(&self) -> Option<PathBuf> {
-        let candidates = [
-            self.vault_root.join("tools").join("uv").join("uv.exe"),
-            self.vault_root.join("bin").join("uv.exe"),
-            PathBuf::from(r"E:\Workspace\Active\ULVO\vault\tools\uv\uv.exe"),
-        ];
-        for c in candidates {
-            if c.exists() {
-                return Some(c);
-            }
+    fn find_uv_executable_with_origin(&self) -> Option<(PathBuf, &'static str)> {
+        for c in [self.vault_root.join("tools").join("uv").join("uv.exe"), self.vault_root.join("bin").join("uv.exe")] {
+            if c.exists() { return Some((c, "selected_vault")); }
+        }
+        if let Ok(explicit) = std::env::var("ULVO_UV_PATH") {
+            let p = PathBuf::from(explicit.trim());
+            if !explicit.trim().is_empty() && p.exists() { return Some((p, "explicit_env")); }
         }
         if let Ok(out) = Command::new("where").arg("uv").output() {
             if out.status.success() {
                 if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
                     let p = PathBuf::from(first.trim());
-                    if p.exists() {
-                        return Some(p);
-                    }
+                    if p.exists() { return Some((p, "ambient_path")); }
                 }
             }
         }
         None
     }
 
+    fn find_uv_executable(&self) -> Option<PathBuf> {
+        self.find_uv_executable_with_origin().map(|(p, _)| p)
+    }
+
+    fn is_runnable_runtime(rec: &ManagedResourceRecord) -> bool {
+        if rec.identity.resource_kind == LifecycleResourceKind::Package { return false; }
+        if rec.metadata.get("resource_state").map(|v| v.as_str()) == Some("metadata_only") { return false; }
+        rec.executable_path.as_deref().map(|p| !p.trim().is_empty()).unwrap_or(false)
+    }
+
     pub fn select_global(&self, canonical_id: &str) -> Result<ManagedResourceRecord, String> {
         let rec = self.inspect_resource(canonical_id)?;
+        if !Self::is_runnable_runtime(&rec) {
+            return Err(format!("WRONG_RESOURCE_KIND: '{}' (kind={}) is not a runnable runtime", rec.canonical_id, rec.identity.resource_kind.as_str()));
+        }
         let _lock = self.acquire_state_lock()?;
-        let mut defs = self.load_defaults();
-        defs.defaults
-            .insert(rec.identity.ecosystem.clone(), rec.canonical_id.clone());
+        let mut defs = self.load_defaults_strict()?;
+        defs.defaults.insert(rec.identity.ecosystem.clone(), rec.canonical_id.clone());
         self.save_defaults(&defs)?;
         Ok(rec)
     }
 
-    pub fn bind_project(
-        &self,
-        project_path: &Path,
-        canonical_id: &str,
-    ) -> Result<ManagedResourceRecord, String> {
+    pub fn bind_project(&self, project_path: &Path, canonical_id: &str) -> Result<ManagedResourceRecord, String> {
         let rec = self.inspect_resource(canonical_id)?;
+        if !Self::is_runnable_runtime(&rec) {
+            return Err(format!("WRONG_RESOURCE_KIND: '{}' (kind={}) is not a runnable runtime", rec.canonical_id, rec.identity.resource_kind.as_str()));
+        }
         let _lock = self.acquire_state_lock()?;
+        let mut reg = self.load_registry_strict()?;
         self.write_project_binding(project_path, &rec.identity.ecosystem, &rec.canonical_id)?;
-        let mut reg = self.load_registry();
-        reg.tracked_projects
-            .insert(ulvo_core::strip_unc_prefix(project_path).to_string_lossy().to_string());
+        reg.tracked_projects.insert(ulvo_core::strip_unc_prefix(project_path).to_string_lossy().to_string());
         self.save_registry(&reg)?;
         Ok(rec)
     }
@@ -1309,64 +1357,92 @@ impl ResourceLifecycleService {
         explicit_override: Option<&str>,
     ) -> SelectionResolution {
         let eco = ecosystem.trim().to_ascii_lowercase();
-        let candidates = self.list_resources(Some(&eco), None, true);
+        let candidates: Vec<ManagedResourceRecord> = self
+            .list_resources(Some(&eco), None, true)
+            .into_iter()
+            .filter(Self::is_runnable_runtime)
+            .collect();
         let count = candidates.len();
 
         if let Some(ov) = explicit_override.filter(|s| !s.trim().is_empty()) {
-            if let Ok(rec) = self.inspect_resource(ov) {
-                return SelectionResolution {
-                    ecosystem: eco,
-                    project_path: project_path.map(|p| p.to_string_lossy().to_string()),
-                    selected_canonical_id: Some(rec.canonical_id.clone()),
-                    selected_record: Some(rec),
-                    scope: Some(SelectionScope::ExplicitOverride),
-                    reason: format!("Selected by explicit override '{ov}'"),
-                    candidates_evaluated: count,
-                };
+            match self.inspect_resource(ov) {
+                Ok(rec) if !Self::is_runnable_runtime(&rec) => {
+                    return SelectionResolution {
+                        ecosystem: eco, project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+                        selected_canonical_id: None, selected_record: None, scope: None,
+                        reason: format!("WRONG_RESOURCE_KIND: explicit override '{ov}' is not a runnable runtime"),
+                        candidates_evaluated: count,
+                    };
+                }
+                Ok(rec) if rec.identity.ecosystem != eco => {
+                    return SelectionResolution {
+                        ecosystem: eco.clone(), project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+                        selected_canonical_id: None, selected_record: None, scope: None,
+                        reason: format!("WRONG_ECOSYSTEM: explicit override '{ov}' belongs to '{}', not '{eco}'", rec.identity.ecosystem),
+                        candidates_evaluated: count,
+                    };
+                }
+                Ok(rec) => {
+                    return SelectionResolution {
+                        ecosystem: eco, project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+                        selected_canonical_id: Some(rec.canonical_id.clone()), selected_record: Some(rec),
+                        scope: Some(SelectionScope::ExplicitOverride),
+                        reason: format!("Selected by explicit override '{ov}'"), candidates_evaluated: count,
+                    };
+                }
+                Err(_) => {
+                    return SelectionResolution {
+                        ecosystem: eco, project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+                        selected_canonical_id: None, selected_record: None, scope: None,
+                        reason: format!("EXPLICIT_OVERRIDE_UNAVAILABLE: '{ov}' not found; refusing silent fallback"),
+                        candidates_evaluated: count,
+                    };
+                }
             }
         }
 
         if let Some(proj) = project_path {
             if let Some(bindings) = Self::read_project_bindings(proj) {
                 if let Some(entry) = bindings.bindings.get(&eco) {
-                    if let Some(rec) = candidates
-                        .iter()
-                        .find(|r| r.canonical_id == entry.canonical_id)
-                    {
+                    if let Some(rec) = candidates.iter().find(|r| r.canonical_id == entry.canonical_id) {
                         return SelectionResolution {
-                            ecosystem: eco,
-                            project_path: Some(proj.to_string_lossy().to_string()),
-                            selected_canonical_id: Some(rec.canonical_id.clone()),
-                            selected_record: Some(rec.clone()),
+                            ecosystem: eco, project_path: Some(proj.to_string_lossy().to_string()),
+                            selected_canonical_id: Some(rec.canonical_id.clone()), selected_record: Some(rec.clone()),
                             scope: Some(SelectionScope::ProjectBinding),
-                            reason: format!(
-                                "Selected by project binding in {}/.ulvo/resource-bindings.json",
-                                proj.display()
-                            ),
+                            reason: format!("Selected by project binding in {}/.ulvo/resource-bindings.json", proj.display()),
+                            candidates_evaluated: count,
+                        };
+                    } else {
+                        return SelectionResolution {
+                            ecosystem: eco, project_path: Some(proj.to_string_lossy().to_string()),
+                            selected_canonical_id: None, selected_record: None, scope: None,
+                            reason: format!("PROJECT_BINDING_UNSATISFIED: bound '{}' unavailable; refusing silent fallback", entry.canonical_id),
                             candidates_evaluated: count,
                         };
                     }
                 }
             }
-
             let compat = self.check_compatibility(proj, Some(&eco));
-            for item in compat.items {
+            for item in &compat.items {
                 if let Some(first_id) = item.matched_canonical_ids.first() {
                     if let Some(rec) = candidates.iter().find(|r| &r.canonical_id == first_id) {
                         return SelectionResolution {
-                            ecosystem: eco,
-                            project_path: Some(proj.to_string_lossy().to_string()),
-                            selected_canonical_id: Some(rec.canonical_id.clone()),
-                            selected_record: Some(rec.clone()),
+                            ecosystem: eco, project_path: Some(proj.to_string_lossy().to_string()),
+                            selected_canonical_id: Some(rec.canonical_id.clone()), selected_record: Some(rec.clone()),
                             scope: Some(SelectionScope::ProjectCompatibility),
-                            reason: format!(
-                                "Selected by project compatibility file {} ({})",
-                                item.source_file, item.constraint
-                            ),
+                            reason: format!("Selected by project compatibility file {} ({})", item.source_file, item.constraint),
                             candidates_evaluated: count,
                         };
                     }
                 }
+            }
+            if let Some(unsat) = compat.items.iter().find(|i| !i.compatible) {
+                return SelectionResolution {
+                    ecosystem: eco, project_path: Some(proj.to_string_lossy().to_string()),
+                    selected_canonical_id: None, selected_record: None, scope: None,
+                    reason: format!("PROJECT_COMPATIBILITY_UNSATISFIED: {} requires '{}' which is not installed; refusing silent fallback", unsat.source_file, unsat.constraint),
+                    candidates_evaluated: count,
+                };
             }
         }
 
@@ -1425,40 +1501,32 @@ impl ResourceLifecycleService {
         let resolution = self.resolve(ecosystem, project_path, explicit_override);
         let rec = resolution
             .selected_record
-            .ok_or_else(|| format!("no resource resolved for ecosystem '{ecosystem}'"))?;
+            .ok_or_else(|| format!("RESOLUTION_FAILED: {}", resolution.reason))?;
         let scope = resolution.scope.unwrap_or(SelectionScope::Fallback);
 
-        let lease = self.acquire_lease(
-            &rec.canonical_id,
-            "exec_with_resource",
-            project_path.map(|p| p.to_string_lossy().to_string()),
-        )?;
+        let lease = self.acquire_lease(&rec.canonical_id, "exec_with_resource", project_path.map(|p| p.to_string_lossy().to_string()))?;
+        let resolved_exe_path = rec.executable_path.clone();
+        let exe_dir = resolved_exe_path.as_deref().and_then(|e| Path::new(e).parent()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(&rec.install_path));
+        let new_path = format!("{};{}", exe_dir.display(), std::env::var("PATH").unwrap_or_default());
 
-        let exe_dir = rec
-            .executable_path
-            .as_deref()
-            .and_then(|e| Path::new(e).parent())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(&rec.install_path));
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = format!("{};{}", exe_dir.display(), existing_path);
+        let cmd0 = command[0].to_ascii_lowercase();
+        let is_alias = matches!(
+            (rec.identity.ecosystem.as_str(), cmd0.as_str()),
+            ("python", "python" | "python.exe" | "python3" | "python3.exe") | ("java", "java" | "java.exe") | ("node", "node" | "node.exe")
+        );
+        let actual_exe = if is_alias { resolved_exe_path.clone().unwrap_or_else(|| command[0].clone()) } else { command[0].clone() };
+        let actual_sha = if Path::new(&actual_exe).is_file() { sha256_file(Path::new(&actual_exe)).ok() } else { None };
 
-        let mut cmd = Command::new(&command[0]);
-        if command.len() > 1 {
-            cmd.args(&command[1..]);
-        }
+        let mut cmd = Command::new(&actual_exe);
+        if command.len() > 1 { cmd.args(&command[1..]); }
         cmd.env("PATH", new_path);
-        if rec.identity.ecosystem == "java" {
-            cmd.env("JAVA_HOME", &rec.install_path);
-        }
-        if let Some(proj) = project_path {
-            cmd.current_dir(proj);
-        }
+        if rec.identity.ecosystem == "java" { cmd.env("JAVA_HOME", &rec.install_path); }
+        if let Some(proj) = project_path { cmd.current_dir(proj); }
 
         let output = cmd.output();
         let _ = self.release_lease(&lease.lease_id);
 
-        let out = output.map_err(|e| format!("failed to execute '{}': {e}", command[0]))?;
+        let out = output.map_err(|e| format!("failed to execute '{actual_exe}': {e}"))?;
         Ok(ExecResourceResult {
             selected_canonical_id: rec.canonical_id,
             scope,
@@ -1466,6 +1534,9 @@ impl ResourceLifecycleService {
             exit_code: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).to_string(),
             stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            actual_executable_path: Some(actual_exe),
+            actual_executable_sha256: actual_sha,
+            effective_vault: self.vault_root.to_string_lossy().to_string(),
         })
     }
 
@@ -1669,7 +1740,7 @@ impl ResourceLifecycleService {
             rec.size_bytes = dir_size_bytes(&install_dir);
             Self::atomic_write_json(&install_dir.join("ulvo_resource.json"), &rec)?;
             let _lock = self.acquire_state_lock()?;
-            let mut reg = self.load_registry();
+            let mut reg = self.load_registry_strict()?;
             reg.resources.insert(rec.canonical_id.clone(), rec.clone());
             self.save_registry(&reg)?;
             actions_taken.push("Repaired ulvo_resource.json manifest and synchronized registry".into());
@@ -1696,7 +1767,7 @@ impl ResourceLifecycleService {
         project_path: Option<String>,
     ) -> Result<ResourceLeaseRecord, String> {
         let _lock = self.acquire_state_lock()?;
-        let mut store = self.load_leases();
+        let mut store = self.load_leases_strict()?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1717,7 +1788,7 @@ impl ResourceLifecycleService {
 
     pub fn release_lease(&self, lease_id: &str) -> Result<bool, String> {
         let _lock = self.acquire_state_lock()?;
-        let mut store = self.load_leases();
+        let mut store = self.load_leases_strict()?;
         let removed = store.leases.remove(lease_id).is_some();
         self.save_leases(&store)?;
         Ok(removed)
@@ -1748,7 +1819,7 @@ impl ResourceLifecycleService {
             ));
         }
 
-        let leases = self.load_leases();
+        let leases = self.load_leases_strict()?;
         let active_leases: Vec<String> = leases
             .leases
             .values()
@@ -1762,7 +1833,7 @@ impl ResourceLifecycleService {
             ));
         }
 
-        let reg = self.load_registry();
+        let reg = self.load_registry_strict()?;
         let mut referencing_projects = Vec::new();
         for proj in &reg.tracked_projects {
             if let Some(b) = Self::read_project_bindings(Path::new(proj)) {
@@ -1779,7 +1850,7 @@ impl ResourceLifecycleService {
             ));
         }
 
-        let defs = self.load_defaults();
+        let defs = self.load_defaults_strict()?;
         let is_global_default = defs.defaults.values().any(|v| v == &rec.canonical_id);
 
         let reclaimable_bytes = if target.exists() && rec.ownership.is_ulvo_managed() {
@@ -1830,7 +1901,7 @@ impl ResourceLifecycleService {
 
         let _lock = self.acquire_state_lock()?;
 
-        let leases = self.load_leases();
+        let leases = self.load_leases_strict()?;
         if leases.leases.values().any(|l| l.canonical_id == plan.canonical_id) {
             return Err(
                 "ACTIVE_LEASE_BLOCKED: an active lease was acquired after plan creation; aborting removal"
@@ -1857,11 +1928,11 @@ impl ResourceLifecycleService {
             0
         };
 
-        let mut reg = self.load_registry();
+        let mut reg = self.load_registry_strict()?;
         reg.resources.remove(&plan.canonical_id);
         self.save_registry(&reg)?;
 
-        let mut defs = self.load_defaults();
+        let mut defs = self.load_defaults_strict()?;
         defs.defaults.retain(|_, v| v != &plan.canonical_id);
         self.save_defaults(&defs)?;
 
@@ -1942,14 +2013,24 @@ impl ResourceLifecycleService {
             })
             .collect();
 
+        let merged_all = self.list_resources(None, None, true);
+        let mut seen_paths = BTreeSet::new();
+        let mut duplicate_disk_directories = Vec::new();
+        for r in &managed {
+            if !seen_paths.insert(r.install_path.to_ascii_lowercase()) {
+                duplicate_disk_directories.push(r.install_path.clone());
+            }
+        }
         ResourceStorageGovernanceReport {
             vault_root: self.vault_root.to_string_lossy().to_string(),
             managed_count: managed.len(),
             external_count: external.len(),
+            unique_merged_identities_count: merged_all.len(),
             total_managed_bytes,
             cas_download_cache_bytes: dir_size_bytes(&self.downloads_cas_dir()),
             staging_bytes: dir_size_bytes(&self.staging_dir()),
             exact_identity_duplicates,
+            duplicate_disk_directories,
             coexistence_groups,
             bytes_by_ecosystem,
         }
@@ -2180,13 +2261,10 @@ mod tests {
 
         assert_ne!(cpu.record.canonical_id, cu124.record.canonical_id);
 
-        let r_proj = svc.resolve("python", Some(&proj), None);
-        assert_eq!(r_proj.scope, Some(SelectionScope::ProjectBinding));
-        assert_eq!(r_proj.selected_canonical_id.as_deref(), Some(cu124.record.canonical_id.as_str()));
-
+        // Packages are metadata_only / non-runnable and must fail closed if targeted as runtime
         let r_ov = svc.resolve("python", Some(&proj), Some(&cpu.record.canonical_id));
-        assert_eq!(r_ov.scope, Some(SelectionScope::ExplicitOverride));
-        assert_eq!(r_ov.selected_canonical_id.as_deref(), Some(cpu.record.canonical_id.as_str()));
+        assert!(r_ov.selected_canonical_id.is_none());
+        assert!(r_ov.reason.contains("WRONG_RESOURCE_KIND"), "got: {}", r_ov.reason);
 
         let lease = svc.acquire_lease(&cpu.record.canonical_id, "unit_test", None).unwrap();
         let blocked_plan = svc.plan_remove(&cpu.record.canonical_id).unwrap();
@@ -2205,5 +2283,53 @@ mod tests {
         assert!(!Path::new(&cpu.record.install_path).exists());
 
         let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn corrupt_registry_fails_closed_without_erasing_state() {
+        let tmp_dir = std::env::temp_dir().join(format!("ulvo_rl_test_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())); fs::create_dir_all(&tmp_dir).unwrap();
+        let svc = ResourceLifecycleService::new(&tmp_dir);
+        fs::create_dir_all(&tmp_dir.join("state")).unwrap();
+        fs::write(&tmp_dir.join("state").join("resource_registry.json"), "{corrupt json").unwrap();
+        let err = svc.load_registry_strict().unwrap_err();
+        assert!(err.contains("STATE_CORRUPT"), "got: {err}");
+    }
+
+    #[test]
+    fn missing_explicit_override_and_unsatisfied_project_compat_fail_closed() {
+        let tmp_dir = std::env::temp_dir().join(format!("ulvo_rl_test_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())); fs::create_dir_all(&tmp_dir).unwrap();
+        let svc = ResourceLifecycleService::new(&tmp_dir);
+        let res = svc.resolve("python", None, Some("python:python@missing:9.9.9:windows-x86_64:default:default"));
+        assert!(res.selected_canonical_id.is_none());
+        assert!(res.reason.contains("EXPLICIT_OVERRIDE_UNAVAILABLE"), "got: {}", res.reason);
+
+        let proj = &tmp_dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join(".python-version"), "3.99.0
+").unwrap();
+        let res2 = svc.resolve("python", Some(&proj), None);
+        assert!(res2.selected_canonical_id.is_none());
+        assert!(res2.reason.contains("PROJECT_COMPATIBILITY_UNSATISFIED"), "got: {}", res2.reason);
+    }
+
+    #[test]
+    fn metadata_only_package_cannot_be_selected_as_runtime_default() {
+        let tmp_dir = std::env::temp_dir().join(format!("ulvo_rl_test_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())); fs::create_dir_all(&tmp_dir).unwrap();
+        let svc = ResourceLifecycleService::new(&tmp_dir);
+        let acq = svc.acquire(&AcquireOptions {
+            name: "torch".into(),
+            vendor: Some("pytorch-wheels".into()),
+            version: Some("2.6.0".into()),
+            abi: Some("cp312".into()),
+            variant: Some("cpu".into()),
+            set_default: false,
+            project_path: None,
+            offline: true,
+        }).unwrap();
+        assert!(!acq.record.verified);
+        assert!(acq.record.archive_sha256.is_none());
+        assert_eq!(acq.record.metadata.get("resource_state").map(|s| s.as_str()), Some("metadata_only"));
+        let err = svc.select_global(&acq.record.canonical_id).unwrap_err();
+        assert!(err.contains("WRONG_RESOURCE_KIND"), "got: {err}");
     }
 }
