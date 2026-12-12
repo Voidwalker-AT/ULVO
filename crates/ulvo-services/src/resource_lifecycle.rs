@@ -391,6 +391,206 @@ impl ResourceLifecycleService {
         }
     }
 
+    /// Read-only reconciliation of existing pre-v1.6.0 canonical vault resources
+    /// (`vault/runtimes/python/*` and vault-contained entries in `vault/registry/vault_registry.json`).
+    /// Never writes, copies, or mutates disk state, and never promotes external paths outside `vault_root`
+    /// to `ULVO_MANAGED`.
+    fn reconcile_legacy_vault_resources(&self) -> Vec<ManagedResourceRecord> {
+        let mut out = Vec::new();
+        let canon_vault = fs::canonicalize(&self.vault_root)
+            .unwrap_or_else(|_| self.vault_root.clone());
+        let canon_vault_norm = ulvo_core::strip_unc_prefix(&canon_vault)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+
+        let is_inside_vault = |p: &Path| -> Option<PathBuf> {
+            if !p.exists() {
+                return None;
+            }
+            let cp = fs::canonicalize(p).ok()?;
+            let cp_norm = ulvo_core::strip_unc_prefix(&cp)
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if cp_norm == canon_vault_norm
+                || cp_norm.starts_with(&format!("{canon_vault_norm}\\"))
+                || cp_norm.starts_with(&format!("{canon_vault_norm}/"))
+            {
+                Some(ulvo_core::strip_unc_prefix(&cp))
+            } else {
+                None
+            }
+        };
+
+        let mut seen_canon_exes: BTreeSet<String> = BTreeSet::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+
+        // (a) Scan standalone Python runtimes in `vault/runtimes/python/cpython-<ver>-*`
+        let py_root = self.vault_root.join("runtimes").join("python");
+        if let Ok(rd) = fs::read_dir(&py_root) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            // Prefer longer/more specific version directory names (e.g. 3.11.16 before alias 3.11)
+            dirs.sort_by(|a, b| b.file_name().map(|n| n.len()).cmp(&a.file_name().map(|n| n.len())).then_with(|| a.cmp(b)));
+
+            let mut seen_minor_versions: BTreeSet<String> = BTreeSet::new();
+            for d in dirs {
+                let fname = match d.file_name().and_then(|n| n.to_str()) {
+                    Some(s) if !s.starts_with('.') => s,
+                    _ => continue,
+                };
+                if !fname.to_ascii_lowercase().starts_with("cpython-") {
+                    continue;
+                }
+                if fs::symlink_metadata(&d).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    continue;
+                }
+                let exe = d.join("python.exe");
+                let Some(canon_exe) = is_inside_vault(&exe) else { continue };
+                let exe_key = canon_exe.to_string_lossy().to_ascii_lowercase();
+                if !seen_canon_exes.insert(exe_key) {
+                    continue;
+                }
+                // Parse version segment after "cpython-"
+                let rest = &fname["cpython-".len()..];
+                let ver = rest.split('-').next().unwrap_or("detected").trim();
+                let parts: Vec<&str> = ver.split('.').collect();
+                let minor_key = if parts.len() >= 2 {
+                    format!("{}.{}", parts[0], parts[1])
+                } else {
+                    ver.to_string()
+                };
+                // Skip 2-part alias directory (e.g. cpython-3.11-...) if a 3-part exact version (3.11.16) already exists
+                if parts.len() == 2 && seen_minor_versions.contains(&minor_key) {
+                    continue;
+                }
+                seen_minor_versions.insert(minor_key);
+
+                let canon_dir = is_inside_vault(&d).unwrap_or_else(|| d.clone());
+                let identity = CanonicalIdentity {
+                    ecosystem: "python".to_string(),
+                    resource_kind: LifecycleResourceKind::Runtime,
+                    name: "python".to_string(),
+                    vendor: "python-build-standalone".to_string(),
+                    version: ver.to_string(),
+                    platform: "windows".to_string(),
+                    arch: "x86_64".to_string(),
+                    abi: "msvc".to_string(),
+                    variant: "default".to_string(),
+                };
+                let cid = identity.canonical_id();
+                if !seen_ids.insert(cid.clone()) {
+                    continue;
+                }
+                let mut metadata = BTreeMap::new();
+                metadata.insert("reconciled_source".to_string(), "legacy_vault_runtimes".to_string());
+                metadata.insert("resource_state".to_string(), "installed".to_string());
+                out.push(ManagedResourceRecord {
+                    canonical_id: cid,
+                    identity,
+                    ownership: ResourceOwnership::UlvoManaged,
+                    install_path: canon_dir.to_string_lossy().to_string(),
+                    executable_path: Some(canon_exe.to_string_lossy().to_string()),
+                    verified: true,
+                    verification_output: Some("legacy canonical vault runtime reconciled read-only".to_string()),
+                    archive_sha256: None,
+                    size_bytes: 0,
+                    acquired_at_utc: String::new(),
+                    provenance_url: None,
+                    metadata,
+                });
+            }
+        }
+
+        // (b) Reconcile vault-contained entries from legacy `vault/registry/vault_registry.json`
+        let legacy_reg_path = self.vault_root.join("registry").join("vault_registry.json");
+        if let Ok(raw) = fs::read_to_string(&legacy_reg_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(res_map) = val.pointer("/payload/resources").and_then(|v| v.as_object()) {
+                    for (legacy_id, entry) in res_map {
+                        let inst_raw = match entry.get("installation_path").and_then(|v| v.as_str()) {
+                            Some(s) if !s.trim().is_empty() => s.trim(),
+                            _ => continue,
+                        };
+                        let normalized_raw = inst_raw.replace('/', "\\");
+                        let candidate_path = if Path::new(&normalized_raw).is_absolute() {
+                            PathBuf::from(&normalized_raw)
+                        } else if let Some(stripped) = normalized_raw.strip_prefix("vault\\") {
+                            self.vault_root.join(stripped)
+                        } else {
+                            self.vault_root.join(&normalized_raw)
+                        };
+                        // Enforce strict vault containment: never promote external paths outside vault_root to ULVO_MANAGED
+                        let Some(canon_target) = is_inside_vault(&candidate_path) else { continue };
+                        let exe_opt = if canon_target.is_file() {
+                            let key = canon_target.to_string_lossy().to_ascii_lowercase();
+                            if !seen_canon_exes.insert(key) {
+                                continue;
+                            }
+                            Some(canon_target.to_string_lossy().to_string())
+                        } else {
+                            None
+                        };
+
+                        let eco = entry.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("system");
+                        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("resource");
+                        let vendor = entry.get("backend").and_then(|v| v.as_str()).unwrap_or("ulvo");
+                        let version = entry.get("version").and_then(|v| v.as_str()).unwrap_or("detected");
+                        let abi = entry.get("abi").and_then(|v| v.as_str()).unwrap_or("default");
+                        let kind_str = entry.get("resource_kind").and_then(|v| v.as_str()).unwrap_or("toolchain");
+                        let rkind = match kind_str {
+                            "language_runtime" | "runtime" => LifecycleResourceKind::Runtime,
+                            "jdk" => LifecycleResourceKind::Jdk,
+                            "compiler" => LifecycleResourceKind::Compiler,
+                            "package_manager" | "executable" | "cli_tool" => LifecycleResourceKind::CliTool,
+                            "package" => LifecycleResourceKind::Package,
+                            _ => LifecycleResourceKind::Toolchain,
+                        };
+                        let verified = entry.get("verification_status").and_then(|v| v.as_str()) == Some("verified");
+
+                        let identity = CanonicalIdentity {
+                            ecosystem: eco.to_string(),
+                            resource_kind: rkind,
+                            name: name.to_string(),
+                            vendor: vendor.to_string(),
+                            version: version.to_string(),
+                            platform: "windows".to_string(),
+                            arch: entry.get("architecture").and_then(|v| v.as_str()).unwrap_or("x86_64").to_string(),
+                            abi: abi.to_string(),
+                            variant: "legacy".to_string(),
+                        };
+                        let cid = identity.canonical_id();
+                        if !seen_ids.insert(cid.clone()) {
+                            continue;
+                        }
+                        let mut metadata = BTreeMap::new();
+                        metadata.insert("reconciled_source".to_string(), "legacy_vault_registry".to_string());
+                        metadata.insert("legacy_resource_id".to_string(), legacy_id.clone());
+                        metadata.insert("resource_state".to_string(), "installed".to_string());
+                        out.push(ManagedResourceRecord {
+                            canonical_id: cid,
+                            identity,
+                            ownership: ResourceOwnership::UlvoManaged,
+                            install_path: canon_target.to_string_lossy().to_string(),
+                            executable_path: exe_opt,
+                            verified,
+                            verification_output: Some("legacy vault_registry.json entry reconciled read-only".to_string()),
+                            archive_sha256: None,
+                            size_bytes: 0,
+                            acquired_at_utc: String::new(),
+                            provenance_url: entry.pointer("/provenance/canonical_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            metadata,
+                        });
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
     pub fn list_resources(
         &self,
         ecosystem: Option<&str>,
@@ -399,6 +599,28 @@ impl ResourceLifecycleService {
     ) -> Vec<ManagedResourceRecord> {
         let store = self.load_registry();
         let mut records: Vec<ManagedResourceRecord> = store.resources.into_values().collect();
+        let existing_ids: BTreeSet<String> = records.iter().map(|r| r.canonical_id.clone()).collect();
+        let existing_paths: BTreeSet<String> = records
+            .iter()
+            .flat_map(|r| {
+                let mut v = vec![r.install_path.to_ascii_lowercase()];
+                if let Some(ep) = &r.executable_path {
+                    v.push(ep.to_ascii_lowercase());
+                }
+                v
+            })
+            .collect();
+        for leg in self.reconcile_legacy_vault_resources() {
+            let path_dup = existing_paths.contains(&leg.install_path.to_ascii_lowercase())
+                || leg
+                    .executable_path
+                    .as_ref()
+                    .map(|ep| existing_paths.contains(&ep.to_ascii_lowercase()))
+                    .unwrap_or(false);
+            if !existing_ids.contains(&leg.canonical_id) && !path_dup {
+                records.push(leg);
+            }
+        }
         if include_external {
             let ext = self.discover_external(ecosystem, false);
             for e in ext {
@@ -2004,12 +2226,27 @@ impl ResourceLifecycleService {
         let mut exact_identity_duplicates = Vec::new();
         let mut groups: BTreeMap<(String, String), Vec<&ManagedResourceRecord>> = BTreeMap::new();
 
+        let dir_roots: Vec<String> = managed
+            .iter()
+            .filter(|r| Path::new(&r.install_path).is_dir())
+            .map(|r| r.install_path.to_ascii_lowercase())
+            .collect();
         let mut size_by_id: BTreeMap<String, u64> = BTreeMap::new();
         for r in &managed {
-            let actual_bytes = if r.size_bytes > 0 {
+            let p = Path::new(&r.install_path);
+            let p_low = r.install_path.to_ascii_lowercase();
+            let is_nested_in_managed_dir = dir_roots.iter().any(|root| {
+                p_low.len() > root.len()
+                    && (p_low.starts_with(&format!("{root}\\")) || p_low.starts_with(&format!("{root}/")))
+            });
+            let actual_bytes = if is_nested_in_managed_dir {
+                0
+            } else if r.size_bytes > 0 {
                 r.size_bytes
-            } else if Path::new(&r.install_path).exists() {
-                dir_size_bytes(Path::new(&r.install_path))
+            } else if p.is_file() {
+                fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+            } else if p.is_dir() {
+                dir_size_bytes(p)
             } else {
                 0
             };
@@ -2399,5 +2636,74 @@ mod tests {
         assert!(werr.is_err() && werr.unwrap_err().contains("PROJECT_BINDING_CORRUPT"));
         assert_eq!(fs::read_to_string(&bind_file).unwrap(), corrupt_content);
         let _ = fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn test_legacy_vault_reconciliation_discovers_runtimes_and_enforces_vault_containment() {
+        let tmp_dir = std::env::temp_dir().join(format!("ulvo_legacy_reconcile_test_{}", std::process::id())); let _ = fs::remove_dir_all(&tmp_dir); fs::create_dir_all(&tmp_dir).unwrap();
+        let vault = tmp_dir.as_path();
+
+        // Legacy standalone Python 3.12.10 + alias 3.12 inside vault
+        let py312 = vault.join("runtimes").join("python").join("cpython-3.12.10-windows-x86_64-none");
+        fs::create_dir_all(&py312).unwrap();
+        fs::write(py312.join("python.exe"), b"MZ-py312").unwrap();
+        let py312_alias = vault.join("runtimes").join("python").join("cpython-3.12-windows-x86_64-none");
+        fs::create_dir_all(&py312_alias).unwrap();
+        fs::write(py312_alias.join("python.exe"), b"MZ-py312-alias").unwrap();
+
+        // Legacy vault_registry.json with 1 vault-contained gcc.exe and 1 external path outside vault
+        let msys_bin = vault.join("toolchains").join("msys2").join("ucrt64").join("bin");
+        fs::create_dir_all(&msys_bin).unwrap();
+        fs::write(msys_bin.join("gcc.exe"), b"MZ-gcc14").unwrap();
+        let outside_dir = std::env::temp_dir().join(format!("ulvo_legacy_outside_test_{}", std::process::id())); let _ = fs::remove_dir_all(&outside_dir); fs::create_dir_all(&outside_dir).unwrap();
+        let outside_go = outside_dir.join("go.exe");
+        fs::write(&outside_go, b"MZ-external-go").unwrap();
+
+        let reg_dir = vault.join("registry");
+        fs::create_dir_all(&reg_dir).unwrap();
+        let legacy_json = serde_json::json!({
+            "schema_version": 2,
+            "payload": {
+                "schema_version": 1,
+                "resources": {
+                    "ulvo::cpp::msys2::gcc": {
+                        "resource_kind": "compiler",
+                        "ecosystem": "cpp",
+                        "name": "gcc",
+                        "version": "14.2.0",
+                        "backend": "msys2",
+                        "abi": "gnu",
+                        "installation_path": "vault\\toolchains\\msys2\\ucrt64\\bin\\gcc.exe",
+                        "ownership": "managed",
+                        "verification_status": "verified"
+                    },
+                    "ulvo::go::external": {
+                        "resource_kind": "compiler",
+                        "ecosystem": "go",
+                        "name": "go",
+                        "version": "1.23",
+                        "backend": "windows",
+                        "installation_path": outside_go.to_string_lossy().to_string(),
+                        "ownership": "managed",
+                        "verification_status": "verified"
+                    }
+                }
+            }
+        });
+        fs::write(reg_dir.join("vault_registry.json"), serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+
+        let svc = ResourceLifecycleService::new(vault);
+        let managed = svc.list_resources(None, Some("ULVO_MANAGED"), false);
+        // Should discover exactly 2 vault-contained resources: python 3.12.10 (alias skipped) + gcc 14.2.0
+        // External go.exe outside vault MUST NOT be promoted to ULVO_MANAGED
+        assert_eq!(managed.len(), 2, "expected 2 reconciled legacy resources, got: {:?}", managed.iter().map(|r| &r.canonical_id).collect::<Vec<_>>());
+        assert!(managed.iter().any(|r| r.identity.ecosystem == "python" && r.identity.version == "3.12.10"));
+        assert!(managed.iter().any(|r| r.identity.ecosystem == "cpp" && r.identity.name == "gcc"));
+        assert!(!managed.iter().any(|r| r.identity.ecosystem == "go"));
+
+        let gov = svc.storage_governance();
+        assert_eq!(gov.managed_count, 2);
+        assert!(gov.total_managed_bytes > 0);
+        // Idempotent second call
+        assert_eq!(svc.list_resources(None, Some("ULVO_MANAGED"), false).len(), 2); let _ = fs::remove_dir_all(&tmp_dir); let _ = fs::remove_dir_all(&outside_dir);
     }
 }

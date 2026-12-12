@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.3] - 2026-12-13
+
+### Fixed
+- **Read-Only Legacy Canonical Vault Reconciliation**: `ResourceLifecycleService` now reconciles existing pre-v1.6.0 canonical vault resources (`vault/runtimes/python/cpython-*` and vault-contained entries in `vault/registry/vault_registry.json`) read-only without copying or mutating disk state, deduplicating minor-version aliases and enforcing strict vault containment so external paths outside the vault are never promoted to `ULVO_MANAGED`.
+- **Nested-Path Storage Governance Deduplication**: `storage_governance` now measures single-file legacy entries accurately via file length and avoids double-counting resources nested inside an enclosing managed toolchain directory.
+- **Truthful Desktop Resources Loading & Error States**: `ResourcesView` now distinguishes initial loading, background refreshing (preserving the last loaded snapshot), actionable inventory load errors with Retry, empty vault inventory, and empty filter matches instead of displaying `"Resources (0 shown of 0 merged)"` / `"No matching resources."` while initial discovery is still running.
+
 ## [1.6.2] - 2026-12-12
 
 ### Fixed

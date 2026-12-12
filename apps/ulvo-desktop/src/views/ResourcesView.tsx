@@ -95,6 +95,8 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
   const [statusMsg, setStatusMsg] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [pendingRemovePlan, setPendingRemovePlan] = useState<ResourceRemovePlan | null>(null);
   const [pendingRepairPlan, setPendingRepairPlan] = useState<ResourceRepairPlan | null>(null);
   const [acqName, setAcqName] = useState("python");
@@ -107,6 +109,7 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
   const refresh = async (ext = includeExternal) => {
     const seq = ++refreshSeqRef.current;
     setRefreshing(true);
+    setLoadError(null);
     try {
       const distList = await invoke<DistributionDescriptor[]>("resource_distributions", { name: null });
       if (seq !== refreshSeqRef.current) return;
@@ -118,8 +121,13 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
       const resList = await invoke<ManagedResourceRecord[]>("resource_list", { includeExternal: ext });
       if (seq !== refreshSeqRef.current) return;
       setResources(resList);
+      setHasLoadedOnce(true);
     } catch (e) {
-      if (seq === refreshSeqRef.current) setStatusMsg(`Resources error: ${e}`);
+      if (seq === refreshSeqRef.current) {
+        const msg = `Resources inventory failed: ${e}`;
+        setLoadError(msg);
+        setStatusMsg(msg);
+      }
     }
     try {
       const gov = await invoke<StorageGovernance>("resource_storage_governance");
@@ -447,7 +455,9 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
       <div className="card" style={{ marginBottom: 16 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
           <div className="card-title" style={{ margin: 0 }}>
-            Resources ({filteredResources.length} shown of {resources.length} merged)
+            {!hasLoadedOnce && refreshing
+              ? "Resources (loading inventory...)"
+              : `Resources (${filteredResources.length} shown of ${resources.length} merged)${refreshing ? " ? refreshing..." : ""}`}
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <input
@@ -467,8 +477,19 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
             </select>
           </div>
         </div>
-        {filteredResources.length === 0 ? (
-          <p style={{ opacity: 0.75, fontSize: 13 }}>No matching resources.</p>
+        {loadError ? (
+          <div style={{ padding: 10, borderRadius: 6, background: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.35)", fontSize: 13 }}>
+            <div style={{ marginBottom: 8 }}>{loadError}</div>
+            <button className="btn" onClick={() => refresh()}>Retry Inventory Load</button>
+          </div>
+        ) : !hasLoadedOnce && refreshing ? (
+          <p style={{ opacity: 0.85, fontSize: 13 }}>Loading canonical vault and external resource inventory...</p>
+        ) : filteredResources.length === 0 ? (
+          <p style={{ opacity: 0.75, fontSize: 13 }}>
+            {resources.length === 0
+              ? "No resources are currently registered in this vault."
+              : "No resources match the current search or filter criteria."}
+          </p>
         ) : (
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
             <thead>
