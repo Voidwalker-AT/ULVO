@@ -10,6 +10,7 @@ pub mod adoption;
 pub mod manifest;
 pub mod cas;
 pub mod onboarding;
+pub mod resource_lifecycle;
 
 pub use resource::*;
 pub use registry::*;
@@ -21,6 +22,7 @@ pub use adoption::*;
 pub use manifest::*;
 pub use cas::*;
 pub use onboarding::*;
+pub use resource_lifecycle::*;
 
 use std::path::{Path, PathBuf};
 

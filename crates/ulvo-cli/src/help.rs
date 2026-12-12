@@ -5,7 +5,7 @@ use crate::{Cli, presentation::{self, Color}};
 fn group(name: &str) -> usize {
     match name {
         "ls"|"info"|"inspect"|"project"|"workspace"|"run"|"exec" => 0,
-        "env"|"inventory"|"vault"|"toolchain"|"catalog" => 1,
+        "env"|"inventory"|"vault"|"toolchain"|"catalog" | "resource" => 1,
         "cache"|"storage" => 2,
         "status"|"doctor"|"logs"|"gpu" => 3,
         _ => 4,
@@ -14,7 +14,7 @@ fn group(name: &str) -> usize {
 fn command_order(name: &str) -> usize {
     match name {
         "ls" => 0, "info" => 1, "inspect" => 2, "project" => 3, "workspace" => 4, "run" => 5, "exec" => 6,
-        "env" => 10, "inventory" => 11, "vault" => 12, "toolchain" => 13, "catalog" => 14,
+        "env" => 10, "inventory" => 11, "vault" => 12, "toolchain" => 13, "catalog" | "resource" => 14,
         "cache" => 20, "storage" => 21,
         "status" => 30, "logs" => 31, "gpu" => 32, "doctor" => 33,
         "setup" => 40, "repair" => 41, "migrate" => 42, "agent" => 43, "ps" => 44,

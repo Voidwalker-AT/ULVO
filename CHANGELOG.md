@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.0] - 2026-12-12
+
+### Added
+- **Universal Resource Lifecycle Management (`ulvo resource`)**: Single authoritative Rust backend (`ResourceLifecycleService`) shared by CLI, Native Agent IPC (Protocol 2), and Tauri Desktop GUI.
+- **Multi-Version & Multi-Vendor Canonical Identity**: Coexistence of distinct versions, vendors, ABIs, and hardware variants (`ecosystem:name@vendor:version:platform-arch:abi:variant`), including Python 3.11/3.12/3.13 (`python-build-standalone`), Java JDKs (`eclipse-temurin`, `amazon-corretto`, `azul-zulu`), Node.js 20/22 (`nodejs.org`), and PyTorch CPU/CUDA wheel variants.
+- **Honest Distribution & License Governance**: `ulvo resource distributions` exposes official licensing and acquisition support; license-gated vendors (`oracle-jdk`, `redhat-openjdk`) are explicitly marked `DISCOVERY_ONLY` and never silently bypassed.
+- **Deterministic Selection Precedence & Lease-Guarded Execution**: Explicit override -> project binding (`.ulvo/resource-bindings.json`) -> project compatibility file (`.python-version`, `.java-version`, `.nvmrc`, `.node-version`) -> ULVO global default (`ulvo resource select/resolve/exec`).
+- **Non-Destructive Updates, Repair & Fail-Closed Plan-Bound Removal**: `ulvo resource update` preserves prior versions by default; `ulvo resource repair` validates and restores metadata; `ulvo resource remove plan/apply` enforces SHA-256 plan hashes, ownership containment (`OWNERSHIP_REFUSED` for external Scoop/WinGet/System resources), active lease checks (with TOCTOU re-verification under lock), and project binding guards.
+- **Desktop GUI Resources View**: Added the `Resources` tab in `ulvo-desktop` backed directly by `ResourceLifecycleService` with multi-vendor inventory, license governance badges, storage governance metrics, and plan-bound removal review.
+
 ## [Unreleased]
 
 - Add shared native Windows configuration resolution and a resumable, reviewed metadata-only setup flow in CLI and desktop.

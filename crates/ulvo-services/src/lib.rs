@@ -19,6 +19,7 @@ mod agent_process;
 pub mod build_governance;
 pub mod watch_supervisor;
 pub mod cache_governance;
+pub mod resource_lifecycle;
 
 pub use catalog::*;
 pub use provisioning::*;
@@ -29,6 +30,7 @@ pub use agent_ipc::*;
 pub use build_governance::*;
 pub use watch_supervisor::*;
 pub use cache_governance::*;
+pub use resource_lifecycle::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserPreferences {
@@ -74,6 +76,7 @@ pub struct UlvoServices {
     projects: ProjectService,
     storage: StorageService,
     agent: AgentIpcServer,
+    resources: ResourceLifecycleService,
 }
 
 impl UlvoServices {
@@ -86,6 +89,7 @@ impl UlvoServices {
             projects: ProjectService::new(&vr),
             storage: StorageService::new(&vr),
             agent: AgentIpcServer::new(&vr),
+            resources: ResourceLifecycleService::new(&vr),
             vault_root: vr,
         }
     }
@@ -96,6 +100,10 @@ impl UlvoServices {
 
     pub fn catalog(&self) -> &CatalogService {
         &self.catalog
+    }
+
+    pub fn resources(&self) -> &ResourceLifecycleService {
+        &self.resources
     }
 
     pub fn provisioning(&self) -> &ProvisioningEngine {

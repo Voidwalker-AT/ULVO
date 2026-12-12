@@ -1,6 +1,7 @@
 import { PrivacyView } from "./views/PrivacyView";
 import { ExecutionPanel } from "./views/ExecutionPanel";
 import { SessionsPanel } from "./views/SessionsPanel";
+import { ResourcesView } from "./views/ResourcesView";
 import { useState, useEffect } from "react";
 import { invoke } from "./commands";
 import { listen } from "@tauri-apps/api/event";
@@ -29,6 +30,7 @@ type ViewTab =
   | "migration"
   | "dashboard"
   | "discover"
+  | "resources"
   | "installed"
   | "projects"
   | "storage"
@@ -516,6 +518,12 @@ function App() {
             Dashboard
           </div>
           <div
+              className={`nav-item ${activeTab === "resources" ? "active" : ""}`}
+              onClick={() => setActiveTab("resources")}
+            >
+              Resources
+            </div>
+            <div
             className={`nav-item ${activeTab === "discover" ? "active" : ""}`}
             onClick={() => setActiveTab("discover")}
           >
@@ -592,6 +600,7 @@ function App() {
           {activeTab === "migration" && <MigrationReview />}
           {activeTab === "execution" && <ExecutionPanel />}
           {activeTab === "sessions" && <SessionsPanel />}
+          {activeTab === "resources" && <ResourcesView onLog={addLog} />}
           {activeTab === "activity" && <section><h2>Persistent local diagnostics</h2><button onClick={() => invoke<typeof operationLogs>("get_operation_logs").then(setOperationLogs).catch(e => addLog(String(e)))}>Load bounded operation logs</button>{operationLogs.map(event => <details key={event.operation_id}><summary>{event.operation_id} · {event.component} · {event.classification}</summary><pre style={{ whiteSpace: "pre-wrap" }}>{event.message}</pre></details>)}</section>}
           {/* Onboarding Banner if Fresh State */}
           {onboarding?.is_first_run && (

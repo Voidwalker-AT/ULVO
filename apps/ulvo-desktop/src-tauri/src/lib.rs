@@ -1,4 +1,5 @@
 mod modern_ops;
+mod resource_ops;
 use std::sync::Mutex;
 use tauri::State;
 use ulvo_core::lifecycle::{
@@ -577,7 +578,18 @@ pub fn run() {
             modern_ops::cancel_ulvo_command,
             modern_ops::list_ulvo_sessions,
             modern_ops::close_ulvo_session,
-            modern_ops::get_agent_protocol_capabilities
+            modern_ops::get_agent_protocol_capabilities,
+            resource_ops::resource_list,
+            resource_ops::resource_distributions,
+            resource_ops::resource_resolve,
+            resource_ops::resource_select_global,
+            resource_ops::resource_acquire,
+            resource_ops::resource_update,
+            resource_ops::resource_repair_plan,
+            resource_ops::resource_repair_apply,
+            resource_ops::resource_remove_plan,
+            resource_ops::resource_remove_apply,
+            resource_ops::resource_storage_governance
         ])
         .build(tauri::generate_context!())
         .expect("error while building ULVO desktop application")

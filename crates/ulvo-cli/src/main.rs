@@ -4,6 +4,8 @@ use ulvo_core::VaultRegistry;
 mod daily;
 mod help;
 mod presentation;
+mod resource_cli;
+use resource_cli::{run_resource, ResourceCommands};
 use presentation as ui;
 
 #[derive(Parser)]
@@ -151,6 +153,11 @@ enum Commands {
     Catalog {
         #[command(subcommand)]
         subcommand: Option<CatalogCommands>,
+    },
+    /// Universal multi-version, multi-vendor resource lifecycle management
+    Resource {
+        #[command(subcommand)]
+        subcommand: Option<ResourceCommands>,
     },
     /// Background reconciliation agent management
     Agent {
@@ -2385,6 +2392,10 @@ fn run(cli: Cli) -> Result<i32, String> {
         }
         Commands::Doctor { deep } => run_doctor(cli.json, deep),
         Commands::Catalog { subcommand } => run_catalog(subcommand, cli.json),
+        Commands::Resource { subcommand } => {
+            let vault_path = ulvo_adapters::resolve_paths(cli.vault_root.as_deref(), cli.config_root.as_deref())?.vault_root;
+            run_resource(subcommand, &vault_path, cli.json)
+        }
         Commands::Agent { subcommand } => run_agent(subcommand, cli.json),
         Commands::Storage { subcommand, path } => run_storage(subcommand, path, cli.json),
         Commands::Legal { subcommand } => run_legal(subcommand, cli.json),

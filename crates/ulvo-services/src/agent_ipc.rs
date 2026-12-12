@@ -120,6 +120,78 @@ pub enum AgentAction {
         job_id: String,
     },
     CheckUpdates,
+    ResourceList {
+        #[serde(default)]
+        ecosystem: Option<String>,
+        #[serde(default)]
+        ownership: Option<String>,
+        #[serde(default)]
+        include_external: Option<bool>,
+    },
+    ResourceDiscover {
+        #[serde(default)]
+        ecosystem: Option<String>,
+        #[serde(default)]
+        verify: Option<bool>,
+    },
+    ResourceInspect {
+        target: String,
+    },
+    ResourceDistributions {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    ResourceResolve {
+        ecosystem: String,
+        #[serde(default)]
+        project_path: Option<String>,
+        #[serde(default)]
+        override_id: Option<String>,
+    },
+    ResourceSelect {
+        canonical_id: String,
+        #[serde(default)]
+        project_path: Option<String>,
+    },
+    ResourceAcquire {
+        name: String,
+        #[serde(default)]
+        vendor: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        abi: Option<String>,
+        #[serde(default)]
+        variant: Option<String>,
+        #[serde(default)]
+        set_default: Option<bool>,
+        #[serde(default)]
+        project_path: Option<String>,
+        #[serde(default)]
+        offline: Option<bool>,
+    },
+    ResourceUpdate {
+        target: String,
+        to_version: String,
+        #[serde(default)]
+        vendor: Option<String>,
+        #[serde(default)]
+        set_default: Option<bool>,
+        #[serde(default)]
+        project_path: Option<String>,
+    },
+    ResourceRepair {
+        canonical_id: String,
+        #[serde(default)]
+        apply: Option<bool>,
+    },
+    ResourceRemovePlan {
+        canonical_id: String,
+    },
+    ResourceRemoveApply {
+        plan: ulvo_core::ResourceRemovePlan,
+    },
+    ResourceStorageGovernance,
     Shutdown,
 }
 
@@ -389,7 +461,7 @@ impl AgentIpcServer {
 
     pub fn send_request(&self, action: AgentAction) -> Result<AgentResponse, String> {
         let (identity, process) = self.verified_agent()?;
-        let timeout = if matches!(&action, AgentAction::ReconcileLeases | AgentAction::EnforceCacheBudget { .. }) { Duration::from_secs(30) } else { Duration::from_secs(2) };
+        let timeout = if matches!(&action, AgentAction::ResourceAcquire { .. } | AgentAction::ResourceUpdate { .. }) { Duration::from_secs(180) } else if matches!(&action, AgentAction::ReconcileLeases | AgentAction::EnforceCacheBudget { .. } | AgentAction::ResourceDiscover { .. } | AgentAction::ResourceStorageGovernance | AgentAction::ResourceRepair { .. }) { Duration::from_secs(30) } else { Duration::from_secs(5) };
         if process.exited(Duration::ZERO)? { return Err("agent exited before request; state uncertain".into()); }
         if matches!(&action, AgentAction::Status) { self.operational_status(&identity, &process, timeout) }
         else { self.exchange(&identity, &process, action, timeout) }
@@ -647,7 +719,12 @@ impl AgentIpcServer {
                         "ping", "capabilities", "status", "reconcile_leases",
                         "enforce_cache_budget", "maintenance_run", "inspect_project",
                         "session_start", "session_exec", "session_list", "session_close",
-                        "job_submit", "job_status", "job_cancel", "check_updates", "shutdown"
+                        "job_submit", "job_status", "job_cancel", "check_updates",
+                        "resource_list", "resource_discover", "resource_inspect",
+                        "resource_distributions", "resource_resolve", "resource_select",
+                        "resource_acquire", "resource_update", "resource_repair",
+                        "resource_remove_plan", "resource_remove_apply", "resource_storage_governance",
+                        "shutdown"
                     ],
                     "execution_modes": ["auto", "runtime_only", "dependency_dependent", "build", "interactive_session", "persistent_app"],
                     "supports_request_id": true,
@@ -891,6 +968,97 @@ impl AgentIpcServer {
                     format!("Found {} catalog entries", entries.len()),
                     Some(serde_json::to_value(&entries).unwrap_or_default()),
                 )
+            }
+            AgentAction::ResourceList { ecosystem, ownership, include_external } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                let items = svc.list_resources(ecosystem.as_deref(), ownership.as_deref(), include_external.unwrap_or(false));
+                Self::ok_resp(format!("Listed {} resource(s)", items.len()), Some(serde_json::to_value(&items).unwrap_or_default()))
+            }
+            AgentAction::ResourceDiscover { ecosystem, verify } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                let items = svc.discover_external(ecosystem.as_deref(), verify.unwrap_or(false));
+                Self::ok_resp(format!("Discovered {} external resource(s)", items.len()), Some(serde_json::to_value(&items).unwrap_or_default()))
+            }
+            AgentAction::ResourceInspect { target } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                match svc.inspect_resource(&target) {
+                    Ok(rec) => Self::ok_resp("Resource inspected", Some(serde_json::to_value(&rec).unwrap_or_default())),
+                    Err(e) => Self::err_resp("not_found", e),
+                }
+            }
+            AgentAction::ResourceDistributions { name } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                let dists = svc.distributions(name.as_deref());
+                Self::ok_resp(format!("Found {} distribution(s)", dists.len()), Some(serde_json::to_value(&dists).unwrap_or_default()))
+            }
+            AgentAction::ResourceResolve { ecosystem, project_path, override_id } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                let res = svc.resolve(&ecosystem, project_path.as_deref().map(Path::new), override_id.as_deref());
+                Self::ok_resp("Resolution complete", Some(serde_json::to_value(&res).unwrap_or_default()))
+            }
+            AgentAction::ResourceSelect { canonical_id, project_path } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                let r = match project_path {
+                    Some(p) => svc.bind_project(Path::new(&p), &canonical_id),
+                    None => svc.select_global(&canonical_id),
+                };
+                match r {
+                    Ok(rec) => Self::ok_resp("Resource selected", Some(serde_json::to_value(&rec).unwrap_or_default())),
+                    Err(e) => Self::err_resp("select_failed", e),
+                }
+            }
+            AgentAction::ResourceAcquire { name, vendor, version, abi, variant, set_default, project_path, offline } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                let opts = crate::resource_lifecycle::AcquireOptions {
+                    name, vendor, version, abi, variant,
+                    set_default: set_default.unwrap_or(false),
+                    project_path: project_path.map(PathBuf::from),
+                    offline: offline.unwrap_or(false),
+                };
+                match svc.acquire(&opts) {
+                    Ok(res) => Self::ok_resp("Resource acquired", Some(serde_json::to_value(&res).unwrap_or_default())),
+                    Err(e) => Self::err_resp("acquire_failed", e),
+                }
+            }
+            AgentAction::ResourceUpdate { target, to_version, vendor, set_default, project_path } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                match svc.update(&target, &to_version, vendor.as_deref(), set_default.unwrap_or(false), project_path.as_deref().map(Path::new)) {
+                    Ok(res) => Self::ok_resp("Resource updated non-destructively", Some(serde_json::to_value(&res).unwrap_or_default())),
+                    Err(e) => Self::err_resp("update_failed", e),
+                }
+            }
+            AgentAction::ResourceRepair { canonical_id, apply } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                if apply.unwrap_or(false) {
+                    match svc.apply_repair(&canonical_id) {
+                        Ok(res) => Self::ok_resp("Resource repair applied", Some(serde_json::to_value(&res).unwrap_or_default())),
+                        Err(e) => Self::err_resp("repair_failed", e),
+                    }
+                } else {
+                    match svc.plan_repair(&canonical_id) {
+                        Ok(plan) => Self::ok_resp("Resource repair plan generated", Some(serde_json::to_value(&plan).unwrap_or_default())),
+                        Err(e) => Self::err_resp("repair_plan_failed", e),
+                    }
+                }
+            }
+            AgentAction::ResourceRemovePlan { canonical_id } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                match svc.plan_remove(&canonical_id) {
+                    Ok(plan) => Self::ok_resp("Removal plan created", Some(serde_json::to_value(&plan).unwrap_or_default())),
+                    Err(e) => Self::err_resp("remove_plan_failed", e),
+                }
+            }
+            AgentAction::ResourceRemoveApply { plan } => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                match svc.apply_remove(&plan) {
+                    Ok(res) => Self::ok_resp("Resource removed", Some(serde_json::to_value(&res).unwrap_or_default())),
+                    Err(e) => Self::err_resp("remove_apply_failed", e),
+                }
+            }
+            AgentAction::ResourceStorageGovernance => {
+                let svc = crate::resource_lifecycle::ResourceLifecycleService::new(&self.vault_root);
+                let rep = svc.storage_governance();
+                Self::ok_resp("Storage governance report", Some(serde_json::to_value(&rep).unwrap_or_default()))
             }
             AgentAction::Shutdown => {
                 if let Ok(mut map) = self.jobs.lock() {

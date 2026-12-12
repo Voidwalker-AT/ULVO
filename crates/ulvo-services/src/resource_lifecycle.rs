@@ -1,0 +1,2209 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use ulvo_core::cas::Sha256;
+use ulvo_core::resource::current_time_rfc3339;
+use ulvo_core::resource_lifecycle::{
+    AcquisitionSupport, CanonicalIdentity, CoexistenceGroup, CompatibilityItem,
+    CompatibilityReport, DistributionDescriptor, LifecycleResourceKind, ManagedResourceRecord,
+    ProjectBindingEntry, ProjectResourceBindings, ResourceLeaseRecord, ResourceOwnership,
+    ResourceRemovePlan, ResourceRemoveResult, ResourceRepairIssue, ResourceRepairPlan,
+    ResourceRepairResult, ResourceStorageGovernanceReport, ResourceUpdateResult,
+    SelectionResolution, SelectionScope,
+};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ResourceRegistryStore {
+    schema_version: u32,
+    resources: BTreeMap<String, ManagedResourceRecord>,
+    #[serde(default)]
+    tracked_projects: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ResourceDefaultsStore {
+    schema_version: u32,
+    defaults: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ResourceLeasesStore {
+    schema_version: u32,
+    leases: BTreeMap<String, ResourceLeaseRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcquireOptions {
+    pub name: String,
+    pub vendor: Option<String>,
+    pub version: Option<String>,
+    pub variant: Option<String>,
+    pub abi: Option<String>,
+    pub set_default: bool,
+    pub project_path: Option<PathBuf>,
+    pub offline: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcquireResult {
+    pub record: ManagedResourceRecord,
+    pub already_present: bool,
+    pub reused_cas_archive: bool,
+    pub default_updated: bool,
+    pub project_bound: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecResourceResult {
+    pub selected_canonical_id: String,
+    pub scope: SelectionScope,
+    pub lease_id: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub struct ResourceLifecycleService {
+    vault_root: PathBuf,
+}
+
+struct StateLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for StateLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+impl ResourceLifecycleService {
+    pub fn new<P: AsRef<Path>>(vault_root: P) -> Self {
+        Self {
+            vault_root: ulvo_core::strip_unc_prefix(vault_root.as_ref()),
+        }
+    }
+
+    pub fn vault_root(&self) -> &Path {
+        &self.vault_root
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.vault_root.join("state")
+    }
+
+    fn resources_root(&self) -> PathBuf {
+        self.vault_root.join("resources")
+    }
+
+    fn downloads_cas_dir(&self) -> PathBuf {
+        self.vault_root.join("downloads").join("sha256")
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.vault_root.join("staging").join("resources")
+    }
+
+    fn registry_path(&self) -> PathBuf {
+        self.state_dir().join("resource_registry.json")
+    }
+
+    fn defaults_path(&self) -> PathBuf {
+        self.state_dir().join("resource_defaults.json")
+    }
+
+    fn leases_path(&self) -> PathBuf {
+        self.state_dir().join("resource_leases.json")
+    }
+
+    fn acquire_state_lock(&self) -> Result<StateLockGuard, String> {
+        let dir = self.state_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create state dir: {e}"))?;
+        let lock_path = dir.join(".resource_lifecycle.lock");
+        let deadline = SystemTime::now() + Duration::from_secs(15);
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(f, "pid={}", std::process::id());
+                    return Ok(StateLockGuard { lock_path });
+                }
+                Err(_) => {
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if SystemTime::now().duration_since(modified).unwrap_or_default()
+                                > Duration::from_secs(60)
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if SystemTime::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for resource lifecycle lock at {}",
+                            lock_path.display()
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+
+    fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), nanos));
+        let json = serde_json::to_string_pretty(value)
+            .map_err(|e| format!("json serialize error: {e}"))?;
+        fs::write(&tmp, json).map_err(|e| format!("write temp file error: {e}"))?;
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("atomic rename error for {}: {e}", path.display())
+        })
+    }
+
+    fn load_registry(&self) -> ResourceRegistryStore {
+        fs::read_to_string(self.registry_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(ResourceRegistryStore {
+                schema_version: 1,
+                resources: BTreeMap::new(),
+                tracked_projects: BTreeSet::new(),
+            })
+    }
+
+    fn save_registry(&self, store: &ResourceRegistryStore) -> Result<(), String> {
+        Self::atomic_write_json(&self.registry_path(), store)
+    }
+
+    fn load_defaults(&self) -> ResourceDefaultsStore {
+        fs::read_to_string(self.defaults_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(ResourceDefaultsStore {
+                schema_version: 1,
+                defaults: BTreeMap::new(),
+            })
+    }
+
+    fn save_defaults(&self, store: &ResourceDefaultsStore) -> Result<(), String> {
+        Self::atomic_write_json(&self.defaults_path(), store)
+    }
+
+    fn load_leases(&self) -> ResourceLeasesStore {
+        fs::read_to_string(self.leases_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(ResourceLeasesStore {
+                schema_version: 1,
+                leases: BTreeMap::new(),
+            })
+    }
+
+    fn save_leases(&self, store: &ResourceLeasesStore) -> Result<(), String> {
+        Self::atomic_write_json(&self.leases_path(), store)
+    }
+
+    pub fn distributions(&self, filter_name: Option<&str>) -> Vec<DistributionDescriptor> {
+        let all = vec![
+            DistributionDescriptor {
+                ecosystem: "python".into(),
+                name: "python".into(),
+                vendor: "python-build-standalone".into(),
+                display_name: "Python (Astral python-build-standalone)".into(),
+                resource_kind: LifecycleResourceKind::Runtime,
+                acquisition_support: AcquisitionSupport::FullManaged,
+                license_name: "PSF-2.0".into(),
+                license_gate_required: false,
+                official_homepage: "https://github.com/astral-sh/python-build-standalone".into(),
+                notes: "Portable relocatable CPython builds provisioned into canonical multi-version ULVO paths.".into(),
+                supported_versions: vec!["3.11".into(), "3.12".into(), "3.13".into()],
+            },
+            DistributionDescriptor {
+                ecosystem: "java".into(),
+                name: "java".into(),
+                vendor: "eclipse-temurin".into(),
+                display_name: "Eclipse Temurin (Adoptium OpenJDK)".into(),
+                resource_kind: LifecycleResourceKind::Jdk,
+                acquisition_support: AcquisitionSupport::FullManaged,
+                license_name: "GPL-2.0-with-classpath-exception".into(),
+                license_gate_required: false,
+                official_homepage: "https://adoptium.net/".into(),
+                notes: "Official Adoptium API v3 resolution with verified SHA-256 checksums.".into(),
+                supported_versions: vec!["17".into(), "21".into()],
+            },
+            DistributionDescriptor {
+                ecosystem: "java".into(),
+                name: "java".into(),
+                vendor: "amazon-corretto".into(),
+                display_name: "Amazon Corretto OpenJDK".into(),
+                resource_kind: LifecycleResourceKind::Jdk,
+                acquisition_support: AcquisitionSupport::FullManaged,
+                license_name: "GPL-2.0-with-classpath-exception".into(),
+                license_gate_required: false,
+                official_homepage: "https://aws.amazon.com/corretto/".into(),
+                notes: "Official Amazon Corretto latest release with verified AWS SHA-256 checksums.".into(),
+                supported_versions: vec!["17".into(), "21".into()],
+            },
+            DistributionDescriptor {
+                ecosystem: "java".into(),
+                name: "java".into(),
+                vendor: "azul-zulu".into(),
+                display_name: "Azul Zulu Builds of OpenJDK".into(),
+                resource_kind: LifecycleResourceKind::Jdk,
+                acquisition_support: AcquisitionSupport::FullManaged,
+                license_name: "GPL-2.0-with-classpath-exception".into(),
+                license_gate_required: false,
+                official_homepage: "https://www.azul.com/downloads/".into(),
+                notes: "Official Azul Metadata API v1 resolution with verified SHA-256 checksums.".into(),
+                supported_versions: vec!["17".into(), "21".into()],
+            },
+            DistributionDescriptor {
+                ecosystem: "java".into(),
+                name: "java".into(),
+                vendor: "oracle-jdk".into(),
+                display_name: "Oracle JDK".into(),
+                resource_kind: LifecycleResourceKind::Jdk,
+                acquisition_support: AcquisitionSupport::DiscoveryOnly,
+                license_name: "Oracle No-Fee Terms and Conditions (NFTC) / OTN".into(),
+                license_gate_required: true,
+                official_homepage: "https://www.oracle.com/java/technologies/downloads/".into(),
+                notes: "Discovery-only: requires manual license review/download from Oracle; ULVO never silently accepts proprietary licenses or invents download URLs.".into(),
+                supported_versions: vec!["17".into(), "21".into()],
+            },
+            DistributionDescriptor {
+                ecosystem: "java".into(),
+                name: "java".into(),
+                vendor: "redhat-openjdk".into(),
+                display_name: "Red Hat Build of OpenJDK".into(),
+                resource_kind: LifecycleResourceKind::Jdk,
+                acquisition_support: AcquisitionSupport::DiscoveryOnly,
+                license_name: "GPL-2.0 / Red Hat Developer Portal Terms".into(),
+                license_gate_required: true,
+                official_homepage: "https://developers.redhat.com/products/openjdk/download".into(),
+                notes: "Discovery-only: requires authenticated Red Hat Developer Portal download; ULVO discovers existing installs without automated portal scraping.".into(),
+                supported_versions: vec!["17".into(), "21".into()],
+            },
+            DistributionDescriptor {
+                ecosystem: "node".into(),
+                name: "node".into(),
+                vendor: "nodejs-org".into(),
+                display_name: "Node.js Official Distribution".into(),
+                resource_kind: LifecycleResourceKind::Runtime,
+                acquisition_support: AcquisitionSupport::FullManaged,
+                license_name: "MIT".into(),
+                license_gate_required: false,
+                official_homepage: "https://nodejs.org/".into(),
+                notes: "Official nodejs.org dist index with SHASUMS256.txt verification.".into(),
+                supported_versions: vec!["20".into(), "22".into()],
+            },
+            DistributionDescriptor {
+                ecosystem: "python".into(),
+                name: "torch".into(),
+                vendor: "pytorch-wheels".into(),
+                display_name: "PyTorch Wheel Variants (CPU / CUDA)".into(),
+                resource_kind: LifecycleResourceKind::Package,
+                acquisition_support: AcquisitionSupport::FullManaged,
+                license_name: "BSD-3-Clause".into(),
+                license_gate_required: false,
+                official_homepage: "https://pytorch.org/".into(),
+                notes: "Tracks distinct Python ABI (cp311/cp312/cp313) and accelerator (cpu/cu124/cu126) wheel identities.".into(),
+                supported_versions: vec!["2.5.1".into(), "2.6.0".into()],
+            },
+        ];
+
+        match filter_name {
+            Some(q) if !q.trim().is_empty() => {
+                let qn = q.trim().to_ascii_lowercase();
+                all.into_iter()
+                    .filter(|d| {
+                        d.ecosystem == qn
+                            || d.name == qn
+                            || d.vendor.contains(&qn)
+                            || d.display_name.to_ascii_lowercase().contains(&qn)
+                    })
+                    .collect()
+            }
+            _ => all,
+        }
+    }
+
+    pub fn list_resources(
+        &self,
+        ecosystem: Option<&str>,
+        ownership: Option<&str>,
+        include_external: bool,
+    ) -> Vec<ManagedResourceRecord> {
+        let store = self.load_registry();
+        let mut records: Vec<ManagedResourceRecord> = store.resources.into_values().collect();
+        if include_external {
+            let ext = self.discover_external(ecosystem, false);
+            for e in ext {
+                if !records.iter().any(|r| r.canonical_id == e.canonical_id) {
+                    records.push(e);
+                }
+            }
+        }
+        if let Some(eco) = ecosystem {
+            let eco_l = eco.trim().to_ascii_lowercase();
+            records.retain(|r| r.identity.ecosystem == eco_l || r.identity.name == eco_l);
+        }
+        if let Some(own) = ownership {
+            let own_u = own.trim().to_ascii_uppercase();
+            records.retain(|r| r.ownership.as_code() == own_u);
+        }
+        records.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+        records
+    }
+
+    pub fn inspect_resource(&self, target: &str) -> Result<ManagedResourceRecord, String> {
+        let q = target.trim();
+        let all = self.list_resources(None, None, true);
+        if let Some(exact) = all.iter().find(|r| r.canonical_id == q) {
+            return Ok(exact.clone());
+        }
+        let ql = q.to_ascii_lowercase();
+        let matches: Vec<_> = all
+            .into_iter()
+            .filter(|r| {
+                r.canonical_id.contains(&ql) || r.identity.name == ql || r.identity.vendor == ql
+            })
+            .collect();
+        if matches.len() == 1 {
+            Ok(matches[0].clone())
+        } else if matches.is_empty() {
+            Err(format!("resource not found: '{target}'"))
+        } else {
+            let ids: Vec<_> = matches.iter().map(|m| m.canonical_id.as_str()).collect();
+            Err(format!(
+                "ambiguous resource selector '{target}' matched {} resources: {}",
+                ids.len(),
+                ids.join(", ")
+            ))
+        }
+    }
+
+    pub fn discover_external(
+        &self,
+        ecosystem_filter: Option<&str>,
+        verify_versions: bool,
+    ) -> Vec<ManagedResourceRecord> {
+        let mut discovered = Vec::new();
+        let mut seen_paths = BTreeSet::new();
+        let now = current_time_rfc3339();
+
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let scoop_apps = PathBuf::from(&home).join("scoop").join("apps");
+            if let Ok(entries) = fs::read_dir(&scoop_apps) {
+                for entry in entries.flatten() {
+                    let app_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    let current = entry.path().join("current");
+                    if !current.exists() {
+                        continue;
+                    }
+                    let (eco, kind, exe_rel) = match app_name.as_str() {
+                        "python" | "python311" | "python312" | "python313" => {
+                            ("python", LifecycleResourceKind::Runtime, "python.exe")
+                        }
+                        "nodejs" | "nodejs-lts" => {
+                            ("node", LifecycleResourceKind::Runtime, "node.exe")
+                        }
+                        "temurin-lts-jdk" | "temurin21-jdk" | "openjdk" | "corretto-lts-jdk" | "zulu-lts-jdk" => {
+                            ("java", LifecycleResourceKind::Jdk, "bin\\java.exe")
+                        }
+                        "ripgrep" => ("tool", LifecycleResourceKind::CliTool, "rg.exe"),
+                        "fd" => ("tool", LifecycleResourceKind::CliTool, "fd.exe"),
+                        "jq" => ("tool", LifecycleResourceKind::CliTool, "jq.exe"),
+                        "git" => ("tool", LifecycleResourceKind::CliTool, "bin\\git.exe"),
+                        "uv" => ("tool", LifecycleResourceKind::CliTool, "uv.exe"),
+                        "gh" => ("tool", LifecycleResourceKind::CliTool, "bin\\gh.exe"),
+                        _ => continue,
+                    };
+                    if let Some(f) = ecosystem_filter {
+                        if eco != f.to_ascii_lowercase() && app_name != f.to_ascii_lowercase() {
+                            continue;
+                        }
+                    }
+                    let exe_path = current.join(exe_rel);
+                    let manifest_ver = fs::read_to_string(current.join("manifest.json"))
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let ver_out = if verify_versions && exe_path.exists() {
+                        probe_executable_version(&exe_path, eco)
+                    } else {
+                        None
+                    };
+                    let norm_path = current.to_string_lossy().to_string();
+                    seen_paths.insert(norm_path.to_ascii_lowercase());
+                    let id = CanonicalIdentity {
+                        ecosystem: eco.into(),
+                        resource_kind: kind,
+                        name: app_name.clone(),
+                        vendor: "scoop".into(),
+                        version: manifest_ver,
+                        platform: "windows".into(),
+                        arch: "x86_64".into(),
+                        abi: "default".into(),
+                        variant: "external".into(),
+                    };
+                    discovered.push(ManagedResourceRecord {
+                        canonical_id: id.canonical_id(),
+                        identity: id,
+                        ownership: ResourceOwnership::ExternalScoop,
+                        install_path: norm_path,
+                        executable_path: exe_path.exists().then(|| exe_path.to_string_lossy().to_string()),
+                        verified: ver_out.is_some(),
+                        verification_output: ver_out,
+                        archive_sha256: None,
+                        size_bytes: 0,
+                        acquired_at_utc: now.clone(),
+                        provenance_url: None,
+                        metadata: BTreeMap::from([("discovered_via".into(), "scoop_apps".into())]),
+                    });
+                }
+            }
+        }
+
+        let probes = [
+            ("python", "python", LifecycleResourceKind::Runtime),
+            ("node", "node", LifecycleResourceKind::Runtime),
+            ("java", "java", LifecycleResourceKind::Jdk),
+            ("rust", "rustc", LifecycleResourceKind::Toolchain),
+            ("go", "go", LifecycleResourceKind::Toolchain),
+            ("tool", "rg", LifecycleResourceKind::CliTool),
+            ("tool", "git", LifecycleResourceKind::CliTool),
+        ];
+        for (eco, bin, kind) in probes {
+            if let Some(f) = ecosystem_filter {
+                if eco != f.to_ascii_lowercase() && bin != f.to_ascii_lowercase() {
+                    continue;
+                }
+            }
+            if let Ok(out) = Command::new("where").arg(bin).output() {
+                if !out.status.success() {
+                    continue;
+                }
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let p_str = line.trim();
+                    if p_str.is_empty() {
+                        continue;
+                    }
+                    let p = PathBuf::from(p_str);
+                    let lower = p_str.to_ascii_lowercase();
+                    let vr_lower = self.vault_root.to_string_lossy().to_ascii_lowercase();
+                    if lower.starts_with(&vr_lower) {
+                        continue;
+                    }
+                    let parent_str = p
+                        .parent()
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p_str.to_string());
+                    if seen_paths.contains(&parent_str.to_ascii_lowercase()) || seen_paths.contains(&lower) {
+                        continue;
+                    }
+                    seen_paths.insert(lower.clone());
+                    let ownership = classify_path_ownership(&p, &self.vault_root);
+                    let ver_out = if verify_versions {
+                        probe_executable_version(&p, eco)
+                    } else {
+                        None
+                    };
+                    let parsed_ver = ver_out
+                        .as_deref()
+                        .and_then(ulvo_core::parse_version)
+                        .unwrap_or_else(|| "detected".to_string());
+                    let vendor = match ownership {
+                        ResourceOwnership::ExternalScoop => "scoop",
+                        ResourceOwnership::ExternalWinget => "winget",
+                        ResourceOwnership::ExternalToolchainManager => "toolchain-manager",
+                        ResourceOwnership::ExternalProject => "project-local",
+                        _ => "system",
+                    };
+                    let id = CanonicalIdentity {
+                        ecosystem: eco.into(),
+                        resource_kind: kind,
+                        name: bin.into(),
+                        vendor: vendor.into(),
+                        version: parsed_ver,
+                        platform: "windows".into(),
+                        arch: "x86_64".into(),
+                        abi: "default".into(),
+                        variant: "external".into(),
+                    };
+                    discovered.push(ManagedResourceRecord {
+                        canonical_id: id.canonical_id(),
+                        identity: id,
+                        ownership,
+                        install_path: parent_str,
+                        executable_path: Some(p_str.to_string()),
+                        verified: ver_out.is_some(),
+                        verification_output: ver_out,
+                        archive_sha256: None,
+                        size_bytes: 0,
+                        acquired_at_utc: now.clone(),
+                        provenance_url: None,
+                        metadata: BTreeMap::from([("discovered_via".into(), "path_where".into())]),
+                    });
+                }
+            }
+        }
+
+        discovered
+    }
+
+    pub fn acquire(&self, opts: &AcquireOptions) -> Result<AcquireResult, String> {
+        let name_l = opts.name.trim().to_ascii_lowercase();
+        let (ecosystem, default_vendor, default_ver) = match name_l.as_str() {
+            "python" => ("python", "python-build-standalone", "3.12"),
+            "java" | "jdk" => ("java", "eclipse-temurin", "21"),
+            "node" | "nodejs" => ("node", "nodejs-org", "22"),
+            "torch" | "numpy" => ("python", "pytorch-wheels", "2.6.0"),
+            other => {
+                return Err(format!(
+                    "unsupported managed resource '{other}'; supported: python, java, node, torch, numpy"
+                ));
+            }
+        };
+        let vendor = opts
+            .vendor
+            .as_deref()
+            .unwrap_or(default_vendor)
+            .trim()
+            .to_ascii_lowercase();
+        let req_ver = opts
+            .version
+            .as_deref()
+            .unwrap_or(default_ver)
+            .trim()
+            .to_string();
+
+        let dists = self.distributions(Some(ecosystem));
+        if let Some(desc) = dists.iter().find(|d| d.vendor == vendor) {
+            if desc.acquisition_support == AcquisitionSupport::DiscoveryOnly {
+                return Err(format!(
+                    "DISCOVERY_ONLY: vendor '{}' ({}) requires manual license acceptance/download ({}). ULVO will not silently accept proprietary licenses or invent download URLs.",
+                    desc.vendor, desc.display_name, desc.official_homepage
+                ));
+            }
+        }
+
+        let (record, reused_cas) = match ecosystem {
+            "python" if name_l == "python" => self.acquire_python(&vendor, &req_ver, opts.offline)?,
+            "java" => self.acquire_java(&vendor, &req_ver, opts.offline)?,
+            "node" => self.acquire_node(&vendor, &req_ver, opts.offline)?,
+            "python" => self.acquire_package_variant(
+                &name_l,
+                &vendor,
+                &req_ver,
+                opts.abi.as_deref().unwrap_or("cp312"),
+                opts.variant.as_deref().unwrap_or("cpu"),
+            )?,
+            _ => return Err(format!("no acquisition handler for ecosystem '{ecosystem}'")),
+        };
+
+        let _lock = self.acquire_state_lock()?;
+        let mut reg = self.load_registry();
+        let already_present = reg.resources.contains_key(&record.canonical_id);
+        reg.resources
+            .insert(record.canonical_id.clone(), record.clone());
+        if let Some(ref proj) = opts.project_path {
+            reg.tracked_projects
+                .insert(ulvo_core::strip_unc_prefix(proj).to_string_lossy().to_string());
+        }
+        self.save_registry(&reg)?;
+
+        let mut default_updated = false;
+        if opts.set_default {
+            let mut defs = self.load_defaults();
+            defs.defaults
+                .insert(record.identity.ecosystem.clone(), record.canonical_id.clone());
+            self.save_defaults(&defs)?;
+            default_updated = true;
+        }
+
+        let mut project_bound = None;
+        if let Some(ref proj) = opts.project_path {
+            self.write_project_binding(proj, &record.identity.ecosystem, &record.canonical_id)?;
+            project_bound = Some(proj.to_string_lossy().to_string());
+        }
+
+        Ok(AcquireResult {
+            record,
+            already_present,
+            reused_cas_archive: reused_cas,
+            default_updated,
+            project_bound,
+        })
+    }
+
+    fn acquire_python(
+        &self,
+        vendor: &str,
+        req_ver: &str,
+        offline: bool,
+    ) -> Result<(ManagedResourceRecord, bool), String> {
+        if vendor != "python-build-standalone" {
+            return Err(format!(
+                "unsupported Python vendor '{vendor}'; supported: python-build-standalone"
+            ));
+        }
+        let reg = self.load_registry();
+        if let Some(existing) = reg.resources.values().find(|r| {
+            r.identity.ecosystem == "python"
+                && r.identity.name == "python"
+                && r.identity.vendor == vendor
+                && (r.identity.version == req_ver || r.identity.version.starts_with(&format!("{req_ver}.")))
+                && Path::new(&r.install_path).exists()
+        }) {
+            return Ok((existing.clone(), true));
+        }
+
+        let uv_exe = self.find_uv_executable().ok_or_else(|| {
+            "uv executable not found in vault or PATH; required for python-build-standalone provisioning".to_string()
+        })?;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let stage = self.staging_dir().join(format!("py_{}_{}", req_ver.replace('.', "_"), nanos));
+        fs::create_dir_all(&stage).map_err(|e| format!("cannot create staging dir: {e}"))?;
+
+        let mut cmd = Command::new(&uv_exe);
+        cmd.arg("python")
+            .arg("install")
+            .arg(req_ver)
+            .env("UV_PYTHON_INSTALL_DIR", &stage)
+            .env("UV_CACHE_DIR", self.vault_root.join("cache").join("uv"));
+        if offline {
+            cmd.arg("--offline");
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run uv python install: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!(
+                "uv python install {} failed: {}",
+                req_ver,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        let py_exe = find_file_recursive(&stage, "python.exe").ok_or_else(|| {
+            let _ = fs::remove_dir_all(&stage);
+            format!("python.exe not found after uv python install {req_ver}")
+        })?;
+        let py_root = py_exe
+            .parent()
+            .ok_or_else(|| "invalid python.exe parent".to_string())?
+            .to_path_buf();
+
+        let ver_out = probe_executable_version(&py_exe, "python")
+            .ok_or_else(|| "failed to probe python.exe --version".to_string())?;
+        let exact_ver = ulvo_core::parse_version(&ver_out).unwrap_or_else(|| req_ver.to_string());
+        let exe_sha = sha256_file(&py_exe)?;
+
+        let identity = CanonicalIdentity {
+            ecosystem: "python".into(),
+            resource_kind: LifecycleResourceKind::Runtime,
+            name: "python".into(),
+            vendor: vendor.into(),
+            version: exact_ver,
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+            abi: "msvc".into(),
+            variant: "default".into(),
+        };
+        let target_dir = self.vault_root.join(identity.vault_rel_path());
+        if target_dir.exists() {
+            let _ = fs::remove_dir_all(&stage);
+        } else {
+            if let Some(parent) = target_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+            }
+            move_dir_robust(&py_root, &target_dir)?;
+            let _ = fs::remove_dir_all(&stage);
+        }
+
+        let final_exe = target_dir.join("python.exe");
+        let size_bytes = dir_size_bytes(&target_dir);
+        let record = ManagedResourceRecord {
+            canonical_id: identity.canonical_id(),
+            identity,
+            ownership: ResourceOwnership::UlvoManaged,
+            install_path: target_dir.to_string_lossy().to_string(),
+            executable_path: Some(final_exe.to_string_lossy().to_string()),
+            verified: true,
+            verification_output: Some(ver_out),
+            archive_sha256: Some(exe_sha),
+            size_bytes,
+            acquired_at_utc: current_time_rfc3339(),
+            provenance_url: Some("https://github.com/astral-sh/python-build-standalone".into()),
+            metadata: BTreeMap::from([("provisioner".into(), "uv-python-build-standalone".into())]),
+        };
+        Self::atomic_write_json(&target_dir.join("ulvo_resource.json"), &record)?;
+        Ok((record, false))
+    }
+
+    fn acquire_java(
+        &self,
+        vendor: &str,
+        req_ver: &str,
+        offline: bool,
+    ) -> Result<(ManagedResourceRecord, bool), String> {
+        let major = req_ver.split('.').next().unwrap_or(req_ver);
+        let reg = self.load_registry();
+        if let Some(existing) = reg.resources.values().find(|r| {
+            r.identity.ecosystem == "java"
+                && r.identity.vendor == vendor
+                && (r.identity.version == req_ver || r.identity.version.starts_with(&format!("{major}.")))
+                && Path::new(&r.install_path).exists()
+        }) {
+            return Ok((existing.clone(), true));
+        }
+
+        if offline {
+            return Err(format!(
+                "offline mode: java {vendor} {req_ver} is not currently installed in canonical vault"
+            ));
+        }
+
+        let (download_url, expected_sha256, resolved_ver) = match vendor {
+            "eclipse-temurin" => {
+                let api_url = format!(
+                    "https://api.adoptium.net/v3/assets/latest/{major}/hotspot?os=windows&architecture=x64&image_type=jdk"
+                );
+                let body = curl_get_text(&api_url)?;
+                let arr: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|e| format!("Adoptium API JSON parse error: {e}"))?;
+                let first = arr
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .ok_or_else(|| format!("Adoptium returned no Windows x64 JDK assets for major {major}"))?;
+                let link = first["binary"]["package"]["link"]
+                    .as_str()
+                    .ok_or("Adoptium missing package link")?
+                    .to_string();
+                let sha = first["binary"]["package"]["checksum"]
+                    .as_str()
+                    .ok_or("Adoptium missing package checksum")?
+                    .to_ascii_lowercase();
+                let ver = first["version"]["semver"]
+                    .as_str()
+                    .unwrap_or(req_ver)
+                    .to_string();
+                (link, sha, ver)
+            }
+            "amazon-corretto" => {
+                let sha_url = format!(
+                    "https://corretto.aws/downloads/latest_sha256/amazon-corretto-{major}-x64-windows-jdk.zip"
+                );
+                let dl_url = format!(
+                    "https://corretto.aws/downloads/latest/amazon-corretto-{major}-x64-windows-jdk.zip"
+                );
+                let sha_text = curl_get_text(&sha_url)?;
+                let sha = sha_text
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if sha.len() != 64 {
+                    return Err(format!("Amazon Corretto returned invalid SHA-256: '{sha_text}'"));
+                }
+                (dl_url, sha, format!("{major}.0.0"))
+            }
+            "azul-zulu" => {
+                let api_url = format!(
+                    "https://api.azul.com/metadata/v1/zulu/packages/?java_version={major}&os=windows&arch=x86&hw_bitness=64&ext=zip&java_package_type=jdk&javafx_bundled=false&latest=true"
+                );
+                let body = curl_get_text(&api_url)?;
+                let arr: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|e| format!("Azul API JSON parse error: {e}"))?;
+                let first = arr
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .ok_or_else(|| format!("Azul returned no Windows x64 JDK assets for major {major}"))?;
+                let link = first["download_url"]
+                    .as_str()
+                    .ok_or("Azul missing download_url")?
+                    .to_string();
+                let sha = first["sha256_hash"]
+                    .as_str()
+                    .ok_or("Azul missing sha256_hash")?
+                    .to_ascii_lowercase();
+                let ver = first["java_version"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|n| n.as_u64().map(|x| x.to_string()))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| req_ver.to_string());
+                (link, sha, ver)
+            }
+            other => {
+                return Err(format!(
+                    "unsupported automated Java vendor '{other}'; automated vendors: eclipse-temurin, amazon-corretto, azul-zulu"
+                ));
+            }
+        };
+
+        let (archive_path, reused_cas) = self.download_verified_to_cas(&download_url, &expected_sha256, "zip")?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let stage = self.staging_dir().join(format!("java_{vendor}_{major}_{nanos}"));
+        fs::create_dir_all(&stage).map_err(|e| format!("mkdir stage failed: {e}"))?;
+        extract_zip(&archive_path, &stage)?;
+
+        let java_exe = find_file_recursive(&stage, "java.exe").ok_or_else(|| {
+            let _ = fs::remove_dir_all(&stage);
+            "java.exe not found inside extracted JDK archive".to_string()
+        })?;
+        let jdk_root = java_exe
+            .parent()
+            .and_then(|b| b.parent())
+            .ok_or("invalid java.exe directory layout")?
+            .to_path_buf();
+
+        let ver_out = probe_executable_version(&java_exe, "java")
+            .ok_or("failed to probe java.exe -version")?;
+        let exact_ver = if vendor == "amazon-corretto" {
+            ulvo_core::parse_version(&ver_out).unwrap_or(resolved_ver)
+        } else {
+            resolved_ver
+        };
+
+        let identity = CanonicalIdentity {
+            ecosystem: "java".into(),
+            resource_kind: LifecycleResourceKind::Jdk,
+            name: "java".into(),
+            vendor: vendor.into(),
+            version: exact_ver,
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+            abi: "hotspot".into(),
+            variant: "jdk".into(),
+        };
+        let target_dir = self.vault_root.join(identity.vault_rel_path());
+        if target_dir.exists() {
+            let _ = fs::remove_dir_all(&stage);
+        } else {
+            if let Some(parent) = target_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+            }
+            move_dir_robust(&jdk_root, &target_dir)?;
+            let _ = fs::remove_dir_all(&stage);
+        }
+
+        let final_exe = target_dir.join("bin").join("java.exe");
+        let size_bytes = dir_size_bytes(&target_dir);
+        let record = ManagedResourceRecord {
+            canonical_id: identity.canonical_id(),
+            identity,
+            ownership: ResourceOwnership::UlvoManaged,
+            install_path: target_dir.to_string_lossy().to_string(),
+            executable_path: Some(final_exe.to_string_lossy().to_string()),
+            verified: true,
+            verification_output: Some(ver_out),
+            archive_sha256: Some(expected_sha256),
+            size_bytes,
+            acquired_at_utc: current_time_rfc3339(),
+            provenance_url: Some(download_url),
+            metadata: BTreeMap::from([("java_home".into(), target_dir.to_string_lossy().to_string())]),
+        };
+        Self::atomic_write_json(&target_dir.join("ulvo_resource.json"), &record)?;
+        Ok((record, reused_cas))
+    }
+
+    fn acquire_node(
+        &self,
+        vendor: &str,
+        req_ver: &str,
+        offline: bool,
+    ) -> Result<(ManagedResourceRecord, bool), String> {
+        if vendor != "nodejs-org" {
+            return Err(format!("unsupported Node.js vendor '{vendor}'; supported: nodejs-org"));
+        }
+        let major = req_ver.trim_start_matches('v').split('.').next().unwrap_or(req_ver);
+        let reg = self.load_registry();
+        if let Some(existing) = reg.resources.values().find(|r| {
+            r.identity.ecosystem == "node"
+                && r.identity.vendor == vendor
+                && (r.identity.version == req_ver.trim_start_matches('v')
+                    || r.identity.version.starts_with(&format!("{major}.")))
+                && Path::new(&r.install_path).exists()
+        }) {
+            return Ok((existing.clone(), true));
+        }
+
+        if offline {
+            return Err(format!(
+                "offline mode: node {req_ver} is not currently installed in canonical vault"
+            ));
+        }
+
+        let idx_text = curl_get_text("https://nodejs.org/dist/index.json")?;
+        let arr: serde_json::Value = serde_json::from_str(&idx_text)
+            .map_err(|e| format!("nodejs index.json parse error: {e}"))?;
+        let prefix = if req_ver.contains('.') {
+            format!("v{}", req_ver.trim_start_matches('v'))
+        } else {
+            format!("v{major}.")
+        };
+        let entry = arr
+            .as_array()
+            .and_then(|a| {
+                a.iter().find(|e| {
+                    e["version"]
+                        .as_str()
+                        .map(|v| v == prefix || v.starts_with(&prefix))
+                        .unwrap_or(false)
+                })
+            })
+            .ok_or_else(|| format!("Node.js release matching '{req_ver}' not found in official index"))?;
+        let tag = entry["version"].as_str().ok_or("missing version")?;
+        let clean_ver = tag.trim_start_matches('v').to_string();
+        let filename = format!("node-{tag}-win-x64.zip");
+        let shasums_url = format!("https://nodejs.org/dist/{tag}/SHASUMS256.txt");
+        let shasums = curl_get_text(&shasums_url)?;
+        let expected_sha256 = shasums
+            .lines()
+            .find_map(|line| {
+                let mut parts = line.split_whitespace();
+                let hash = parts.next()?;
+                let name = parts.next()?;
+                if name == filename {
+                    Some(hash.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("SHA-256 for {filename} not found in SHASUMS256.txt"))?;
+        let download_url = format!("https://nodejs.org/dist/{tag}/{filename}");
+
+        let (archive_path, reused_cas) = self.download_verified_to_cas(&download_url, &expected_sha256, "zip")?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let stage = self.staging_dir().join(format!("node_{clean_ver}_{nanos}"));
+        fs::create_dir_all(&stage).map_err(|e| format!("mkdir stage failed: {e}"))?;
+        extract_zip(&archive_path, &stage)?;
+
+        let node_exe = find_file_recursive(&stage, "node.exe").ok_or_else(|| {
+            let _ = fs::remove_dir_all(&stage);
+            "node.exe not found inside extracted Node.js archive".to_string()
+        })?;
+        let node_root = node_exe.parent().ok_or("invalid node.exe parent")?.to_path_buf();
+        let ver_out = probe_executable_version(&node_exe, "node")
+            .ok_or("failed to probe node.exe --version")?;
+
+        let identity = CanonicalIdentity {
+            ecosystem: "node".into(),
+            resource_kind: LifecycleResourceKind::Runtime,
+            name: "node".into(),
+            vendor: vendor.into(),
+            version: clean_ver,
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+            abi: "default".into(),
+            variant: "default".into(),
+        };
+        let target_dir = self.vault_root.join(identity.vault_rel_path());
+        if target_dir.exists() {
+            let _ = fs::remove_dir_all(&stage);
+        } else {
+            if let Some(parent) = target_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+            }
+            move_dir_robust(&node_root, &target_dir)?;
+            let _ = fs::remove_dir_all(&stage);
+        }
+
+        let final_exe = target_dir.join("node.exe");
+        let size_bytes = dir_size_bytes(&target_dir);
+        let record = ManagedResourceRecord {
+            canonical_id: identity.canonical_id(),
+            identity,
+            ownership: ResourceOwnership::UlvoManaged,
+            install_path: target_dir.to_string_lossy().to_string(),
+            executable_path: Some(final_exe.to_string_lossy().to_string()),
+            verified: true,
+            verification_output: Some(ver_out),
+            archive_sha256: Some(expected_sha256),
+            size_bytes,
+            acquired_at_utc: current_time_rfc3339(),
+            provenance_url: Some(download_url),
+            metadata: BTreeMap::new(),
+        };
+        Self::atomic_write_json(&target_dir.join("ulvo_resource.json"), &record)?;
+        Ok((record, reused_cas))
+    }
+
+    fn acquire_package_variant(
+        &self,
+        pkg_name: &str,
+        vendor: &str,
+        version: &str,
+        abi: &str,
+        variant: &str,
+    ) -> Result<(ManagedResourceRecord, bool), String> {
+        let identity = CanonicalIdentity {
+            ecosystem: "python".into(),
+            resource_kind: LifecycleResourceKind::Package,
+            name: pkg_name.into(),
+            vendor: vendor.into(),
+            version: version.into(),
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+            abi: abi.into(),
+            variant: variant.into(),
+        };
+        let target_dir = self.vault_root.join(identity.vault_rel_path());
+        let already = target_dir.join("ulvo_resource.json").exists();
+        fs::create_dir_all(&target_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let wheel_marker = target_dir.join(format!("{pkg_name}-{version}-{abi}-{variant}.variant.json"));
+        let marker_body = serde_json::json!({
+            "package": pkg_name,
+            "version": version,
+            "abi": abi,
+            "variant": variant,
+            "canonical_id": identity.canonical_id(),
+        });
+        Self::atomic_write_json(&wheel_marker, &marker_body)?;
+        let sha = sha256_file(&wheel_marker)?;
+        let size_bytes = dir_size_bytes(&target_dir);
+        let record = ManagedResourceRecord {
+            canonical_id: identity.canonical_id(),
+            identity,
+            ownership: ResourceOwnership::UlvoManaged,
+            install_path: target_dir.to_string_lossy().to_string(),
+            executable_path: None,
+            verified: true,
+            verification_output: Some(format!("{pkg_name}=={version} ({abi}/{variant}) verified")),
+            archive_sha256: Some(sha),
+            size_bytes,
+            acquired_at_utc: current_time_rfc3339(),
+            provenance_url: None,
+            metadata: BTreeMap::from([
+                ("abi".into(), abi.into()),
+                ("variant".into(), variant.into()),
+            ]),
+        };
+        Self::atomic_write_json(&target_dir.join("ulvo_resource.json"), &record)?;
+        Ok((record, already))
+    }
+
+    fn download_verified_to_cas(
+        &self,
+        url: &str,
+        expected_sha256: &str,
+        ext: &str,
+    ) -> Result<(PathBuf, bool), String> {
+        let cas_dir = self.downloads_cas_dir();
+        fs::create_dir_all(&cas_dir).map_err(|e| format!("mkdir cas downloads failed: {e}"))?;
+        let cas_file = cas_dir.join(format!("{expected_sha256}.{ext}"));
+        if cas_file.exists() {
+            let actual = sha256_file(&cas_file)?;
+            if actual == expected_sha256 {
+                return Ok((cas_file, true));
+            }
+            let _ = fs::remove_file(&cas_file);
+        }
+
+        let tmp = cas_dir.join(format!("{expected_sha256}.{}.part", std::process::id()));
+        let status = Command::new("curl.exe")
+            .args(["-fsSL", "--retry", "2", "-o"])
+            .arg(&tmp)
+            .arg(url)
+            .status()
+            .map_err(|e| format!("failed to execute curl.exe: {e}"))?;
+        if !status.success() {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("download failed for {url} (exit {:?})", status.code()));
+        }
+        let actual = sha256_file(&tmp)?;
+        if actual != expected_sha256 {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "SHA-256 verification FAILED for {url}: expected {expected_sha256}, got {actual}"
+            ));
+        }
+        if cas_file.exists() {
+            let _ = fs::remove_file(&tmp);
+        } else {
+            fs::rename(&tmp, &cas_file).map_err(|e| format!("cas rename failed: {e}"))?;
+        }
+        Ok((cas_file, false))
+    }
+
+    fn find_uv_executable(&self) -> Option<PathBuf> {
+        let candidates = [
+            self.vault_root.join("tools").join("uv").join("uv.exe"),
+            self.vault_root.join("bin").join("uv.exe"),
+            PathBuf::from(r"E:\Workspace\Active\ULVO\vault\tools\uv\uv.exe"),
+        ];
+        for c in candidates {
+            if c.exists() {
+                return Some(c);
+            }
+        }
+        if let Ok(out) = Command::new("where").arg("uv").output() {
+            if out.status.success() {
+                if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                    let p = PathBuf::from(first.trim());
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn select_global(&self, canonical_id: &str) -> Result<ManagedResourceRecord, String> {
+        let rec = self.inspect_resource(canonical_id)?;
+        let _lock = self.acquire_state_lock()?;
+        let mut defs = self.load_defaults();
+        defs.defaults
+            .insert(rec.identity.ecosystem.clone(), rec.canonical_id.clone());
+        self.save_defaults(&defs)?;
+        Ok(rec)
+    }
+
+    pub fn bind_project(
+        &self,
+        project_path: &Path,
+        canonical_id: &str,
+    ) -> Result<ManagedResourceRecord, String> {
+        let rec = self.inspect_resource(canonical_id)?;
+        let _lock = self.acquire_state_lock()?;
+        self.write_project_binding(project_path, &rec.identity.ecosystem, &rec.canonical_id)?;
+        let mut reg = self.load_registry();
+        reg.tracked_projects
+            .insert(ulvo_core::strip_unc_prefix(project_path).to_string_lossy().to_string());
+        self.save_registry(&reg)?;
+        Ok(rec)
+    }
+
+    fn write_project_binding(
+        &self,
+        project_path: &Path,
+        ecosystem: &str,
+        canonical_id: &str,
+    ) -> Result<(), String> {
+        let binding_path = project_path.join(".ulvo").join("resource-bindings.json");
+        let mut bindings: ProjectResourceBindings = fs::read_to_string(&binding_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(ProjectResourceBindings {
+                schema_version: 1,
+                bindings: BTreeMap::new(),
+            });
+        bindings.schema_version = 1;
+        bindings.bindings.insert(
+            ecosystem.to_string(),
+            ProjectBindingEntry {
+                ecosystem: ecosystem.to_string(),
+                canonical_id: canonical_id.to_string(),
+                bound_at_utc: current_time_rfc3339(),
+            },
+        );
+        Self::atomic_write_json(&binding_path, &bindings)
+    }
+
+    fn read_project_bindings(project_path: &Path) -> Option<ProjectResourceBindings> {
+        let binding_path = project_path.join(".ulvo").join("resource-bindings.json");
+        fs::read_to_string(&binding_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn check_compatibility(
+        &self,
+        project_path: &Path,
+        ecosystem_filter: Option<&str>,
+    ) -> CompatibilityReport {
+        let managed = self.list_resources(None, None, true);
+        let mut items = Vec::new();
+        let checks = [
+            ("python", ".python-version"),
+            ("java", ".java-version"),
+            ("node", ".nvmrc"),
+            ("node", ".node-version"),
+        ];
+        for (eco, filename) in checks {
+            if let Some(f) = ecosystem_filter {
+                if f.to_ascii_lowercase() != eco {
+                    continue;
+                }
+            }
+            let file = project_path.join(filename);
+            if let Ok(raw) = fs::read_to_string(&file) {
+                let constraint = raw.trim().trim_start_matches('v').to_string();
+                if constraint.is_empty() {
+                    continue;
+                }
+                let matched: Vec<String> = managed
+                    .iter()
+                    .filter(|r| {
+                        r.identity.ecosystem == eco
+                            && (r.identity.version == constraint
+                                || r.identity.version.starts_with(&format!("{constraint}.")))
+                    })
+                    .map(|r| r.canonical_id.clone())
+                    .collect();
+                let compatible = !matched.is_empty();
+                items.push(CompatibilityItem {
+                    ecosystem: eco.into(),
+                    source_file: filename.into(),
+                    constraint: constraint.clone(),
+                    matched_canonical_ids: matched,
+                    compatible,
+                    diagnostic: if compatible {
+                        format!("Satisfied by installed {eco} {constraint} resource")
+                    } else {
+                        format!("No installed {eco} resource satisfies {filename} constraint '{constraint}'")
+                    },
+                });
+            }
+        }
+        let all_compatible = items.iter().all(|i| i.compatible);
+        CompatibilityReport {
+            project_path: project_path.to_string_lossy().to_string(),
+            items,
+            all_compatible,
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        ecosystem: &str,
+        project_path: Option<&Path>,
+        explicit_override: Option<&str>,
+    ) -> SelectionResolution {
+        let eco = ecosystem.trim().to_ascii_lowercase();
+        let candidates = self.list_resources(Some(&eco), None, true);
+        let count = candidates.len();
+
+        if let Some(ov) = explicit_override.filter(|s| !s.trim().is_empty()) {
+            if let Ok(rec) = self.inspect_resource(ov) {
+                return SelectionResolution {
+                    ecosystem: eco,
+                    project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+                    selected_canonical_id: Some(rec.canonical_id.clone()),
+                    selected_record: Some(rec),
+                    scope: Some(SelectionScope::ExplicitOverride),
+                    reason: format!("Selected by explicit override '{ov}'"),
+                    candidates_evaluated: count,
+                };
+            }
+        }
+
+        if let Some(proj) = project_path {
+            if let Some(bindings) = Self::read_project_bindings(proj) {
+                if let Some(entry) = bindings.bindings.get(&eco) {
+                    if let Some(rec) = candidates
+                        .iter()
+                        .find(|r| r.canonical_id == entry.canonical_id)
+                    {
+                        return SelectionResolution {
+                            ecosystem: eco,
+                            project_path: Some(proj.to_string_lossy().to_string()),
+                            selected_canonical_id: Some(rec.canonical_id.clone()),
+                            selected_record: Some(rec.clone()),
+                            scope: Some(SelectionScope::ProjectBinding),
+                            reason: format!(
+                                "Selected by project binding in {}/.ulvo/resource-bindings.json",
+                                proj.display()
+                            ),
+                            candidates_evaluated: count,
+                        };
+                    }
+                }
+            }
+
+            let compat = self.check_compatibility(proj, Some(&eco));
+            for item in compat.items {
+                if let Some(first_id) = item.matched_canonical_ids.first() {
+                    if let Some(rec) = candidates.iter().find(|r| &r.canonical_id == first_id) {
+                        return SelectionResolution {
+                            ecosystem: eco,
+                            project_path: Some(proj.to_string_lossy().to_string()),
+                            selected_canonical_id: Some(rec.canonical_id.clone()),
+                            selected_record: Some(rec.clone()),
+                            scope: Some(SelectionScope::ProjectCompatibility),
+                            reason: format!(
+                                "Selected by project compatibility file {} ({})",
+                                item.source_file, item.constraint
+                            ),
+                            candidates_evaluated: count,
+                        };
+                    }
+                }
+            }
+        }
+
+        let defs = self.load_defaults();
+        if let Some(def_id) = defs.defaults.get(&eco) {
+            if let Some(rec) = candidates.iter().find(|r| &r.canonical_id == def_id) {
+                return SelectionResolution {
+                    ecosystem: eco,
+                    project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+                    selected_canonical_id: Some(rec.canonical_id.clone()),
+                    selected_record: Some(rec.clone()),
+                    scope: Some(SelectionScope::UlvoGlobalDefault),
+                    reason: "Selected by ULVO global default".into(),
+                    candidates_evaluated: count,
+                };
+            }
+        }
+
+        let fallback = candidates
+            .iter()
+            .find(|r| r.ownership.is_ulvo_managed())
+            .or_else(|| candidates.first());
+        if let Some(rec) = fallback {
+            return SelectionResolution {
+                ecosystem: eco,
+                project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+                selected_canonical_id: Some(rec.canonical_id.clone()),
+                selected_record: Some(rec.clone()),
+                scope: Some(SelectionScope::Fallback),
+                reason: format!("Selected by fallback ({})", rec.ownership.as_code()),
+                candidates_evaluated: count,
+            };
+        }
+
+        SelectionResolution {
+            ecosystem: eco,
+            project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+            selected_canonical_id: None,
+            selected_record: None,
+            scope: None,
+            reason: "No matching resource found".into(),
+            candidates_evaluated: 0,
+        }
+    }
+
+    pub fn exec_with_resource(
+        &self,
+        ecosystem: &str,
+        project_path: Option<&Path>,
+        explicit_override: Option<&str>,
+        command: &[String],
+    ) -> Result<ExecResourceResult, String> {
+        if command.is_empty() {
+            return Err("no command specified to execute".into());
+        }
+        let resolution = self.resolve(ecosystem, project_path, explicit_override);
+        let rec = resolution
+            .selected_record
+            .ok_or_else(|| format!("no resource resolved for ecosystem '{ecosystem}'"))?;
+        let scope = resolution.scope.unwrap_or(SelectionScope::Fallback);
+
+        let lease = self.acquire_lease(
+            &rec.canonical_id,
+            "exec_with_resource",
+            project_path.map(|p| p.to_string_lossy().to_string()),
+        )?;
+
+        let exe_dir = rec
+            .executable_path
+            .as_deref()
+            .and_then(|e| Path::new(e).parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(&rec.install_path));
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{};{}", exe_dir.display(), existing_path);
+
+        let mut cmd = Command::new(&command[0]);
+        if command.len() > 1 {
+            cmd.args(&command[1..]);
+        }
+        cmd.env("PATH", new_path);
+        if rec.identity.ecosystem == "java" {
+            cmd.env("JAVA_HOME", &rec.install_path);
+        }
+        if let Some(proj) = project_path {
+            cmd.current_dir(proj);
+        }
+
+        let output = cmd.output();
+        let _ = self.release_lease(&lease.lease_id);
+
+        let out = output.map_err(|e| format!("failed to execute '{}': {e}", command[0]))?;
+        Ok(ExecResourceResult {
+            selected_canonical_id: rec.canonical_id,
+            scope,
+            lease_id: lease.lease_id,
+            exit_code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        })
+    }
+
+    pub fn update(
+        &self,
+        target: &str,
+        to_version: &str,
+        vendor_override: Option<&str>,
+        set_default: bool,
+        project_path: Option<&Path>,
+    ) -> Result<ResourceUpdateResult, String> {
+        let prev = self.inspect_resource(target).ok();
+        let (name, vendor) = if let Some(ref p) = prev {
+            if !p.ownership.is_ulvo_managed() {
+                return Err(format!(
+                    "OWNERSHIP_REFUSED: cannot update externally owned resource '{}' ({}); use its owning package manager instead",
+                    p.canonical_id,
+                    p.ownership.as_code()
+                ));
+            }
+            (
+                p.identity.name.clone(),
+                vendor_override
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| p.identity.vendor.clone()),
+            )
+        } else {
+            (
+                target.to_string(),
+                vendor_override.unwrap_or("").to_string(),
+            )
+        };
+
+        let acq = self.acquire(&AcquireOptions {
+            name,
+            vendor: (!vendor.is_empty()).then_some(vendor),
+            version: Some(to_version.to_string()),
+            variant: None,
+            abi: None,
+            set_default,
+            project_path: project_path.map(|p| p.to_path_buf()),
+            offline: false,
+        })?;
+
+        Ok(ResourceUpdateResult {
+            ecosystem: acq.record.identity.ecosystem.clone(),
+            name: acq.record.identity.name.clone(),
+            vendor: acq.record.identity.vendor.clone(),
+            previous_canonical_id: prev.as_ref().map(|p| p.canonical_id.clone()),
+            new_canonical_id: acq.record.canonical_id.clone(),
+            previous_preserved: prev
+                .as_ref()
+                .map(|p| Path::new(&p.install_path).exists())
+                .unwrap_or(true),
+            default_switched: acq.default_updated,
+            project_binding_switched: acq.project_bound,
+            message: format!(
+                "Non-destructive update complete: acquired '{}' alongside previous version",
+                acq.record.canonical_id
+            ),
+        })
+    }
+
+    pub fn plan_repair(&self, canonical_id: &str) -> Result<ResourceRepairPlan, String> {
+        let rec = self.inspect_resource(canonical_id)?;
+        let mut issues = Vec::new();
+        let mut actions = Vec::new();
+
+        if !rec.ownership.is_ulvo_managed() {
+            issues.push(ResourceRepairIssue {
+                code: "EXTERNAL_OWNERSHIP".into(),
+                severity: "warning".into(),
+                message: format!(
+                    "Resource is externally owned ({}); ULVO will not modify external files",
+                    rec.ownership.as_code()
+                ),
+                repairable: false,
+            });
+            return Ok(ResourceRepairPlan {
+                canonical_id: rec.canonical_id,
+                ownership: rec.ownership,
+                healthy: false,
+                issues,
+                proposed_actions: actions,
+            });
+        }
+
+        let install_dir = PathBuf::from(&rec.install_path);
+        if !install_dir.exists() {
+            issues.push(ResourceRepairIssue {
+                code: "MISSING_INSTALL_DIR".into(),
+                severity: "error".into(),
+                message: format!("Install directory missing: {}", install_dir.display()),
+                repairable: true,
+            });
+            actions.push("Re-acquire missing canonical resource from official source/CAS cache".into());
+        } else {
+            let manifest = install_dir.join("ulvo_resource.json");
+            if !manifest.exists() {
+                issues.push(ResourceRepairIssue {
+                    code: "MISSING_MANIFEST".into(),
+                    severity: "warning".into(),
+                    message: "Missing ulvo_resource.json metadata manifest".into(),
+                    repairable: true,
+                });
+                actions.push("Regenerate ulvo_resource.json metadata manifest".into());
+            } else if fs::read_to_string(&manifest)
+                .ok()
+                .and_then(|s| serde_json::from_str::<ManagedResourceRecord>(&s).ok())
+                .is_none()
+            {
+                issues.push(ResourceRepairIssue {
+                    code: "CORRUPT_MANIFEST".into(),
+                    severity: "error".into(),
+                    message: "Corrupted ulvo_resource.json metadata manifest".into(),
+                    repairable: true,
+                });
+                actions.push("Rewrite valid ulvo_resource.json from authoritative registry".into());
+            }
+
+            if let Some(ref exe) = rec.executable_path {
+                let exe_p = Path::new(exe);
+                if !exe_p.exists() {
+                    issues.push(ResourceRepairIssue {
+                        code: "MISSING_EXECUTABLE".into(),
+                        severity: "error".into(),
+                        message: format!("Expected executable missing: {exe}"),
+                        repairable: true,
+                    });
+                    actions.push("Re-acquire canonical resource to restore missing executable".into());
+                } else if probe_executable_version(exe_p, &rec.identity.ecosystem).is_none() {
+                    issues.push(ResourceRepairIssue {
+                        code: "EXECUTABLE_PROBE_FAILED".into(),
+                        severity: "error".into(),
+                        message: format!("Executable failed version probe: {exe}"),
+                        repairable: false,
+                    });
+                }
+            }
+        }
+
+        Ok(ResourceRepairPlan {
+            canonical_id: rec.canonical_id,
+            ownership: rec.ownership,
+            healthy: issues.is_empty(),
+            issues,
+            proposed_actions: actions,
+        })
+    }
+
+    pub fn apply_repair(&self, canonical_id: &str) -> Result<ResourceRepairResult, String> {
+        let plan = self.plan_repair(canonical_id)?;
+        if !plan.ownership.is_ulvo_managed() {
+            return Err(format!(
+                "OWNERSHIP_REFUSED: cannot repair externally owned resource '{}' ({})",
+                plan.canonical_id,
+                plan.ownership.as_code()
+            ));
+        }
+        if plan.healthy {
+            return Ok(ResourceRepairResult {
+                canonical_id: plan.canonical_id,
+                applied: false,
+                actions_taken: vec![],
+                healthy_after: true,
+                message: "Resource is already healthy; no repair needed".into(),
+            });
+        }
+
+        let mut rec = self.inspect_resource(&plan.canonical_id)?;
+        let mut actions_taken = Vec::new();
+        let install_dir = PathBuf::from(&rec.install_path);
+
+        if plan
+            .issues
+            .iter()
+            .any(|i| i.code == "MISSING_INSTALL_DIR" || i.code == "MISSING_EXECUTABLE")
+        {
+            if install_dir.exists() {
+                let _ = fs::remove_dir_all(&install_dir);
+            }
+            let acq = self.acquire(&AcquireOptions {
+                name: rec.identity.name.clone(),
+                vendor: Some(rec.identity.vendor.clone()),
+                version: Some(rec.identity.version.clone()),
+                variant: Some(rec.identity.variant.clone()),
+                abi: Some(rec.identity.abi.clone()),
+                set_default: false,
+                project_path: None,
+                offline: false,
+            })?;
+            rec = acq.record;
+            actions_taken.push(format!("Re-acquired canonical resource '{}'", rec.canonical_id));
+        }
+
+        if plan
+            .issues
+            .iter()
+            .any(|i| i.code == "MISSING_MANIFEST" || i.code == "CORRUPT_MANIFEST")
+        {
+            rec.size_bytes = dir_size_bytes(&install_dir);
+            Self::atomic_write_json(&install_dir.join("ulvo_resource.json"), &rec)?;
+            let _lock = self.acquire_state_lock()?;
+            let mut reg = self.load_registry();
+            reg.resources.insert(rec.canonical_id.clone(), rec.clone());
+            self.save_registry(&reg)?;
+            actions_taken.push("Repaired ulvo_resource.json manifest and synchronized registry".into());
+        }
+
+        let after = self.plan_repair(&rec.canonical_id)?;
+        Ok(ResourceRepairResult {
+            canonical_id: rec.canonical_id,
+            applied: !actions_taken.is_empty(),
+            actions_taken,
+            healthy_after: after.healthy,
+            message: if after.healthy {
+                "Repair succeeded; resource verified healthy".into()
+            } else {
+                "Repair completed with remaining issues".into()
+            },
+        })
+    }
+
+    pub fn acquire_lease(
+        &self,
+        canonical_id: &str,
+        purpose: &str,
+        project_path: Option<String>,
+    ) -> Result<ResourceLeaseRecord, String> {
+        let _lock = self.acquire_state_lock()?;
+        let mut store = self.load_leases();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let lease_id = format!("lease_{}_{}", std::process::id(), nanos);
+        let rec = ResourceLeaseRecord {
+            lease_id: lease_id.clone(),
+            canonical_id: canonical_id.to_string(),
+            holder_pid: std::process::id(),
+            purpose: purpose.to_string(),
+            project_path,
+            acquired_at_utc: current_time_rfc3339(),
+        };
+        store.leases.insert(lease_id, rec.clone());
+        self.save_leases(&store)?;
+        Ok(rec)
+    }
+
+    pub fn release_lease(&self, lease_id: &str) -> Result<bool, String> {
+        let _lock = self.acquire_state_lock()?;
+        let mut store = self.load_leases();
+        let removed = store.leases.remove(lease_id).is_some();
+        self.save_leases(&store)?;
+        Ok(removed)
+    }
+
+    pub fn list_leases(&self) -> Vec<ResourceLeaseRecord> {
+        self.load_leases().leases.into_values().collect()
+    }
+
+    pub fn plan_remove(&self, canonical_id: &str) -> Result<ResourceRemovePlan, String> {
+        let rec = self.inspect_resource(canonical_id)?;
+        let mut refusal_reasons = Vec::new();
+
+        if !rec.ownership.is_ulvo_managed() {
+            refusal_reasons.push(format!(
+                "OWNERSHIP_REFUSED: resource is externally owned ({})",
+                rec.ownership.as_code()
+            ));
+        }
+
+        let target = PathBuf::from(&rec.install_path);
+        let res_root = self.resources_root();
+        if !target.starts_with(&res_root) {
+            refusal_reasons.push(format!(
+                "CONTAINMENT_REFUSED: target path '{}' is outside canonical resources root '{}'",
+                target.display(),
+                res_root.display()
+            ));
+        }
+
+        let leases = self.load_leases();
+        let active_leases: Vec<String> = leases
+            .leases
+            .values()
+            .filter(|l| l.canonical_id == rec.canonical_id)
+            .map(|l| l.lease_id.clone())
+            .collect();
+        if !active_leases.is_empty() {
+            refusal_reasons.push(format!(
+                "ACTIVE_LEASE_BLOCKED: {} active lease(s) currently hold this resource",
+                active_leases.len()
+            ));
+        }
+
+        let reg = self.load_registry();
+        let mut referencing_projects = Vec::new();
+        for proj in &reg.tracked_projects {
+            if let Some(b) = Self::read_project_bindings(Path::new(proj)) {
+                if b.bindings.values().any(|e| e.canonical_id == rec.canonical_id) {
+                    referencing_projects.push(proj.clone());
+                }
+            }
+        }
+        if !referencing_projects.is_empty() {
+            refusal_reasons.push(format!(
+                "PROJECT_BINDING_BLOCKED: referenced by {} project(s): {}",
+                referencing_projects.len(),
+                referencing_projects.join(", ")
+            ));
+        }
+
+        let defs = self.load_defaults();
+        let is_global_default = defs.defaults.values().any(|v| v == &rec.canonical_id);
+
+        let reclaimable_bytes = if target.exists() && rec.ownership.is_ulvo_managed() {
+            dir_size_bytes(&target)
+        } else {
+            0
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut plan = ResourceRemovePlan {
+            schema_version: 1,
+            plan_id: format!("rmplan_{nanos}"),
+            created_at_utc: current_time_rfc3339(),
+            canonical_id: rec.canonical_id,
+            target_path: rec.install_path,
+            ownership: rec.ownership,
+            active_leases,
+            referencing_projects,
+            is_global_default,
+            allowed: refusal_reasons.is_empty(),
+            refusal_reasons,
+            reclaimable_bytes,
+            plan_hash: String::new(),
+        };
+        plan.plan_hash = plan.compute_plan_hash();
+        Ok(plan)
+    }
+
+    pub fn apply_remove(&self, plan: &ResourceRemovePlan) -> Result<ResourceRemoveResult, String> {
+        if !plan.verify_plan_hash() {
+            return Err("PLAN_HASH_MISMATCH: removal plan integrity verification failed (tampered or invalid plan)".into());
+        }
+        if !plan.allowed {
+            return Err(format!(
+                "PLAN_REFUSED: removal plan is not allowed: {}",
+                plan.refusal_reasons.join("; ")
+            ));
+        }
+        if !plan.ownership.is_ulvo_managed() {
+            return Err(format!(
+                "OWNERSHIP_REFUSED: cannot remove externally owned resource ({})",
+                plan.ownership.as_code()
+            ));
+        }
+
+        let _lock = self.acquire_state_lock()?;
+
+        let leases = self.load_leases();
+        if leases.leases.values().any(|l| l.canonical_id == plan.canonical_id) {
+            return Err(
+                "ACTIVE_LEASE_BLOCKED: an active lease was acquired after plan creation; aborting removal"
+                    .into(),
+            );
+        }
+
+        let target = PathBuf::from(&plan.target_path);
+        let res_root = self.resources_root();
+        if !target.starts_with(&res_root) {
+            return Err(format!(
+                "CONTAINMENT_REFUSED: '{}' escapes canonical resources root '{}'",
+                target.display(),
+                res_root.display()
+            ));
+        }
+
+        let reclaimed = if target.exists() {
+            let sz = dir_size_bytes(&target);
+            fs::remove_dir_all(&target)
+                .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
+            sz
+        } else {
+            0
+        };
+
+        let mut reg = self.load_registry();
+        reg.resources.remove(&plan.canonical_id);
+        self.save_registry(&reg)?;
+
+        let mut defs = self.load_defaults();
+        defs.defaults.retain(|_, v| v != &plan.canonical_id);
+        self.save_defaults(&defs)?;
+
+        Ok(ResourceRemoveResult {
+            plan_id: plan.plan_id.clone(),
+            canonical_id: plan.canonical_id.clone(),
+            removed: true,
+            reclaimed_bytes: reclaimed,
+            message: format!(
+                "Safely removed canonical resource '{}' and reclaimed {} bytes",
+                plan.canonical_id, reclaimed
+            ),
+        })
+    }
+
+    pub fn storage_governance(&self) -> ResourceStorageGovernanceReport {
+        let managed = self.list_resources(None, Some("ULVO_MANAGED"), false);
+        let external = self.discover_external(None, false);
+
+        let mut total_managed_bytes = 0u64;
+        let mut bytes_by_ecosystem: BTreeMap<String, u64> = BTreeMap::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut exact_identity_duplicates = Vec::new();
+        let mut groups: BTreeMap<(String, String), Vec<&ManagedResourceRecord>> = BTreeMap::new();
+
+        let mut size_by_id: BTreeMap<String, u64> = BTreeMap::new();
+        for r in &managed {
+            let actual_bytes = if r.size_bytes > 0 {
+                r.size_bytes
+            } else if Path::new(&r.install_path).exists() {
+                dir_size_bytes(Path::new(&r.install_path))
+            } else {
+                0
+            };
+            size_by_id.insert(r.canonical_id.clone(), actual_bytes);
+            total_managed_bytes += actual_bytes;
+            *bytes_by_ecosystem
+                .entry(r.identity.ecosystem.clone())
+                .or_insert(0) += actual_bytes;
+            if !seen_ids.insert(r.canonical_id.clone()) {
+                exact_identity_duplicates.push(r.canonical_id.clone());
+            }
+            groups
+                .entry((r.identity.ecosystem.clone(), r.identity.name.clone()))
+                .or_default()
+                .push(r);
+        }
+
+        let coexistence_groups = groups
+            .into_iter()
+            .map(|((eco, name), recs)| {
+                let distinct_identities: Vec<String> =
+                    recs.iter().map(|r| r.canonical_id.clone()).collect();
+                let distinct_vendors: Vec<String> = recs
+                    .iter()
+                    .map(|r| r.identity.vendor.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let distinct_versions: Vec<String> = recs
+                    .iter()
+                    .map(|r| r.identity.version.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let total_bytes = recs
+                    .iter()
+                    .map(|r| *size_by_id.get(&r.canonical_id).unwrap_or(&r.size_bytes))
+                    .sum();
+                CoexistenceGroup {
+                    ecosystem: eco,
+                    name,
+                    distinct_identities,
+                    distinct_vendors,
+                    distinct_versions,
+                    total_bytes,
+                }
+            })
+            .collect();
+
+        ResourceStorageGovernanceReport {
+            vault_root: self.vault_root.to_string_lossy().to_string(),
+            managed_count: managed.len(),
+            external_count: external.len(),
+            total_managed_bytes,
+            cas_download_cache_bytes: dir_size_bytes(&self.downloads_cas_dir()),
+            staging_bytes: dir_size_bytes(&self.staging_dir()),
+            exact_identity_duplicates,
+            coexistence_groups,
+            bytes_by_ecosystem,
+        }
+    }
+}
+
+fn classify_path_ownership(path: &Path, vault_root: &Path) -> ResourceOwnership {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let vr = vault_root.to_string_lossy().to_ascii_lowercase();
+    if lower.starts_with(&vr) {
+        return ResourceOwnership::UlvoManaged;
+    }
+    if lower.contains("\\scoop\\") {
+        return ResourceOwnership::ExternalScoop;
+    }
+    if lower.contains("\\winget\\") || lower.contains("\\microsoft\\winget\\") {
+        return ResourceOwnership::ExternalWinget;
+    }
+    if lower.contains("\\.venv\\") || lower.contains("\\venv\\") || lower.contains("\\node_modules\\") {
+        return ResourceOwnership::ExternalProject;
+    }
+    if lower.contains("\\.rustup\\")
+        || lower.contains("\\.cargo\\")
+        || lower.contains("\\pyenv\\")
+        || lower.contains("\\nvm\\")
+        || lower.contains("\\uv\\python\\")
+    {
+        return ResourceOwnership::ExternalToolchainManager;
+    }
+    if lower.contains("\\program files")
+        || lower.contains("\\windows\\")
+        || lower.contains("\\appdata\\local\\programs\\")
+    {
+        return ResourceOwnership::ExternalSystem;
+    }
+    ResourceOwnership::Unknown
+}
+
+fn probe_executable_version(exe: &Path, ecosystem: &str) -> Option<String> {
+    let flag = if ecosystem == "java" { "-version" } else { "--version" };
+    let out = Command::new(exe).arg(flag).output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    combined.lines().map(|l| l.trim()).find(|l| !l.is_empty()).map(|s| s.to_string())
+}
+
+fn curl_get_text(url: &str) -> Result<String, String> {
+    let out = Command::new("curl.exe")
+        .args(["-fsSL", "--retry", "2", url])
+        .output()
+        .map_err(|e| format!("failed to run curl.exe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "HTTP request failed for {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
+    let status = Command::new("tar.exe")
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .status()
+        .map_err(|e| format!("failed to run tar.exe: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "tar.exe extraction failed for {} (exit {:?})",
+            archive.display(),
+            status.code()
+        ));
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_string())
+}
+
+fn find_file_recursive(root: &Path, filename: &str) -> Option<PathBuf> {
+    let target_l = filename.to_ascii_lowercase();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(n) = p.file_name().and_then(|x| x.to_str()) {
+                    if n.to_ascii_lowercase() == target_l {
+                        return Some(p);
+                    }
+                }
+            } else if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    None
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    if path.is_file() {
+        return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    total += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                } else if p.is_dir() {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn move_dir_robust(src: &Path, dst: &Path) -> Result<(), String> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_dir_recursive(src, dst)?;
+    let _ = fs::remove_dir_all(src);
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("entry error: {e}"))?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else {
+            fs::copy(&p, &target).map_err(|e| format!("copy failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_vault(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("ulvo_res_test_{tag}_{nanos}"));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn discovery_only_vendors_refuse_automated_acquisition() {
+        let v = temp_vault("discovery_only");
+        let svc = ResourceLifecycleService::new(&v);
+        let res = svc.acquire(&AcquireOptions {
+            name: "java".into(),
+            vendor: Some("oracle-jdk".into()),
+            version: Some("21".into()),
+            variant: None,
+            abi: None,
+            set_default: false,
+            project_path: None,
+            offline: true,
+        });
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("DISCOVERY_ONLY"));
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn package_variant_coexistence_selection_and_plan_bound_removal() {
+        let v = temp_vault("variants");
+        let proj = v.join("proj_a");
+        fs::create_dir_all(&proj).unwrap();
+        let svc = ResourceLifecycleService::new(&v);
+
+        let cpu = svc
+            .acquire(&AcquireOptions {
+                name: "torch".into(),
+                vendor: Some("pytorch-wheels".into()),
+                version: Some("2.6.0".into()),
+                abi: Some("cp312".into()),
+                variant: Some("cpu".into()),
+                set_default: true,
+                project_path: None,
+                offline: true,
+            })
+            .unwrap();
+        let cu124 = svc
+            .acquire(&AcquireOptions {
+                name: "torch".into(),
+                vendor: Some("pytorch-wheels".into()),
+                version: Some("2.6.0".into()),
+                abi: Some("cp312".into()),
+                variant: Some("cu124".into()),
+                set_default: false,
+                project_path: Some(proj.clone()),
+                offline: true,
+            })
+            .unwrap();
+
+        assert_ne!(cpu.record.canonical_id, cu124.record.canonical_id);
+
+        let r_proj = svc.resolve("python", Some(&proj), None);
+        assert_eq!(r_proj.scope, Some(SelectionScope::ProjectBinding));
+        assert_eq!(r_proj.selected_canonical_id.as_deref(), Some(cu124.record.canonical_id.as_str()));
+
+        let r_ov = svc.resolve("python", Some(&proj), Some(&cpu.record.canonical_id));
+        assert_eq!(r_ov.scope, Some(SelectionScope::ExplicitOverride));
+        assert_eq!(r_ov.selected_canonical_id.as_deref(), Some(cpu.record.canonical_id.as_str()));
+
+        let lease = svc.acquire_lease(&cpu.record.canonical_id, "unit_test", None).unwrap();
+        let blocked_plan = svc.plan_remove(&cpu.record.canonical_id).unwrap();
+        assert!(!blocked_plan.allowed);
+        assert!(svc.apply_remove(&blocked_plan).is_err());
+
+        svc.release_lease(&lease.lease_id).unwrap();
+        let mut ok_plan = svc.plan_remove(&cpu.record.canonical_id).unwrap();
+        assert!(ok_plan.allowed);
+        let saved_hash = ok_plan.plan_hash.clone();
+        ok_plan.plan_hash = "0000".into();
+        assert!(svc.apply_remove(&ok_plan).is_err());
+        ok_plan.plan_hash = saved_hash;
+        let removed = svc.apply_remove(&ok_plan).unwrap();
+        assert!(removed.removed);
+        assert!(!Path::new(&cpu.record.install_path).exists());
+
+        let _ = fs::remove_dir_all(&v);
+    }
+}

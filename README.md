@@ -11,6 +11,7 @@ ULVO centralizes language runtimes and shared dependency caches in a canonical l
 
 ## Key Capabilities
 
+- **Universal Resource Lifecycle Management (`ulvo resource`)**: Acquire, verify, coexist, select, update, repair, and safely remove multi-version, multi-vendor runtimes and JDKs (Python, Eclipse Temurin, Amazon Corretto, Azul Zulu, Node.js, and CPU/CUDA package variants) with honest `DISCOVERY_ONLY` governance for license-gated vendors and strict ownership protection for external tools.
 - **Canonical Runtime Vault & Deduplication**: Centralize Python and multi-ecosystem toolchains in a single content-addressable store instead of duplicating environments across every repository.
 - **Session-Scoped Execution & Reuse**: Materialize disposable scratch environments (`ulvo run`, `ulvo session start/exec/close`) with automatic cleanup and zero permanent `.venv` clutter in target projects.
 - **Fail-Closed Reclamation Safety**: Preview every reclamation plan before execution; stale, mismatched, or unapproved plans are rejected and unrelated files are preserved.

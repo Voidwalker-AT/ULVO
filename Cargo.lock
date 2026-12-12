@@ -4083,8 +4083,9 @@ dependencies = [
 
 [[package]]
 name = "ulvo-adapters"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "toml 0.8.2",
@@ -4093,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "ulvo-agent"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "clap",
  "serde",
@@ -4106,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "ulvo-cli"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -4119,16 +4120,17 @@ dependencies = [
 
 [[package]]
 name = "ulvo-core"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "toml 0.8.2",
 ]
 
 [[package]]
 name = "ulvo-desktop"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4143,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "ulvo-discovery"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4154,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "ulvo-services"
-version = "1.4.0"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
