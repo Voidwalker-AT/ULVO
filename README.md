@@ -40,14 +40,22 @@ scoop bucket add ulvo-utavo https://github.com/Voidwalker-AT/scoop-bucket
 scoop install ulvo-utavo/ulvo
 ```
 
-### Windows Installer & Portable ZIP
+### Portable Archive (GitHub Releases ? Windows x64)
 
-Download the latest release from [GitHub Releases](https://github.com/Voidwalker-AT/ULVO/releases/tag/v1.5.3) and verify against `SHA256SUMS.txt`:
+Download `v1.6.3` from [GitHub Releases](https://github.com/Voidwalker-AT/ULVO/releases/tag/v1.6.3) and verify against `SHA256SUMS.txt`:
 
-- **Installer (per-user, unsigned)**: `ULVO-v1.5.3-windows-x64-setup.exe`
-- **Portable Archive**: `ULVO-v1.5.3-windows-x64-portable.zip` (contains `ulvo.exe`, `ulvo-agent.exe`, `ulvo-desktop.exe`, and `WebView2Loader.dll`)
+- **Portable Archive**: `ULVO-v1.6.3-windows-x64-portable.zip` (contains `ulvo.exe`, `ulvo-agent.exe`, and `ulvo-desktop.exe`)
 
-> **WinGet**: Submission PR [`microsoft/winget-pkgs#503310`](https://github.com/microsoft/winget-pkgs/pull/503310) has passed automated validation and is awaiting community review.
+### Upgrade, Uninstall & Package Manager Ownership
+
+- **Upgrade (Scoop)**: `scoop update && scoop update ulvo`
+- **Uninstall (Scoop)**: `scoop uninstall ulvo` (preserves your canonical vault and configuration)
+- **Ownership check**: Run `Get-Command ulvo,ulvo-agent -All` in PowerShell to confirm a single package manager owns your binaries. Do not install duplicate copies via multiple package managers.
+
+### Pending Distribution Channels
+
+- **WinGet (`VoidwalkerAT.ULVO` `1.6.3`)**: Updated in [`microsoft/winget-pkgs#503310`](https://github.com/microsoft/winget-pkgs/pull/503310); pending CLA acceptance and community moderator review (not yet in the public WinGet index).
+- **Chocolatey (`ulvo` `1.6.3`)**: Package prepared; pending Chocolatey Community Repository submission.
 
 ---
 
