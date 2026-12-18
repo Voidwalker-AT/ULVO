@@ -40,7 +40,7 @@ scoop bucket add ulvo-utavo https://github.com/Voidwalker-AT/scoop-bucket
 scoop install ulvo-utavo/ulvo
 ```
 
-### Portable Archive (GitHub Releases ? Windows x64)
+### Portable Archive (GitHub Releases - Windows x64)
 
 Download `v1.6.3` from [GitHub Releases](https://github.com/Voidwalker-AT/ULVO/releases/tag/v1.6.3) and verify against `SHA256SUMS.txt`:
 
