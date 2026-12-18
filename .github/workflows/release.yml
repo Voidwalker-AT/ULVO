@@ -122,9 +122,12 @@ jobs:
           }
           & (Join-Path $instDir "ulvo.exe") --version
           & (Join-Path $instDir "ulvo-agent.exe") --version
-          & (Join-Path $instDir "ulvo.exe") doctor --json | Out-Null
+          & (Join-Path $instDir "ulvo.exe") catalog search pytorch --json | Out-Null
+          & (Join-Path $instDir "ulvo.exe") telemetry status --json | Out-Null
+          & (Join-Path $instDir "ulvo.exe") legal privacy | Out-Null
           $u = Start-Process -FilePath (Join-Path $instDir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "ULVO silent uninstall failed with exit code $($u.ExitCode)" }
+          for ($i = 0; $i -lt 10 -and (Test-Path (Join-Path $instDir "ulvo.exe")); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path (Join-Path $instDir "ulvo.exe")) { throw "ulvo.exe remained after silent uninstall" }
 
       - name: Distribution acceptance smoke test
