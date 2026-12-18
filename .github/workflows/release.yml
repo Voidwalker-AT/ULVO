@@ -70,21 +70,62 @@ jobs:
           Pop-Location
           cargo build --release -p ulvo-desktop --features custom-protocol
 
+      - name: Verify ULVO packaging contract
+        shell: pwsh
+        run: python scripts/test_ulvo_packaging_contract.py
+
       - name: Stage portable ZIP, Inno Setup x64 installer, and SHA256SUMS
         shell: pwsh
         run: |
-          $ver = if ("${{ github.ref }}".StartsWith("refs/tags/v")) { "${{ github.ref_name }}" } else { "v1.5.0-ci" }
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $ver = if ("${{ github.ref }}".StartsWith("refs/tags/v")) { "${{ github.ref_name }}" } else { "v${cargoVer}" }
+          $verNoV = $ver.TrimStart("v")
           New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
           Copy-Item target/release/ulvo.exe, target/release/ulvo-agent.exe, target/release/ulvo-desktop.exe, README.md, LICENSE, TERMS_OF_USE.md, PRIVACY_POLICY.md, TELEMETRY.md, THIRD_PARTY_NOTICES.md dist/stage/
           if (Test-Path target/release/WebView2Loader.dll) { Copy-Item target/release/WebView2Loader.dll dist/stage/ }
           Compress-Archive -Path dist/stage/* -DestinationPath "dist/ULVO-${ver}-windows-x64-portable.zip" -Force
-          if (Test-Path installer/ulvo_installer.iss) {
-            iscc installer/ulvo_installer.iss
+
+          if (-not (Test-Path installer/ulvo_installer.iss)) {
+            throw "Missing authoritative Inno Setup script: installer/ulvo_installer.iss"
           }
-          Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            throw "Inno Setup 6 compiler (ISCC.exe) is required to build ULVO Windows installer"
+          }
+          & $iscc "/DAppVersion=$verNoV" installer/ulvo_installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+          $setupExe = "dist/ULVO-${ver}-windows-x64-setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer was not produced: $setupExe"
+          }
+
+          Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
-          } | Set-Content dist/SHA256SUMS.txt
+          } | Set-Content -Encoding utf8 dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Silent Windows installer install, CLI smoke & uninstall verification
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist -Filter "ULVO-*-windows-x64-setup.exe" | Select-Object -First 1)
+          if (-not $setup) { throw "No ULVO setup.exe found in dist/" }
+          $instDir = Join-Path "${{ runner.temp }}" "ulvo_ci_setup_smoke"
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=`"$instDir`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "ULVO silent install failed with exit code $($p.ExitCode)" }
+          foreach ($f in @("ulvo.exe", "ulvo-agent.exe", "ulvo-desktop.exe", "unins000.exe")) {
+            if (-not (Test-Path (Join-Path $instDir $f))) { throw "Installed file missing: $f" }
+          }
+          & (Join-Path $instDir "ulvo.exe") --version
+          & (Join-Path $instDir "ulvo-agent.exe") --version
+          & (Join-Path $instDir "ulvo.exe") doctor --json | Out-Null
+          $u = Start-Process -FilePath (Join-Path $instDir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "ULVO silent uninstall failed with exit code $($u.ExitCode)" }
+          if (Test-Path (Join-Path $instDir "ulvo.exe")) { throw "ulvo.exe remained after silent uninstall" }
 
       - name: Distribution acceptance smoke test
         shell: pwsh

@@ -35,21 +35,32 @@ ULVO centralizes language runtimes and shared dependency caches in a canonical l
 
 ## Installation (Windows x64)
 
-### Scoop (Recommended for CLI + Desktop)
+### Windows Installer (Recommended ? No Scoop or Git Required)
+
+Download and run the standalone per-user Windows x64 installer from [GitHub Releases (`v1.6.4`)](https://github.com/Voidwalker-AT/ULVO/releases/tag/v1.6.4):
+
+- **Direct Download**: [`ULVO-v1.6.4-windows-x64-setup.exe`](https://github.com/Voidwalker-AT/ULVO/releases/download/v1.6.4/ULVO-v1.6.4-windows-x64-setup.exe)
+- **Checksums**: [`SHA256SUMS.txt`](https://github.com/Voidwalker-AT/ULVO/releases/download/v1.6.4/SHA256SUMS.txt)
+
+The installer sets up `ulvo.exe`, `ulvo-agent.exe`, `ulvo-desktop.exe` (ULVO Control Center), Start Menu shortcuts, optional Desktop icon, and deduplicated user `PATH` integration without requiring administrator privileges. Upgrading preserves your existing ULVO vault and configuration, and uninstalling removes only application files and its `PATH` entry.
+
+> **Unsigned Installer Notice**: `ULVO-v1.6.4-windows-x64-setup.exe` is an unsigned open-source installer. Windows SmartScreen may show a prompt on first run; verify the SHA-256 hash against `SHA256SUMS.txt` before proceeding.
+
+### Scoop (CLI + Desktop)
 
 ```powershell
-scoop bucket add ulvo-utavo https://github.com/Voidwalker-AT/scoop-bucket
-scoop install ulvo-utavo/ulvo
+scoop bucket add voidwalker-at https://github.com/Voidwalker-AT/scoop-bucket
+scoop install voidwalker-at/ulvo
 ```
 
-### Windows Installer & Portable ZIP
+### Portable ZIP
 
-Download the latest release from [GitHub Releases](https://github.com/Voidwalker-AT/ULVO/releases/tag/v1.5.3) and verify against `SHA256SUMS.txt`:
+Download [`ULVO-v1.6.4-windows-x64-portable.zip`](https://github.com/Voidwalker-AT/ULVO/releases/download/v1.6.4/ULVO-v1.6.4-windows-x64-portable.zip) (contains `ulvo.exe`, `ulvo-agent.exe`, `ulvo-desktop.exe`, `WebView2Loader.dll`, and legal notices) and verify against `SHA256SUMS.txt`.
 
-- **Installer (per-user, unsigned)**: `ULVO-v1.5.3-windows-x64-setup.exe`
-- **Portable Archive**: `ULVO-v1.5.3-windows-x64-portable.zip` (contains `ulvo.exe`, `ulvo-agent.exe`, `ulvo-desktop.exe`, and `WebView2Loader.dll`)
+### WinGet & Chocolatey Status
 
-> **WinGet**: Submission PR [`microsoft/winget-pkgs#503310`](https://github.com/microsoft/winget-pkgs/pull/503310) has passed automated validation and is awaiting community review.
+- **WinGet (`VoidwalkerAT.ULVO`)**: Submission PR [`microsoft/winget-pkgs#503310`](https://github.com/microsoft/winget-pkgs/pull/503310) tracks the `v1.6.4` `setup.exe` manifest and is pending upstream community review/merge.
+- **Chocolatey**: A thin package definition wrapping `ULVO-v1.6.4-windows-x64-setup.exe` is prepared; public publication on Chocolatey Community Repository requires operator submission.
 
 ---
 
