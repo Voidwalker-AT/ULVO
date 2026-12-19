@@ -1,12 +1,16 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tauri::State;
 use ulvo_core::{
     DistributionDescriptor, ManagedResourceRecord, ResourceRemovePlan, ResourceRemoveResult,
     ResourceRepairPlan, ResourceRepairResult, ResourceStorageGovernanceReport,
     ResourceUpdateResult, SelectionResolution,
 };
-use ulvo_services::{AcquireOptions, AcquireResult};
+use ulvo_services::{AcquireOptions, AcquireResult, ResourceLifecycleService};
 use crate::DesktopState;
+
+fn resolve_vault_root_unlocked() -> Result<PathBuf, String> {
+    ulvo_adapters::resolve_paths(None, None).map(|p| p.vault_root)
+}
 
 #[tauri::command]
 pub fn resource_list(
@@ -50,36 +54,60 @@ pub fn resource_select_global(
     svc.resources().select_global(&canonical_id)
 }
 
+/// L08: Runs acquisition off the main/UI thread without holding DesktopState.services mutex.
 #[tauri::command]
-pub fn resource_acquire(
-    state: State<'_, DesktopState>,
+pub async fn resource_acquire(
     name: String,
     vendor: Option<String>,
     version: Option<String>,
     set_default: Option<bool>,
 ) -> Result<AcquireResult, String> {
-    let svc = state.services.lock().map_err(|_| "services lock poisoned".to_string())?;
-    svc.resources().acquire(&AcquireOptions {
-        name,
-        vendor,
-        version,
-        abi: None,
-        variant: None,
-        set_default: set_default.unwrap_or(false),
-        project_path: None,
-        offline: false,
+    let vault_root = resolve_vault_root_unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        ResourceLifecycleService::new(&vault_root).acquire(&AcquireOptions {
+            name,
+            vendor,
+            version,
+            abi: None,
+            variant: None,
+            set_default: set_default.unwrap_or(false),
+            project_path: None,
+            offline: false,
+        })
     })
+    .await
+    .map_err(|e| format!("Acquire task join error: {e}"))?
 }
 
+/// L08: Runs update off the main/UI thread without holding DesktopState.services mutex.
 #[tauri::command]
-pub fn resource_update(
-    state: State<'_, DesktopState>,
+pub async fn resource_update(
     target: String,
     to_version: String,
     set_default: Option<bool>,
 ) -> Result<ResourceUpdateResult, String> {
+    let vault_root = resolve_vault_root_unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        ResourceLifecycleService::new(&vault_root).update(
+            &target,
+            &to_version,
+            None,
+            set_default.unwrap_or(false),
+            None,
+        )
+    })
+    .await
+    .map_err(|e| format!("Update task join error: {e}"))?
+}
+
+/// L01: Read-only verification command.
+#[tauri::command]
+pub fn resource_verify(
+    state: State<'_, DesktopState>,
+    canonical_id: String,
+) -> Result<ResourceRepairPlan, String> {
     let svc = state.services.lock().map_err(|_| "services lock poisoned".to_string())?;
-    svc.resources().update(&target, &to_version, None, set_default.unwrap_or(false), None)
+    svc.resources().verify_resource(&canonical_id)
 }
 
 #[tauri::command]
@@ -91,13 +119,39 @@ pub fn resource_repair_plan(
     svc.resources().plan_repair(&canonical_id)
 }
 
+/// L01: Strictly non-destructive metadata repair command.
 #[tauri::command]
-pub fn resource_repair_apply(
+pub fn resource_repair_metadata(
     state: State<'_, DesktopState>,
     canonical_id: String,
 ) -> Result<ResourceRepairResult, String> {
     let svc = state.services.lock().map_err(|_| "services lock poisoned".to_string())?;
-    svc.resources().apply_repair(&canonical_id)
+    svc.resources().repair_metadata(&canonical_id)
+}
+
+/// L01/L08: Explicit rollback-safe installation replacement, off the services mutex.
+#[tauri::command]
+pub async fn resource_replace_installation(
+    canonical_id: String,
+    offline: Option<bool>,
+) -> Result<ResourceRepairResult, String> {
+    let vault_root = resolve_vault_root_unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        ResourceLifecycleService::new(&vault_root)
+            .replace_installation(&canonical_id, offline.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("Replace installation task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn resource_repair_apply(canonical_id: String) -> Result<ResourceRepairResult, String> {
+    let vault_root = resolve_vault_root_unlocked()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        ResourceLifecycleService::new(&vault_root).apply_repair(&canonical_id)
+    })
+    .await
+    .map_err(|e| format!("Repair task join error: {e}"))?
 }
 
 #[tauri::command]

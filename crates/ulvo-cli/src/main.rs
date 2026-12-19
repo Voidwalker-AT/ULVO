@@ -1,3 +1,4 @@
+mod branding;
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use ulvo_core::VaultRegistry;
@@ -35,6 +36,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Render the adaptive ULVO brand logo (5-tier terminal capability support)
+    Logo {
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        plain: bool,
+    },
     /// Concise local status and getting-started guidance; no discovery scan
     Status,
     /// List recorded projects without scanning or updating the registry
@@ -706,6 +714,22 @@ fn run(cli: Cli) -> Result<i32, String> {
         other => other,
     };
     match command {
+        Commands::Logo { tier, plain } => {
+            let resolved = branding::detect_terminal_tier(tier.as_deref(), plain);
+            let ver = env!("CARGO_PKG_VERSION");
+            if cli.json {
+                let payload = serde_json::json!({
+                    "product": "ULVO",
+                    "version": ver,
+                    "tier": resolved,
+                    "lines": branding::render_ulvo_icon_lines(resolved),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+            } else {
+                println!("{}", branding::render_ulvo_logo_banner(resolved, ver));
+            }
+            Ok(0)
+        }
         Commands::Status => daily::status(&paths.vault_root, cli.json),
         Commands::Ls => daily::list(&paths.vault_root, cli.json),
         Commands::Ps => daily::processes(&paths.vault_root, cli.json),

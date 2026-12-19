@@ -1014,6 +1014,7 @@ impl ResourceLifecycleService {
         }
 
         let final_exe = target_dir.join("python.exe");
+        let final_ver_out = verify_final_installed_executable(&final_exe, "python")?;
         let size_bytes = dir_size_bytes(&target_dir);
         let record = ManagedResourceRecord {
             canonical_id: identity.canonical_id(),
@@ -1022,7 +1023,7 @@ impl ResourceLifecycleService {
             install_path: target_dir.to_string_lossy().to_string(),
             executable_path: Some(final_exe.to_string_lossy().to_string()),
             verified: true,
-            verification_output: Some(ver_out),
+            verification_output: Some(final_ver_out),
             archive_sha256: Some(exe_sha),
             size_bytes,
             acquired_at_utc: current_time_rfc3339(),
@@ -1189,6 +1190,7 @@ impl ResourceLifecycleService {
         }
 
         let final_exe = target_dir.join("bin").join("java.exe");
+        let final_ver_out = verify_final_installed_executable(&final_exe, "java")?;
         let size_bytes = dir_size_bytes(&target_dir);
         let record = ManagedResourceRecord {
             canonical_id: identity.canonical_id(),
@@ -1197,7 +1199,7 @@ impl ResourceLifecycleService {
             install_path: target_dir.to_string_lossy().to_string(),
             executable_path: Some(final_exe.to_string_lossy().to_string()),
             verified: true,
-            verification_output: Some(ver_out),
+            verification_output: Some(final_ver_out),
             archive_sha256: Some(expected_sha256),
             size_bytes,
             acquired_at_utc: current_time_rfc3339(),
@@ -1314,6 +1316,7 @@ impl ResourceLifecycleService {
         }
 
         let final_exe = target_dir.join("node.exe");
+        let final_ver_out = verify_final_installed_executable(&final_exe, "node")?;
         let size_bytes = dir_size_bytes(&target_dir);
         let record = ManagedResourceRecord {
             canonical_id: identity.canonical_id(),
@@ -1322,7 +1325,7 @@ impl ResourceLifecycleService {
             install_path: target_dir.to_string_lossy().to_string(),
             executable_path: Some(final_exe.to_string_lossy().to_string()),
             verified: true,
-            verification_output: Some(ver_out),
+            verification_output: Some(final_ver_out),
             archive_sha256: Some(expected_sha256),
             size_bytes,
             acquired_at_utc: current_time_rfc3339(),
@@ -1955,56 +1958,22 @@ impl ResourceLifecycleService {
         })
     }
 
-    pub fn apply_repair(&self, canonical_id: &str) -> Result<ResourceRepairResult, String> {
+    pub fn verify_resource(&self, canonical_id: &str) -> Result<ResourceRepairPlan, String> {
+        self.plan_repair(canonical_id)
+    }
+
+    pub fn repair_metadata(&self, canonical_id: &str) -> Result<ResourceRepairResult, String> {
         let plan = self.plan_repair(canonical_id)?;
         if !plan.ownership.is_ulvo_managed() {
-            return Err(format!(
-                "OWNERSHIP_REFUSED: cannot repair externally owned resource '{}' ({})",
-                plan.canonical_id,
-                plan.ownership.as_code()
-            ));
+            return Err(format!("OWNERSHIP_REFUSED: cannot repair externally owned resource '{}' ({})", plan.canonical_id, plan.ownership.as_code()));
         }
-        if plan.healthy {
-            return Ok(ResourceRepairResult {
-                canonical_id: plan.canonical_id,
-                applied: false,
-                actions_taken: vec![],
-                healthy_after: true,
-                message: "Resource is already healthy; no repair needed".into(),
-            });
-        }
-
         let mut rec = self.inspect_resource(&plan.canonical_id)?;
-        let mut actions_taken = Vec::new();
         let install_dir = PathBuf::from(&rec.install_path);
-
-        if plan
-            .issues
-            .iter()
-            .any(|i| i.code == "MISSING_INSTALL_DIR" || i.code == "MISSING_EXECUTABLE")
-        {
-            if install_dir.exists() {
-                let _ = fs::remove_dir_all(&install_dir);
-            }
-            let acq = self.acquire(&AcquireOptions {
-                name: rec.identity.name.clone(),
-                vendor: Some(rec.identity.vendor.clone()),
-                version: Some(rec.identity.version.clone()),
-                variant: Some(rec.identity.variant.clone()),
-                abi: Some(rec.identity.abi.clone()),
-                set_default: false,
-                project_path: None,
-                offline: false,
-            })?;
-            rec = acq.record;
-            actions_taken.push(format!("Re-acquired canonical resource '{}'", rec.canonical_id));
+        if !install_dir.exists() {
+            return Err(format!("METADATA_REPAIR_REFUSED: install directory '{}' is missing; use replace_installation to reinstall", install_dir.display()));
         }
-
-        if plan
-            .issues
-            .iter()
-            .any(|i| i.code == "MISSING_MANIFEST" || i.code == "CORRUPT_MANIFEST")
-        {
+        let mut actions_taken = Vec::new();
+        if plan.issues.iter().any(|i| i.code == "MISSING_MANIFEST" || i.code == "CORRUPT_MANIFEST") {
             rec.size_bytes = dir_size_bytes(&install_dir);
             Self::atomic_write_json(&install_dir.join("ulvo_resource.json"), &rec)?;
             let _lock = self.acquire_state_lock()?;
@@ -2013,45 +1982,173 @@ impl ResourceLifecycleService {
             self.save_registry(&reg)?;
             actions_taken.push("Repaired ulvo_resource.json manifest and synchronized registry".into());
         }
-
         let after = self.plan_repair(&rec.canonical_id)?;
         Ok(ResourceRepairResult {
             canonical_id: rec.canonical_id,
             applied: !actions_taken.is_empty(),
             actions_taken,
             healthy_after: after.healthy,
-            message: if after.healthy {
-                "Repair succeeded; resource verified healthy".into()
-            } else {
-                "Repair completed with remaining issues".into()
-            },
+            message: if after.healthy { "Metadata repair succeeded; resource verified healthy".into() } else { "Metadata repair completed with remaining non-metadata issues".into() },
         })
     }
 
-    pub fn acquire_lease(
-        &self,
-        canonical_id: &str,
-        purpose: &str,
-        project_path: Option<String>,
-    ) -> Result<ResourceLeaseRecord, String> {
+    pub fn replace_installation(&self, canonical_id: &str, offline: bool) -> Result<ResourceRepairResult, String> {
+        let rec = self.inspect_resource(canonical_id)?;
+        if !rec.ownership.is_ulvo_managed() {
+            return Err(format!("OWNERSHIP_REFUSED: cannot replace externally owned resource '{}' ({})", rec.canonical_id, rec.ownership.as_code()));
+        }
+        let install_dir = PathBuf::from(&rec.install_path);
+        let res_root = self.resources_root();
+        if !install_dir.starts_with(&res_root) {
+            return Err(format!("CONTAINMENT_REFUSED: '{}' escapes canonical resources root '{}'", install_dir.display(), res_root.display()));
+        }
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let quarantine_dir = self.vault_root.join("quarantine").join(format!("replace_{nanos}"));
+        let mut quarantined = false;
+        if install_dir.exists() {
+            if let Some(parent) = quarantine_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("cannot create quarantine dir: {e}"))?;
+            }
+            fs::rename(&install_dir, &quarantine_dir).map_err(|e| format!("QUARANTINE_FAILED: {e}"))?;
+            quarantined = true;
+            self.append_recovery_journal(&serde_json::json!({
+                "ts_utc": current_time_rfc3339(), "op": "replace_installation", "state": "QUARANTINED",
+                "canonical_id": rec.canonical_id, "original_path": install_dir.to_string_lossy(),
+                "quarantine_path": quarantine_dir.to_string_lossy(),
+            }));
+        }
+        let acq_res = self.acquire(&AcquireOptions {
+            name: rec.identity.name.clone(), vendor: Some(rec.identity.vendor.clone()),
+            version: Some(rec.identity.version.clone()), variant: Some(rec.identity.variant.clone()),
+            abi: Some(rec.identity.abi.clone()), set_default: false, project_path: None, offline,
+        });
+        match acq_res {
+            Ok(acq) => {
+                if quarantined && quarantine_dir.exists() {
+                    let _ = fs::remove_dir_all(&quarantine_dir);
+                    self.append_recovery_journal(&serde_json::json!({
+                        "ts_utc": current_time_rfc3339(), "op": "replace_installation", "state": "COMMITTED_PURGED",
+                        "canonical_id": acq.record.canonical_id,
+                    }));
+                }
+                let after = self.plan_repair(&acq.record.canonical_id)?;
+                Ok(ResourceRepairResult {
+                    canonical_id: acq.record.canonical_id.clone(), applied: true,
+                    actions_taken: vec![format!("Replaced canonical installation '{}' with rollback-safe quarantine", acq.record.canonical_id)],
+                    healthy_after: after.healthy,
+                    message: if after.healthy { "Replacement succeeded; resource verified healthy".into() } else { "Replacement completed with remaining issues".into() },
+                })
+            }
+            Err(err) => {
+                if quarantined && quarantine_dir.exists() {
+                    if install_dir.exists() { let _ = fs::remove_dir_all(&install_dir); }
+                    let ok = fs::rename(&quarantine_dir, &install_dir).is_ok();
+                    self.append_recovery_journal(&serde_json::json!({
+                        "ts_utc": current_time_rfc3339(), "op": "replace_installation",
+                        "state": if ok { "ROLLED_BACK" } else { "ROLLBACK_FAILED" },
+                        "canonical_id": rec.canonical_id, "error": err,
+                    }));
+                }
+                Err(format!("REPLACE_INSTALLATION_FAILED (previous installation preserved): {err}"))
+            }
+        }
+    }
+
+    pub fn apply_repair(&self, canonical_id: &str) -> Result<ResourceRepairResult, String> {
+        let plan = self.plan_repair(canonical_id)?;
+        if !plan.ownership.is_ulvo_managed() {
+            return Err(format!("OWNERSHIP_REFUSED: cannot repair externally owned resource '{}' ({})", plan.canonical_id, plan.ownership.as_code()));
+        }
+        if plan.healthy {
+            return Ok(ResourceRepairResult {
+                canonical_id: plan.canonical_id, applied: false, actions_taken: vec![],
+                healthy_after: true, message: "Resource is already healthy; no repair needed".into(),
+            });
+        }
+        if plan.issues.iter().any(|i| i.code == "MISSING_INSTALL_DIR" || i.code == "MISSING_EXECUTABLE") {
+            return self.replace_installation(&plan.canonical_id, false);
+        }
+        if plan.issues.iter().any(|i| i.code == "MISSING_MANIFEST" || i.code == "CORRUPT_MANIFEST") {
+            return self.repair_metadata(&plan.canonical_id);
+        }
+        let after = self.plan_repair(&plan.canonical_id)?;
+        Ok(ResourceRepairResult {
+            canonical_id: plan.canonical_id, applied: false, actions_taken: vec![],
+            healthy_after: after.healthy,
+            message: "No automatic non-destructive repair actions available for remaining issues".into(),
+        })
+    }
+
+    fn append_recovery_journal(&self, entry: &serde_json::Value) {
+        let qdir = self.vault_root.join("quarantine");
+        if fs::create_dir_all(&qdir).is_err() { return; }
+        let jpath = qdir.join("recovery_journal.jsonl");
+        let mut lines: Vec<String> = fs::read_to_string(&jpath).ok().map(|s| s.lines().map(|l| l.to_string()).collect()).unwrap_or_default();
+        if let Ok(encoded) = serde_json::to_string(entry) { lines.push(encoded); }
+        if lines.len() > 200 { lines = lines.split_off(lines.len() - 200); }
+        let _ = fs::write(&jpath, format!("{}\n", lines.join("\n")));
+    }
+
+    fn evaluate_tracked_project_references(canonical_id: &str, tracked_projects: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+        let mut refs = Vec::new();
+        let mut unknown = Vec::new();
+        for proj in tracked_projects {
+            match Self::read_project_bindings_strict(Path::new(proj)) {
+                Ok(Some(b)) => {
+                    if b.bindings.values().any(|e| e.canonical_id == canonical_id) { refs.push(proj.clone()); }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    unknown.push(format!("UNKNOWN_REFERENCE_STATE: cannot verify tracked project '{proj}': {reason}"));
+                }
+            }
+        }
+        (refs, unknown)
+    }
+
+    pub fn acquire_lease(&self, canonical_id: &str, purpose: &str, project_path: Option<String>) -> Result<ResourceLeaseRecord, String> {
         let _lock = self.acquire_state_lock()?;
+        let reg = self.load_registry_strict()?;
+        if !reg.resources.contains_key(canonical_id) {
+            return Err(format!("RESOURCE_NOT_FOUND: cannot acquire lease for unregistered resource '{canonical_id}'"));
+        }
         let mut store = self.load_leases_strict()?;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let lease_id = format!("lease_{}_{}", std::process::id(), nanos);
         let rec = ResourceLeaseRecord {
-            lease_id: lease_id.clone(),
-            canonical_id: canonical_id.to_string(),
-            holder_pid: std::process::id(),
-            purpose: purpose.to_string(),
-            project_path,
-            acquired_at_utc: current_time_rfc3339(),
+            lease_id: lease_id.clone(), canonical_id: canonical_id.to_string(),
+            holder_pid: std::process::id(), purpose: purpose.to_string(),
+            project_path, acquired_at_utc: current_time_rfc3339(),
         };
         store.leases.insert(lease_id, rec.clone());
         self.save_leases(&store)?;
         Ok(rec)
+    }
+
+    pub fn resolve_and_lease(
+        &self, ecosystem: &str, project_path: Option<&Path>, override_id: Option<&str>, purpose: &str,
+    ) -> Result<(SelectionResolution, Option<ResourceLeaseRecord>), String> {
+        let _lock = self.acquire_state_lock()?;
+        let resolution = self.resolve(ecosystem, project_path, override_id);
+        let Some(ref selected_id) = resolution.selected_canonical_id else {
+            return Ok((resolution, None));
+        };
+        let reg = self.load_registry_strict()?;
+        if !reg.resources.contains_key(selected_id) {
+            return Ok((resolution, None));
+        }
+        let mut store = self.load_leases_strict()?;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let lease_id = format!("lease_{}_{}", std::process::id(), nanos);
+        let lease = ResourceLeaseRecord {
+            lease_id: lease_id.clone(), canonical_id: selected_id.clone(),
+            holder_pid: std::process::id(), purpose: purpose.to_string(),
+            project_path: project_path.map(|p| p.to_string_lossy().to_string()),
+            acquired_at_utc: current_time_rfc3339(),
+        };
+        store.leases.insert(lease_id, lease.clone());
+        self.save_leases(&store)?;
+        Ok((resolution, Some(lease)))
     }
 
     pub fn release_lease(&self, lease_id: &str) -> Result<bool, String> {
@@ -2069,82 +2166,34 @@ impl ResourceLifecycleService {
     pub fn plan_remove(&self, canonical_id: &str) -> Result<ResourceRemovePlan, String> {
         let rec = self.inspect_resource(canonical_id)?;
         let mut refusal_reasons = Vec::new();
-
         if !rec.ownership.is_ulvo_managed() {
-            refusal_reasons.push(format!(
-                "OWNERSHIP_REFUSED: resource is externally owned ({})",
-                rec.ownership.as_code()
-            ));
+            refusal_reasons.push(format!("OWNERSHIP_REFUSED: resource is externally owned ({})", rec.ownership.as_code()));
         }
-
         let target = PathBuf::from(&rec.install_path);
         let res_root = self.resources_root();
         if !target.starts_with(&res_root) {
-            refusal_reasons.push(format!(
-                "CONTAINMENT_REFUSED: target path '{}' is outside canonical resources root '{}'",
-                target.display(),
-                res_root.display()
-            ));
+            refusal_reasons.push(format!("CONTAINMENT_REFUSED: target path '{}' is outside canonical resources root '{}'", target.display(), res_root.display()));
         }
-
         let leases = self.load_leases_strict()?;
-        let active_leases: Vec<String> = leases
-            .leases
-            .values()
-            .filter(|l| l.canonical_id == rec.canonical_id)
-            .map(|l| l.lease_id.clone())
-            .collect();
+        let active_leases: Vec<String> = leases.leases.values().filter(|l| l.canonical_id == rec.canonical_id).map(|l| l.lease_id.clone()).collect();
         if !active_leases.is_empty() {
-            refusal_reasons.push(format!(
-                "ACTIVE_LEASE_BLOCKED: {} active lease(s) currently hold this resource",
-                active_leases.len()
-            ));
+            refusal_reasons.push(format!("ACTIVE_LEASE_BLOCKED: {} active lease(s) currently hold this resource", active_leases.len()));
         }
-
         let reg = self.load_registry_strict()?;
-        let mut referencing_projects = Vec::new();
-        for proj in &reg.tracked_projects {
-            if let Some(b) = Self::read_project_bindings(Path::new(proj)) {
-                if b.bindings.values().any(|e| e.canonical_id == rec.canonical_id) {
-                    referencing_projects.push(proj.clone());
-                }
-            }
-        }
+        let (referencing_projects, unknown_reasons) = Self::evaluate_tracked_project_references(&rec.canonical_id, &reg.tracked_projects);
         if !referencing_projects.is_empty() {
-            refusal_reasons.push(format!(
-                "PROJECT_BINDING_BLOCKED: referenced by {} project(s): {}",
-                referencing_projects.len(),
-                referencing_projects.join(", ")
-            ));
+            refusal_reasons.push(format!("PROJECT_BINDING_BLOCKED: referenced by {} project(s): {}", referencing_projects.len(), referencing_projects.join(", ")));
         }
-
+        refusal_reasons.extend(unknown_reasons);
         let defs = self.load_defaults_strict()?;
         let is_global_default = defs.defaults.values().any(|v| v == &rec.canonical_id);
-
-        let reclaimable_bytes = if target.exists() && rec.ownership.is_ulvo_managed() {
-            dir_size_bytes(&target)
-        } else {
-            0
-        };
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let reclaimable_bytes = if target.exists() && rec.ownership.is_ulvo_managed() { dir_size_bytes(&target) } else { 0 };
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let mut plan = ResourceRemovePlan {
-            schema_version: 1,
-            plan_id: format!("rmplan_{nanos}"),
-            created_at_utc: current_time_rfc3339(),
-            canonical_id: rec.canonical_id,
-            target_path: rec.install_path,
-            ownership: rec.ownership,
-            active_leases,
-            referencing_projects,
-            is_global_default,
-            allowed: refusal_reasons.is_empty(),
-            refusal_reasons,
-            reclaimable_bytes,
-            plan_hash: String::new(),
+            schema_version: 1, plan_id: format!("rmplan_{nanos}"), created_at_utc: current_time_rfc3339(),
+            canonical_id: rec.canonical_id, target_path: rec.install_path, ownership: rec.ownership,
+            active_leases, referencing_projects, is_global_default,
+            allowed: refusal_reasons.is_empty(), refusal_reasons, reclaimable_bytes, plan_hash: String::new(),
         };
         plan.plan_hash = plan.compute_plan_hash();
         Ok(plan)
@@ -2155,64 +2204,85 @@ impl ResourceLifecycleService {
             return Err("PLAN_HASH_MISMATCH: removal plan integrity verification failed (tampered or invalid plan)".into());
         }
         if !plan.allowed {
-            return Err(format!(
-                "PLAN_REFUSED: removal plan is not allowed: {}",
-                plan.refusal_reasons.join("; ")
-            ));
+            return Err(format!("PLAN_REFUSED: removal plan is not allowed: {}", plan.refusal_reasons.join("; ")));
         }
         if !plan.ownership.is_ulvo_managed() {
-            return Err(format!(
-                "OWNERSHIP_REFUSED: cannot remove externally owned resource ({})",
-                plan.ownership.as_code()
-            ));
+            return Err(format!("OWNERSHIP_REFUSED: cannot remove externally owned resource ({})", plan.ownership.as_code()));
         }
-
         let _lock = self.acquire_state_lock()?;
-
         let leases = self.load_leases_strict()?;
         if leases.leases.values().any(|l| l.canonical_id == plan.canonical_id) {
-            return Err(
-                "ACTIVE_LEASE_BLOCKED: an active lease was acquired after plan creation; aborting removal"
-                    .into(),
-            );
+            return Err("ACTIVE_LEASE_BLOCKED: an active lease was acquired after plan creation; aborting removal".into());
         }
-
+        let mut reg = self.load_registry_strict()?;
+        let Some(live_rec) = reg.resources.get(&plan.canonical_id).cloned() else {
+            return Err(format!("RESOURCE_NOT_FOUND: '{}' is no longer present in authoritative registry", plan.canonical_id));
+        };
+        if !live_rec.ownership.is_ulvo_managed() {
+            return Err(format!("OWNERSHIP_REFUSED: live resource ownership changed to '{}'", live_rec.ownership.as_code()));
+        }
+        if live_rec.install_path != plan.target_path {
+            return Err(format!("PLAN_STALE: target path changed since plan creation ('{}' vs '{}')", plan.target_path, live_rec.install_path));
+        }
+        let (referencing_projects, unknown_reasons) = Self::evaluate_tracked_project_references(&plan.canonical_id, &reg.tracked_projects);
+        if !referencing_projects.is_empty() {
+            return Err(format!("PROJECT_BINDING_BLOCKED: referenced by {} project(s) at apply time: {}", referencing_projects.len(), referencing_projects.join(", ")));
+        }
+        if !unknown_reasons.is_empty() {
+            return Err(unknown_reasons.join("; "));
+        }
         let target = PathBuf::from(&plan.target_path);
         let res_root = self.resources_root();
         if !target.starts_with(&res_root) {
-            return Err(format!(
-                "CONTAINMENT_REFUSED: '{}' escapes canonical resources root '{}'",
-                target.display(),
-                res_root.display()
-            ));
+            return Err(format!("CONTAINMENT_REFUSED: '{}' escapes canonical resources root '{}'", target.display(), res_root.display()));
         }
-
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let quarantine_dir = self.vault_root.join("quarantine").join(format!("rm_{}_{}", plan.plan_id, nanos));
+        let mut quarantined = false;
         let reclaimed = if target.exists() {
             let sz = dir_size_bytes(&target);
-            fs::remove_dir_all(&target)
-                .map_err(|e| format!("failed to remove {}: {e}", target.display()))?;
+            if let Some(parent) = quarantine_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("cannot create quarantine dir: {e}"))?;
+            }
+            fs::rename(&target, &quarantine_dir).map_err(|e| format!("QUARANTINE_FAILED: {e}"))?;
+            quarantined = true;
+            self.append_recovery_journal(&serde_json::json!({
+                "ts_utc": current_time_rfc3339(), "op": "apply_remove", "state": "QUARANTINED",
+                "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
+                "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(), "bytes": sz,
+            }));
             sz
-        } else {
-            0
-        };
-
-        let mut reg = self.load_registry_strict()?;
+        } else { 0 };
         reg.resources.remove(&plan.canonical_id);
-        self.save_registry(&reg)?;
-
-        let mut defs = self.load_defaults_strict()?;
-        defs.defaults.retain(|_, v| v != &plan.canonical_id);
-        self.save_defaults(&defs)?;
-
+        let commit_res: Result<(), String> = (|| {
+            self.save_registry(&reg)?;
+            let mut defs = self.load_defaults_strict()?;
+            defs.defaults.retain(|_, v| v != &plan.canonical_id);
+            self.save_defaults(&defs)?;
+            Ok(())
+        })();
+        if let Err(err) = commit_res {
+            if quarantined && quarantine_dir.exists() {
+                let ok = fs::rename(&quarantine_dir, &target).is_ok();
+                self.append_recovery_journal(&serde_json::json!({
+                    "ts_utc": current_time_rfc3339(), "op": "apply_remove",
+                    "state": if ok { "ROLLED_BACK" } else { "ROLLBACK_FAILED" },
+                    "plan_id": plan.plan_id, "canonical_id": plan.canonical_id, "error": err,
+                }));
+            }
+            return Err(format!("REMOVE_COMMIT_FAILED (quarantined payload rolled back): {err}"));
+        }
+        if quarantined && quarantine_dir.exists() {
+            let _ = fs::remove_dir_all(&quarantine_dir);
+            self.append_recovery_journal(&serde_json::json!({
+                "ts_utc": current_time_rfc3339(), "op": "apply_remove", "state": "COMMITTED_PURGED",
+                "plan_id": plan.plan_id, "canonical_id": plan.canonical_id, "reclaimed_bytes": reclaimed,
+            }));
+        }
         Ok(ResourceRemoveResult {
-            plan_id: plan.plan_id.clone(),
-            canonical_id: plan.canonical_id.clone(),
-            removed: true,
-            reclaimed_bytes: reclaimed,
-            message: format!(
-                "Safely removed canonical resource '{}' and reclaimed {} bytes",
-                plan.canonical_id, reclaimed
-            ),
+            plan_id: plan.plan_id.clone(), canonical_id: plan.canonical_id.clone(),
+            removed: true, reclaimed_bytes: reclaimed,
+            message: format!("Safely removed canonical resource '{}' via transactional quarantine and reclaimed {} bytes", plan.canonical_id, reclaimed),
         })
     }
 
@@ -2355,12 +2425,36 @@ fn classify_path_ownership(path: &Path, vault_root: &Path) -> ResourceOwnership 
 fn probe_executable_version(exe: &Path, ecosystem: &str) -> Option<String> {
     let flag = if ecosystem == "java" { "-version" } else { "--version" };
     let out = Command::new(exe).arg(flag).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    combined.lines().map(|l| l.trim()).find(|l| !l.is_empty()).map(|s| s.to_string())
+    let first_line = combined.lines().map(|l| l.trim()).find(|l| !l.is_empty())?.to_string();
+    if ulvo_core::parse_version(&first_line).is_none()
+        && ulvo_core::parse_version(&combined).is_none()
+    {
+        return None;
+    }
+    Some(first_line)
+}
+
+fn verify_final_installed_executable(final_exe: &Path, ecosystem: &str) -> Result<String, String> {
+    if !final_exe.is_file() {
+        return Err(format!(
+            "FINAL_INSTALL_VERIFICATION_FAILED: expected executable missing at '{}'",
+            final_exe.display()
+        ));
+    }
+    probe_executable_version(final_exe, ecosystem).ok_or_else(|| {
+        format!(
+            "FINAL_INSTALL_VERIFICATION_FAILED: executable '{}' failed exit-0 version probe for ecosystem '{ecosystem}'",
+            final_exe.display()
+        )
+    })
 }
 
 fn curl_get_text(url: &str) -> Result<String, String> {
@@ -2705,5 +2799,151 @@ mod tests {
         assert!(gov.total_managed_bytes > 0);
         // Idempotent second call
         assert_eq!(svc.list_resources(None, Some("ULVO_MANAGED"), false).len(), 2); let _ = fs::remove_dir_all(&tmp_dir); let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn test_l01_verify_repair_metadata_and_replace_rollback() {
+        let v = temp_vault("l01_sep");
+        let svc = ResourceLifecycleService::new(&v);
+        let id = CanonicalIdentity {
+            ecosystem: "python".into(), resource_kind: LifecycleResourceKind::Runtime,
+            name: "python".into(), vendor: "python-build-standalone".into(), version: "3.13.99".into(),
+            platform: "windows".into(), arch: "x86_64".into(), abi: "msvc".into(), variant: "default".into(),
+        };
+        let install_dir = v.join(id.vault_rel_path());
+        fs::create_dir_all(&install_dir).unwrap();
+        let sentinel = install_dir.join("sentinel.txt");
+        fs::write(&sentinel, "keep-me").unwrap();
+        let rec = ManagedResourceRecord {
+            canonical_id: id.canonical_id(), identity: id, ownership: ResourceOwnership::UlvoManaged,
+            install_path: install_dir.to_string_lossy().to_string(), executable_path: None,
+            verified: true, verification_output: Some("Python 3.13.99".into()), archive_sha256: None,
+            size_bytes: 7, acquired_at_utc: current_time_rfc3339(), provenance_url: None, metadata: BTreeMap::new(),
+        };
+        let mut reg = svc.load_registry();
+        reg.resources.insert(rec.canonical_id.clone(), rec.clone());
+        svc.save_registry(&reg).unwrap();
+
+        let plan = svc.verify_resource(&rec.canonical_id).unwrap();
+        assert!(!plan.healthy);
+        assert!(plan.issues.iter().any(|i| i.code == "MISSING_MANIFEST"));
+        assert!(sentinel.exists());
+
+        let mres = svc.repair_metadata(&rec.canonical_id).unwrap();
+        assert!(mres.applied);
+        assert!(mres.healthy_after);
+        assert!(sentinel.exists());
+        assert!(install_dir.join("ulvo_resource.json").exists());
+
+        let rep_err = svc.replace_installation(&rec.canonical_id, true).unwrap_err();
+        assert!(rep_err.contains("REPLACE_INSTALLATION_FAILED"), "got: {rep_err}");
+        assert!(sentinel.exists(), "existing installation must be restored from quarantine on failure");
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_l02_transactional_remove_revalidates_and_refuses_unknown_references() {
+        let v = temp_vault("l02_rm");
+        let svc = ResourceLifecycleService::new(&v);
+        let id = CanonicalIdentity {
+            ecosystem: "node".into(), resource_kind: LifecycleResourceKind::Runtime,
+            name: "node".into(), vendor: "nodejs-official".into(), version: "22.12.0".into(),
+            platform: "windows".into(), arch: "x86_64".into(), abi: "default".into(), variant: "default".into(),
+        };
+        let install_dir = v.join(id.vault_rel_path());
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join("node.txt"), "payload-bytes").unwrap();
+        let rec = ManagedResourceRecord {
+            canonical_id: id.canonical_id(), identity: id, ownership: ResourceOwnership::UlvoManaged,
+            install_path: install_dir.to_string_lossy().to_string(), executable_path: None,
+            verified: true, verification_output: Some("v22.12.0".into()), archive_sha256: None,
+            size_bytes: 13, acquired_at_utc: current_time_rfc3339(), provenance_url: None, metadata: BTreeMap::new(),
+        };
+        let proj_dir = v.join("proj_a");
+        fs::create_dir_all(proj_dir.join(".ulvo")).unwrap();
+        let mut reg = svc.load_registry();
+        reg.resources.insert(rec.canonical_id.clone(), rec.clone());
+        reg.tracked_projects.insert(proj_dir.to_string_lossy().to_string());
+        svc.save_registry(&reg).unwrap();
+
+        let plan = svc.plan_remove(&rec.canonical_id).unwrap();
+        assert!(plan.allowed);
+
+        fs::write(proj_dir.join(".ulvo").join("resource-bindings.json"), "{corrupt-json").unwrap();
+        let err = svc.apply_remove(&plan).unwrap_err();
+        assert!(err.contains("UNKNOWN_REFERENCE_STATE"), "got: {err}");
+        assert!(install_dir.exists());
+
+        fs::remove_file(proj_dir.join(".ulvo").join("resource-bindings.json")).unwrap();
+        let res = svc.apply_remove(&plan).unwrap();
+        assert!(res.removed);
+        assert!(!install_dir.exists());
+        let journal = fs::read_to_string(v.join("quarantine").join("recovery_journal.jsonl")).unwrap();
+        assert!(journal.contains("QUARANTINED"));
+        assert!(journal.contains("COMMITTED_PURGED"));
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_l03_resolve_and_lease_blocks_concurrent_remove() {
+        let v = temp_vault("l03_lease");
+        let svc = ResourceLifecycleService::new(&v);
+        let id = CanonicalIdentity {
+            ecosystem: "node".into(), resource_kind: LifecycleResourceKind::Runtime,
+            name: "node".into(), vendor: "nodejs-official".into(), version: "22.14.0".into(),
+            platform: "windows".into(), arch: "x86_64".into(), abi: "default".into(), variant: "default".into(),
+        };
+        let install_dir = v.join(id.vault_rel_path());
+        fs::create_dir_all(&install_dir).unwrap();
+        let fake_exe = install_dir.join("node.exe");
+        fs::write(&fake_exe, "stub").unwrap();
+        let rec = ManagedResourceRecord {
+            canonical_id: id.canonical_id(), identity: id, ownership: ResourceOwnership::UlvoManaged,
+            install_path: install_dir.to_string_lossy().to_string(),
+            executable_path: Some(fake_exe.to_string_lossy().to_string()),
+            verified: true, verification_output: Some("v22.14.0".into()), archive_sha256: None,
+            size_bytes: 4, acquired_at_utc: current_time_rfc3339(), provenance_url: None, metadata: BTreeMap::new(),
+        };
+        let mut reg = svc.load_registry();
+        reg.resources.insert(rec.canonical_id.clone(), rec.clone());
+        svc.save_registry(&reg).unwrap();
+
+        let plan = svc.plan_remove(&rec.canonical_id).unwrap();
+        assert!(plan.allowed);
+
+        let (sel, lease_opt) = svc.resolve_and_lease("node", None, None, "test-run").unwrap();
+        assert_eq!(sel.selected_canonical_id.as_deref(), Some(rec.canonical_id.as_str()));
+        let lease = lease_opt.expect("expected active lease");
+
+        let err = svc.apply_remove(&plan).unwrap_err();
+        assert!(err.contains("ACTIVE_LEASE_BLOCKED"), "got: {err}");
+        assert!(install_dir.exists());
+
+        assert!(svc.release_lease(&lease.lease_id).unwrap());
+        let res = svc.apply_remove(&plan).unwrap();
+        assert!(res.removed);
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_l04_probe_rejects_nonzero_exit_and_non_version_output() {
+        let v = temp_vault("l04_probe");
+        let bad_exit = v.join("bad_exit.cmd");
+        fs::write(&bad_exit, "@echo off\r\necho Python 3.13.1\r\nexit /b 1\r\n").unwrap();
+        assert!(probe_executable_version(&bad_exit, "python").is_none());
+
+        let bad_text = v.join("bad_text.cmd");
+        fs::write(&bad_text, "@echo off\r\necho Error missing DLL\r\nexit /b 0\r\n").unwrap();
+        assert!(probe_executable_version(&bad_text, "python").is_none());
+
+        let good_exe = v.join("good_py.cmd");
+        fs::write(&good_exe, "@echo off\r\necho Python 3.13.17\r\nexit /b 0\r\n").unwrap();
+        let got = verify_final_installed_executable(&good_exe, "python").unwrap();
+        assert!(got.contains("3.13.17"));
+
+        let missing = v.join("does_not_exist.exe");
+        let err = verify_final_installed_executable(&missing, "python").unwrap_err();
+        assert!(err.contains("FINAL_INSTALL_VERIFICATION_FAILED"));
+        let _ = fs::remove_dir_all(&v);
     }
 }

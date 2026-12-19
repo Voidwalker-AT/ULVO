@@ -198,30 +198,46 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
     }
   };
 
-  const handlePlanRepair = async (canonicalId: string) => {
+  const handleVerifyResource = async (canonicalId: string) => {
     setBusy(true);
     try {
-      const plan = await invoke<ResourceRepairPlan>("resource_repair_plan", { canonicalId });
+      const plan = await invoke<ResourceRepairPlan>("resource_verify", { canonicalId });
       setPendingRepairPlan(plan);
-      setStatusMsg(plan.healthy ? "Resource metadata and executable verified healthy." : `Repair plan ready (${plan.issues.length} issue(s)).`);
+      setStatusMsg(plan.healthy ? "Read-only verification passed: metadata and executable healthy." : `Verification found ${plan.issues.length} issue(s). Choose Metadata Repair or Replace Installation.`);
     } catch (e) {
-      setStatusMsg(`Repair plan failed: ${e}`);
+      setStatusMsg(`Verification failed: ${e}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleApplyRepair = async () => {
+  const handleRepairMetadata = async () => {
     if (!pendingRepairPlan) return;
     setBusy(true);
     try {
-      const res = await invoke<{ message: string; healthy_after: boolean }>("resource_repair_apply", { canonicalId: pendingRepairPlan.canonical_id });
+      const res = await invoke<{ message: string; healthy_after: boolean }>("resource_repair_metadata", { canonicalId: pendingRepairPlan.canonical_id });
       setStatusMsg(res.message);
-      onLog?.(`Repair ${pendingRepairPlan.canonical_id}: ${res.message}`);
+      onLog?.(`Repair Metadata ${pendingRepairPlan.canonical_id}: ${res.message}`);
       setPendingRepairPlan(null);
       await refresh();
     } catch (e) {
-      setStatusMsg(`Repair failed: ${e}`);
+      setStatusMsg(`Metadata repair failed: ${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReplaceInstallation = async () => {
+    if (!pendingRepairPlan) return;
+    setBusy(true);
+    try {
+      const res = await invoke<{ message: string; healthy_after: boolean }>("resource_replace_installation", { canonicalId: pendingRepairPlan.canonical_id, offline: false });
+      setStatusMsg(res.message);
+      onLog?.(`Replace Installation ${pendingRepairPlan.canonical_id}: ${res.message}`);
+      setPendingRepairPlan(null);
+      await refresh();
+    } catch (e) {
+      setStatusMsg(`Replace installation failed (previous installation preserved): ${e}`);
     } finally {
       setBusy(false);
     }
@@ -406,16 +422,29 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
 
       {pendingRepairPlan && (
         <div className="card" style={{ marginBottom: 16, border: "1px solid #3b82f6" }}>
-          <div className="card-title">Repair Plan Review</div>
+          <div className="card-title">Resource Verification &amp; Maintenance Review</div>
           <p style={{ fontSize: 13 }}>
             <strong>Resource:</strong> <code>{pendingRepairPlan.canonical_id}</code><br />
-            <strong>Status:</strong> {pendingRepairPlan.healthy ? "Healthy" : `${pendingRepairPlan.issues.length} issue(s) found`}
+            <strong>Status:</strong> {pendingRepairPlan.healthy ? "Healthy (Verified Read-Only)" : `${pendingRepairPlan.issues.length} issue(s) found`}
           </p>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button className="btn btn-primary" disabled={busy} onClick={handleApplyRepair}>
-              Apply Repair (Regenerate Metadata / Verify)
+          {pendingRepairPlan.issues.length > 0 && (
+            <ul style={{ fontSize: 12, marginBottom: 10 }}>
+              {pendingRepairPlan.issues.map((iss, idx) => (
+                <li key={idx}><code>{iss.code}</code> ({iss.severity}): {iss.message}</li>
+              ))}
+            </ul>
+          )}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button className="btn" disabled={busy} onClick={() => handleVerifyResource(pendingRepairPlan.canonical_id)}>
+              Re-Verify (Read-Only)
             </button>
-            <button className="btn" onClick={() => setPendingRepairPlan(null)}>Cancel</button>
+            <button className="btn btn-primary" disabled={busy || pendingRepairPlan.healthy} onClick={handleRepairMetadata}>
+              Repair Metadata (Non-Destructive)
+            </button>
+            <button className="btn" disabled={busy || !pendingRepairPlan.ownership} onClick={handleReplaceInstallation}>
+              Replace Installation (Quarantine + Rollback-Safe)
+            </button>
+            <button className="btn" onClick={() => setPendingRepairPlan(null)}>Close</button>
           </div>
         </div>
       )}
@@ -423,13 +452,18 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
       {pendingRemovePlan && (
         <div className="card" style={{ marginBottom: 16, border: "1px solid #d97706" }}>
           <div className="card-title">Plan-Bound Removal Review</div>
-          <p style={{ fontSize: 13 }}>
-            {pendingRemovePlan.allowed ? (
-              <>Ready to remove ULVO-managed resource (<strong>{(pendingRemovePlan.reclaimable_bytes / 1048576).toFixed(1)} MiB</strong> logical size).</>
-            ) : (
-              <><strong>{ownershipLabel(pendingRemovePlan.ownership)}</strong> ? ULVO cannot remove this resource. Use its owning package manager or clear active leases first.</>
+          <div style={{ fontSize: 13, lineHeight: 1.5, marginBottom: 8 }}>
+            <div><strong>Canonical ID:</strong> <code>{pendingRemovePlan.canonical_id}</code></div>
+            <div><strong>Target Path:</strong> <code>{pendingRemovePlan.target_path}</code></div>
+            <div><strong>Ownership:</strong> {ownershipLabel(pendingRemovePlan.ownership)} | <strong>Global Default:</strong> {pendingRemovePlan.is_global_default ? "Yes (will be cleared)" : "No"}</div>
+            <div><strong>Active Leases:</strong> {pendingRemovePlan.active_leases.length} | <strong>Referencing Projects:</strong> {pendingRemovePlan.referencing_projects.length > 0 ? pendingRemovePlan.referencing_projects.join(", ") : "None"}</div>
+            <div><strong>Logical Directory Size:</strong> {(pendingRemovePlan.reclaimable_bytes / 1048576).toFixed(2)} MiB <span style={{ opacity: 0.75 }}>(actual physical disk reclaim may be lower if files are hard-linked or deduplicated)</span></div>
+            {!pendingRemovePlan.allowed && pendingRemovePlan.refusal_reasons.length > 0 && (
+              <ul style={{ marginTop: 6, color: "#f59e0b" }}>
+                {pendingRemovePlan.refusal_reasons.map((r, i) => <li key={i}>{r}</li>)}
+              </ul>
             )}
-          </p>
+          </div>
           <details style={{ fontSize: 12, marginBottom: 10 }}>
             <summary>Technical Details (Plan ID, Hash &amp; Refusal Codes)</summary>
             <div><strong>Plan ID:</strong> <code>{pendingRemovePlan.plan_id}</code></div>
@@ -529,8 +563,8 @@ export function ResourcesView({ onLog }: { onLog?: (msg: string) => void }) {
                       )}
                       {managed ? (
                         <>
-                          <button className="btn" disabled={busy} onClick={() => handlePlanRepair(r.canonical_id)}>
-                            Plan Repair
+                          <button className="btn" disabled={busy} onClick={() => handleVerifyResource(r.canonical_id)}>
+                            Verify / Repair
                           </button>
                           <button className="btn" disabled={busy} onClick={() => handlePlanRemove(r.canonical_id)}>
                             Plan Remove

@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Instant;
 use tauri::State;
 
@@ -17,9 +21,75 @@ fn configure_no_console(cmd: &mut Command) {
 #[cfg(not(target_os = "windows"))]
 fn configure_no_console(_cmd: &mut Command) {}
 
+#[derive(Debug, Clone)]
+pub struct TrackedChild {
+    pub run_id: u64,
+    pub pid: u32,
+    pub cancel_requested: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct ChildRegistry {
+    next_id: Arc<AtomicU64>,
+    runs: Arc<Mutex<HashMap<u64, TrackedChild>>>,
+}
+
+impl ChildRegistry {
+    pub fn register(&self, pid: u32) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut g) = self.runs.lock() {
+            g.insert(id, TrackedChild { run_id: id, pid, cancel_requested: false });
+        }
+        id
+    }
+    pub fn mark_exited(&self, run_id: u64) -> bool {
+        if let Ok(mut g) = self.runs.lock() {
+            if let Some(entry) = g.remove(&run_id) {
+                return entry.cancel_requested;
+            }
+        }
+        false
+    }
+    pub fn snapshot_targets(&self, run_id: Option<u64>) -> Vec<(u64, u32)> {
+        if let Ok(mut g) = self.runs.lock() {
+            let ids: Vec<u64> = match run_id {
+                Some(id) if g.contains_key(&id) => vec![id],
+                Some(_) => vec![],
+                None => g.keys().copied().collect(),
+            };
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(e) = g.get_mut(&id) {
+                    e.cancel_requested = true;
+                    out.push((e.run_id, e.pid));
+                }
+            }
+            return out;
+        }
+        vec![]
+    }
+    pub fn finalize_stop(&self, run_id: u64, confirmed: bool) {
+        if confirmed {
+            if let Ok(mut g) = self.runs.lock() {
+                g.remove(&run_id);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopCommandResult {
+    pub stopped: bool,
+    pub status: String,
+    pub targeted_pids: Vec<u32>,
+    pub confirmed_exited_pids: Vec<u32>,
+    pub unconfirmed_pids: Vec<u32>,
+    pub errors: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct ModernOpsState {
-    pub active_child_pid: Arc<Mutex<Option<u32>>>,
+    pub child_registry: ChildRegistry,
     pub gui_started_agent_pid: Arc<Mutex<Option<u32>>>,
 }
 
@@ -78,6 +148,67 @@ fn bound_utf8(bytes: &[u8]) -> (String, bool) {
     }
 }
 
+fn read_bounded_stream<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> thread::JoinHandle<(Vec<u8>, bool)> {
+    thread::spawn(move || {
+        let mut kept = Vec::with_capacity(max_bytes.min(8192));
+        let mut chunk = [0u8; 4096];
+        let mut truncated = false;
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if kept.len() < max_bytes {
+                        let room = max_bytes - kept.len();
+                        let take = room.min(n);
+                        kept.extend_from_slice(&chunk[..take]);
+                        if take < n { truncated = true; }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+fn terminate_pid_tree(pid: u32) -> (bool, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut kcmd = Command::new("taskkill");
+        configure_no_console(&mut kcmd);
+        match kcmd.args(["/PID", &pid.to_string(), "/T", "/F"]).output() {
+            Ok(out) => {
+                let code = out.status.code().unwrap_or(-1);
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let combined = format!("{stdout} {stderr}").to_lowercase();
+                if out.status.success() || code == 128 || combined.contains("not found") || combined.contains("not running") {
+                    (true, None)
+                } else {
+                    (false, Some(format!("taskkill failed for PID {pid} (exit={code}): {}", if !stderr.is_empty() { stderr } else { stdout })))
+                }
+            }
+            Err(e) => (false, Some(format!("failed to invoke taskkill for PID {pid}: {e}"))),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match Command::new("kill").args(["-TERM", &pid.to_string()]).output() {
+            Ok(out) if out.status.success() => (true, None),
+            Ok(out) => {
+                let s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if s.to_lowercase().contains("no such process") { (true, None) } else { (false, Some(s)) }
+            }
+            Err(e) => (false, Some(format!("kill error: {e}"))),
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn run_ulvo_command(
     ops: State<'_, ModernOpsState>,
@@ -87,7 +218,7 @@ pub async fn run_ulvo_command(
     if args.is_empty() {
         return Err("Command arguments cannot be empty.".to_string());
     }
-    let pid_slot = ops.active_child_pid.clone();
+    let registry = ops.child_registry.clone();
     let bin = resolve_ulvo_binary();
     tauri::async_runtime::spawn_blocking(move || {
         let start = Instant::now();
@@ -99,29 +230,25 @@ pub async fn run_ulvo_command(
                 cmd.current_dir(pdir);
             }
         }
-        let child = cmd.spawn().map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
-        let pid = child.id();
-        if let Ok(mut guard) = pid_slot.lock() {
-            *guard = Some(pid);
-        }
-        let output = child.wait_with_output().map_err(|e| format!("Wait failed: {e}"))?;
-        let cancelled = if let Ok(mut guard) = pid_slot.lock() {
-            let was_cleared = guard.is_none();
-            *guard = None;
-            was_cleared
-        } else {
-            false
-        };
-        let (stdout, t1) = bound_utf8(&output.stdout);
-        let (stderr, t2) = bound_utf8(&output.stderr);
-        let code = output.status.code().unwrap_or(-1);
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
+        let run_id = registry.register(child.id());
+        let h_out = child.stdout.take().map(|r| read_bounded_stream(r, MAX_OUTPUT_BYTES));
+        let h_err = child.stderr.take().map(|r| read_bounded_stream(r, MAX_OUTPUT_BYTES));
+        let status = child.wait().map_err(|e| {
+            let _ = registry.mark_exited(run_id);
+            format!("Wait failed: {e}")
+        })?;
+        let cancelled = registry.mark_exited(run_id);
+        let (out_b, t1) = h_out.and_then(|h| h.join().ok()).unwrap_or_else(|| (Vec::new(), false));
+        let (err_b, t2) = h_err.and_then(|h| h.join().ok()).unwrap_or_else(|| (Vec::new(), false));
+        let code = status.code().unwrap_or(-1);
         Ok(ExecutionReceiptDto {
             command: args,
             project_dir,
             exit_code: code,
             duration_ms: start.elapsed().as_millis() as u64,
-            stdout,
-            stderr,
+            stdout: String::from_utf8_lossy(&out_b).to_string(),
+            stderr: String::from_utf8_lossy(&err_b).to_string(),
             truncated: t1 || t2,
             cancelled,
             ok: code == 0 && !cancelled,
@@ -132,20 +259,45 @@ pub async fn run_ulvo_command(
 }
 
 #[tauri::command]
-pub fn cancel_ulvo_command(ops: State<'_, ModernOpsState>) -> Result<bool, String> {
-    let mut guard = ops.active_child_pid.lock().map_err(|e| e.to_string())?;
-    if let Some(pid) = guard.take() {
-        #[cfg(target_os = "windows")]
-        {
-            let mut kcmd = Command::new("taskkill");
-            configure_no_console(&mut kcmd);
-            let _ = kcmd.args(["/PID", &pid.to_string(), "/T", "/F"]).output();
-        }
-        #[cfg(not(target_os = "windows"))]
-        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
-        return Ok(true);
+pub fn cancel_ulvo_command(
+    ops: State<'_, ModernOpsState>,
+    run_id: Option<u64>,
+) -> Result<StopCommandResult, String> {
+    let targets = ops.child_registry.snapshot_targets(run_id);
+    if targets.is_empty() {
+        return Ok(StopCommandResult {
+            stopped: false,
+            status: "NO_ACTIVE_RUN".into(),
+            targeted_pids: vec![],
+            confirmed_exited_pids: vec![],
+            unconfirmed_pids: vec![],
+            errors: vec![],
+        });
     }
-    Ok(false)
+    let mut targeted = Vec::new();
+    let mut confirmed = Vec::new();
+    let mut unconfirmed = Vec::new();
+    let mut errors = Vec::new();
+    for (rid, pid) in targets {
+        targeted.push(pid);
+        let (ok, err) = terminate_pid_tree(pid);
+        ops.child_registry.finalize_stop(rid, ok);
+        if ok {
+            confirmed.push(pid);
+        } else {
+            unconfirmed.push(pid);
+            if let Some(e) = err { errors.push(e); }
+        }
+    }
+    let all_ok = unconfirmed.is_empty() && !confirmed.is_empty();
+    Ok(StopCommandResult {
+        stopped: all_ok,
+        status: if all_ok { "CLEANUP_CONFIRMED".into() } else { "CLEANUP_UNCONFIRMED".into() },
+        targeted_pids: targeted,
+        confirmed_exited_pids: confirmed,
+        unconfirmed_pids: unconfirmed,
+        errors,
+    })
 }
 
 #[tauri::command]
