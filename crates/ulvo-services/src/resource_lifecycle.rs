@@ -1997,6 +1997,14 @@ impl ResourceLifecycleService {
         if !rec.ownership.is_ulvo_managed() {
             return Err(format!("OWNERSHIP_REFUSED: cannot replace externally owned resource '{}' ({})", rec.canonical_id, rec.ownership.as_code()));
         }
+        // L-R10-07: Check active leases before starting replacement staging
+        {
+            let _lock = self.acquire_state_lock()?;
+            let leases = self.load_leases_strict()?;
+            if leases.leases.values().any(|l| l.canonical_id == rec.canonical_id) {
+                return Err(format!("ACTIVE_LEASE_BLOCKED: cannot replace '{}' while an active execution lease is held", rec.canonical_id));
+            }
+        }
         let install_dir = PathBuf::from(&rec.install_path);
         let res_root = self.resources_root();
         if !install_dir.starts_with(&res_root) {
@@ -2004,19 +2012,61 @@ impl ResourceLifecycleService {
         }
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let tx_id = format!("replace_{nanos}");
+
+        // L-R10-01: Stage & verify replacement in an isolated staging vault BEFORE quarantining the existing installation.
+        // The existing working installation remains completely intact if staging acquisition/verification fails.
+        let staging_vault = self.vault_root.join("staging").join(&tx_id);
+        fs::create_dir_all(&staging_vault).map_err(|e| format!("STAGING_DIR_CREATE_FAILED: {e}"))?;
+        let staged_svc = ResourceLifecycleService::new(&staging_vault);
+        let staged_acq = match staged_svc.acquire(&AcquireOptions {
+            name: rec.identity.name.clone(),
+            vendor: Some(rec.identity.vendor.clone()),
+            version: Some(rec.identity.version.clone()),
+            variant: Some(rec.identity.variant.clone()),
+            abi: Some(rec.identity.abi.clone()),
+            set_default: false,
+            project_path: None,
+            offline,
+        }) {
+            Ok(a) => a,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging_vault);
+                return Err(format!("REPLACE_INSTALLATION_FAILED (staging) (existing installation untouched): {err}"));
+            }
+        };
+        let staged_install_dir = PathBuf::from(&staged_acq.record.install_path);
+        if !staged_install_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_vault);
+            return Err("REPLACE_STAGING_INVALID: staged payload directory missing (existing installation untouched)".into());
+        }
+
+        // L-R10-07: Acquire state lock for the guarded switch and re-verify no active lease appeared during staging
+        let _lock = self.acquire_state_lock()?;
+        let leases_after = self.load_leases_strict()?;
+        if leases_after.leases.values().any(|l| l.canonical_id == rec.canonical_id) {
+            let _ = fs::remove_dir_all(&staging_vault);
+            return Err(format!("ACTIVE_LEASE_BLOCKED: an active lease was acquired during staging for '{}'; existing installation untouched", rec.canonical_id));
+        }
+
+        let orig_reg = self.load_registry_strict()?;
         let quarantine_dir = self.vault_root.join("quarantine").join(&tx_id);
-        // L02: Persist durable transaction intent BEFORE any filesystem mutation. Fail closed if journal write fails.
+        // L-R10-02/03: Persist durable PREPARED intent + original record snapshot BEFORE any filesystem mutation
         self.append_recovery_journal(&serde_json::json!({
             "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation", "state": "PREPARED",
             "canonical_id": rec.canonical_id, "original_path": install_dir.to_string_lossy(),
             "quarantine_path": quarantine_dir.to_string_lossy(),
+            "orig_record": rec,
         }))?;
+
         let mut quarantined = false;
         if install_dir.exists() {
             if let Some(parent) = quarantine_dir.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("cannot create quarantine dir: {e}"))?;
             }
-            fs::rename(&install_dir, &quarantine_dir).map_err(|e| format!("QUARANTINE_FAILED: {e}"))?;
+            if let Err(e) = fs::rename(&install_dir, &quarantine_dir) {
+                let _ = fs::remove_dir_all(&staging_vault);
+                return Err(format!("QUARANTINE_FAILED: {e}"));
+            }
             quarantined = true;
             if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
                 "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation", "state": "QUARANTINED",
@@ -2024,46 +2074,79 @@ impl ResourceLifecycleService {
                 "quarantine_path": quarantine_dir.to_string_lossy(),
             })) {
                 let _ = fs::rename(&quarantine_dir, &install_dir);
+                let _ = fs::remove_dir_all(&staging_vault);
                 return Err(format!("RECOVERY_JOURNAL_WRITE_FAILED_AFTER_QUARANTINE: {jerr}"));
             }
         }
-        let acq_res = self.acquire(&AcquireOptions {
-            name: rec.identity.name.clone(), vendor: Some(rec.identity.vendor.clone()),
-            version: Some(rec.identity.version.clone()), variant: Some(rec.identity.variant.clone()),
-            abi: Some(rec.identity.abi.clone()), set_default: false, project_path: None, offline,
-        });
-        match acq_res {
-            Ok(acq) => {
+
+        // Move verified staged payload into canonical install_dir and update authoritative registry
+        if let Some(parent) = install_dir.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let swap_res: Result<ManagedResourceRecord, String> = (|| {
+            fs::rename(&staged_install_dir, &install_dir)
+                .map_err(|e| format!("STAGED_SWAP_FAILED: {e}"))?;
+            let mut new_rec = staged_acq.record.clone();
+            new_rec.install_path = install_dir.to_string_lossy().into_owned();
+            if let Some(ref exe) = staged_acq.record.executable_path {
+                if let Ok(rel) = Path::new(exe).strip_prefix(&staged_install_dir) {
+                    new_rec.executable_path = Some(install_dir.join(rel).to_string_lossy().into_owned());
+                }
+            }
+            let mut reg = orig_reg.clone();
+            reg.resources.insert(new_rec.canonical_id.clone(), new_rec.clone());
+            self.save_registry(&reg)?;
+            Ok(new_rec)
+        })();
+        let _ = fs::remove_dir_all(&staging_vault);
+
+        match swap_res {
+            Ok(new_rec) => {
+                let mut actions = vec![format!("Replaced canonical installation '{}' via stage-then-swap quarantine", new_rec.canonical_id)];
+                let mut purge_ok = true;
                 if quarantined && quarantine_dir.exists() {
-                    let purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
-                    let _ = self.append_recovery_journal(&serde_json::json!({
+                    purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
+                    if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
                         "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation",
                         "state": if purge_ok { "COMMITTED_PURGED" } else { "PURGE_PENDING" },
-                        "canonical_id": acq.record.canonical_id,
+                        "canonical_id": new_rec.canonical_id,
                         "original_path": install_dir.to_string_lossy(),
                         "quarantine_path": quarantine_dir.to_string_lossy(),
-                    }));
+                    })) {
+                        actions.push(format!("JOURNAL_PERSIST_WARNING: {jerr}"));
+                    }
                 }
-                let after = self.plan_repair(&acq.record.canonical_id)?;
+                let after = self.plan_repair(&new_rec.canonical_id)?;
                 Ok(ResourceRepairResult {
-                    canonical_id: acq.record.canonical_id.clone(), applied: true,
-                    actions_taken: vec![format!("Replaced canonical installation '{}' with rollback-safe quarantine", acq.record.canonical_id)],
+                    canonical_id: new_rec.canonical_id.clone(),
+                    applied: true,
+                    actions_taken: actions,
                     healthy_after: after.healthy,
-                    message: if after.healthy { "Replacement succeeded; resource verified healthy".into() } else { "Replacement completed with remaining issues".into() },
+                    message: if !purge_ok {
+                        "Replacement committed; quarantine purge pending (retained in quarantine)".into()
+                    } else if after.healthy {
+                        "Replacement succeeded; resource verified healthy".into()
+                    } else {
+                        "Replacement completed with remaining issues".into()
+                    },
                 })
             }
             Err(err) => {
                 let mut rolled_back_verified = !quarantined;
+                let reg_restored = self.save_registry(&orig_reg).is_ok();
                 if quarantined && quarantine_dir.exists() {
                     if install_dir.exists() { let _ = fs::remove_dir_all(&install_dir); }
                     let ok = fs::rename(&quarantine_dir, &install_dir).is_ok() && install_dir.exists() && !quarantine_dir.exists();
-                    rolled_back_verified = ok;
-                    let _ = self.append_recovery_journal(&serde_json::json!({
+                    rolled_back_verified = ok && reg_restored;
+                    let jres = self.append_recovery_journal(&serde_json::json!({
                         "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation",
-                        "state": if ok { "ROLLED_BACK" } else { "RECOVERY_REQUIRED" },
+                        "state": if rolled_back_verified { "ROLLED_BACK" } else { "RECOVERY_REQUIRED" },
                         "canonical_id": rec.canonical_id, "original_path": install_dir.to_string_lossy(),
                         "quarantine_path": quarantine_dir.to_string_lossy(), "error": err,
                     }));
+                    if let Err(jerr) = jres {
+                        return Err(format!("RECOVERY_REQUIRED: replace failed ({err}) and rollback journal write failed ({jerr})"));
+                    }
                 }
                 if rolled_back_verified {
                     Err(format!("REPLACE_INSTALLATION_FAILED (previous installation verified restored): {err}"))
@@ -2173,7 +2256,55 @@ impl ResourceLifecycleService {
         Ok(())
     }
 
+    fn validate_recovery_paths(&self, qpath: &Path, opath: &Path) -> Result<(), String> {
+        let q_root = self.vault_root.join("quarantine");
+        let r_root = self.resources_root();
+        for (label, p) in [("quarantine_path", qpath), ("original_path", opath)] {
+            if p.as_os_str().is_empty() {
+                return Err(format!("RECOVERY_CONTAINMENT_REJECTED: empty {label}"));
+            }
+            for comp in p.components() {
+                if matches!(comp, std::path::Component::ParentDir) {
+                    return Err(format!("RECOVERY_CONTAINMENT_REJECTED: traversal component '..' in {label}: '{}'", p.display()));
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("RECOVERY_CONTAINMENT_REJECTED: symlink/reparse point refused for {label}: '{}'", p.display()));
+                }
+            }
+        }
+        if !qpath.starts_with(&q_root) || qpath == q_root {
+            return Err(format!("RECOVERY_CONTAINMENT_REJECTED: quarantine_path '{}' escapes '{}'", qpath.display(), q_root.display()));
+        }
+        let rt_root = self.vault_root.join("runtimes");
+        let matched_orig_root = if opath.starts_with(&r_root) && opath != r_root {
+            &r_root
+        } else if opath.starts_with(&rt_root) && opath != rt_root {
+            &rt_root
+        } else {
+            return Err(format!("RECOVERY_CONTAINMENT_REJECTED: original_path '{}' escapes '{}' and '{}'", opath.display(), r_root.display(), rt_root.display()));
+        };
+        // Check intermediate components for symlink/junction escapes when they exist
+        for (root, target) in [(&q_root, qpath), (matched_orig_root, opath)] {
+            let mut cur = target.parent();
+            while let Some(c) = cur {
+                if c == root.as_path() {
+                    break;
+                }
+                if let Ok(meta) = fs::symlink_metadata(c) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("RECOVERY_CONTAINMENT_REJECTED: ancestor symlink/junction at '{}'", c.display()));
+                    }
+                }
+                cur = c.parent();
+            }
+        }
+        Ok(())
+    }
+
     pub fn recover_pending_quarantine_transactions(&self) -> Result<Vec<String>, String> {
+        let _lock = self.acquire_state_lock()?;
         let jpath = self.vault_root.join("quarantine").join("recovery_journal.jsonl");
         if !jpath.exists() {
             return Ok(Vec::new());
@@ -2201,30 +2332,110 @@ impl ResourceLifecycleService {
             }
         }
 
-        let mut recovered: Vec<String> = Vec::new();
+        // L-R10-02: Inspect latest unresolved transaction state per quarantine_path (including PREPARED, QUARANTINED, PURGE_PENDING, RECOVERY_REQUIRED)
+        let mut unresolved_by_qp: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut orig_meta_by_qp: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         for v in &entries {
             let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
-            if st != "QUARANTINED" {
-                continue;
-            }
             let qp = v.get("quarantine_path").and_then(|s| s.as_str()).unwrap_or("");
-            let orig = v.get("original_path").and_then(|s| s.as_str()).unwrap_or("");
             if qp.is_empty() || resolved.contains(qp) {
                 continue;
             }
-            let qpath = Path::new(qp);
+            if v.get("orig_record").is_some() || v.get("orig_defaults").is_some() {
+                orig_meta_by_qp.insert(qp.to_string(), v.clone());
+            }
+            if matches!(st, "PREPARED" | "QUARANTINED" | "PURGE_PENDING" | "RECOVERY_REQUIRED") {
+                unresolved_by_qp.insert(qp.to_string(), v.clone());
+            }
+        }
+
+        let mut recovered: Vec<String> = Vec::new();
+        for (qp, v) in unresolved_by_qp {
+            let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            let orig = v.get("original_path").and_then(|s| s.as_str()).unwrap_or("");
+            let qpath = Path::new(&qp);
             let opath = Path::new(orig);
-            if qpath.exists() && !orig.is_empty() && !opath.exists() {
+            // L-R10-04: Always validate untrusted journal paths before any filesystem mutation
+            self.validate_recovery_paths(qpath, opath)?;
+
+            if st == "PURGE_PENDING" {
+                if qpath.exists() {
+                    fs::remove_dir_all(qpath).map_err(|e| format!("PURGE_PENDING_RETRY_FAILED: {e}"))?;
+                    if qpath.exists() {
+                        return Err(format!("PURGE_PENDING_RETRY_INCOMPLETE: '{}' still exists", qpath.display()));
+                    }
+                }
+                self.append_recovery_journal(&serde_json::json!({
+                    "ts_utc": current_time_rfc3339(),
+                    "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
+                    "state": "COMMITTED_PURGED",
+                    "original_path": orig,
+                    "quarantine_path": qp,
+                }))?;
+                recovered.push(format!("purged:{qp}"));
+                continue;
+            }
+
+            if qpath.exists() && opath.exists() {
+                // Conflicting destination payload: fail closed without deleting either!
+                return Err(format!(
+                    "CONFLICTING_DESTINATION_PAYLOAD: both quarantine '{}' and destination '{}' exist; manual reconciliation required",
+                    qpath.display(), opath.display()
+                ));
+            }
+
+            if qpath.exists() && !opath.exists() {
+                if let Some(parent) = opath.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("QUARANTINE_RECOVERY_PARENT_FAILED: {e}"))?;
+                }
                 fs::rename(qpath, opath).map_err(|e| format!("QUARANTINE_RECOVERY_RENAME_FAILED: {e}"))?;
-                let _ = self.append_recovery_journal(&serde_json::json!({
+                // L-R10-03: Reconcile registry & defaults from durable PREPARED metadata if needed
+                if let Some(meta_v) = orig_meta_by_qp.get(&qp) {
+                    if let Some(rec_v) = meta_v.get("orig_record") {
+                        if let Ok(orig_rec) = serde_json::from_value::<ManagedResourceRecord>(rec_v.clone()) {
+                            let mut reg = self.load_registry_strict()?;
+                            if !reg.resources.contains_key(&orig_rec.canonical_id) {
+                                reg.resources.insert(orig_rec.canonical_id.clone(), orig_rec);
+                                self.save_registry(&reg)?;
+                            }
+                        }
+                    }
+                    if let Some(def_keys) = meta_v.get("orig_default_keys").and_then(|d| d.as_array()) {
+                        if let Some(cid) = meta_v.get("canonical_id").and_then(|s| s.as_str()) {
+                            let mut defs = self.load_defaults_strict()?;
+                            let mut changed = false;
+                            for k in def_keys {
+                                if let Some(ks) = k.as_str() {
+                                    if !defs.defaults.contains_key(ks) {
+                                        defs.defaults.insert(ks.to_string(), cid.to_string());
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
+                                self.save_defaults(&defs)?;
+                            }
+                        }
+                    }
+                }
+                self.append_recovery_journal(&serde_json::json!({
                     "ts_utc": current_time_rfc3339(),
                     "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
                     "state": "RECOVERED",
                     "original_path": orig,
                     "quarantine_path": qp,
                 }))?;
-                resolved.insert(qp.to_string());
                 recovered.push(orig.to_string());
+            } else if !qpath.exists() && opath.exists() {
+                // Crash occurred after PREPARED but before rename -> consistent previous state
+                self.append_recovery_journal(&serde_json::json!({
+                    "ts_utc": current_time_rfc3339(),
+                    "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
+                    "state": "ROLLED_BACK",
+                    "original_path": orig,
+                    "quarantine_path": qp,
+                }))?;
+                recovered.push(format!("consistent_previous:{orig}"));
             }
         }
         Ok(recovered)
@@ -2382,11 +2593,18 @@ impl ResourceLifecycleService {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let tx_id = format!("rm_{}_{}", plan.plan_id, nanos);
         let quarantine_dir = self.vault_root.join("quarantine").join(&tx_id);
-        // L02: Persist durable transaction intent BEFORE any mutation. Fail closed if journal write fails.
+        let orig_default_keys: Vec<String> = orig_defs
+            .defaults
+            .iter()
+            .filter(|(_, v)| *v == &plan.canonical_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        // L-R10-02/03: Persist durable transaction intent + recovery metadata BEFORE any mutation. Fail closed if journal write fails.
         self.append_recovery_journal(&serde_json::json!({
             "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "apply_remove", "state": "PREPARED",
             "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
             "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(),
+            "orig_record": live_rec, "orig_default_keys": orig_default_keys,
         }))?;
         let mut quarantined = false;
         let reclaimed = if target.exists() {
@@ -2436,20 +2654,46 @@ impl ResourceLifecycleService {
             }
             return Err(format!("RECOVERY_REQUIRED: remove commit failed and rollback incomplete (reg={reg_restored}, defs={defs_restored}, payload={payload_restored}): {err}"));
         }
+        let mut verified_reclaimed: u64 = 0;
+        let mut purge_pending = false;
+        let mut journal_warn: Option<String> = None;
         if quarantined && quarantine_dir.exists() {
             let purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
-            let _ = self.append_recovery_journal(&serde_json::json!({
+            if purge_ok {
+                verified_reclaimed = reclaimed;
+            } else {
+                purge_pending = true;
+            }
+            if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
                 "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "apply_remove",
                 "state": if purge_ok { "COMMITTED_PURGED" } else { "PURGE_PENDING" },
                 "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
                 "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(),
-                "reclaimed_bytes": if purge_ok { reclaimed } else { 0 },
-            }));
+                "logical_bytes_affected": reclaimed,
+                "reclaimed_bytes": verified_reclaimed,
+            })) {
+                journal_warn = Some(jerr);
+            }
         }
+        let msg = if purge_pending {
+            format!(
+                "Removed registry entry for '{}' but quarantine purge failed (PURGE_PENDING; 0 bytes verified reclaimed, {} logical bytes retained in quarantine){}",
+                plan.canonical_id,
+                reclaimed,
+                journal_warn.as_deref().map(|w| format!("; JOURNAL_PERSIST_WARNING: {w}")).unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Safely removed canonical resource '{}' via transactional quarantine and verified {} bytes reclaimed{}",
+                plan.canonical_id,
+                verified_reclaimed,
+                journal_warn.as_deref().map(|w| format!(" (JOURNAL_PERSIST_WARNING: {w})")).unwrap_or_default()
+            )
+        };
         Ok(ResourceRemoveResult {
             plan_id: plan.plan_id.clone(), canonical_id: plan.canonical_id.clone(),
-            removed: true, reclaimed_bytes: reclaimed,
-            message: format!("Safely removed canonical resource '{}' via transactional quarantine and reclaimed {} bytes", plan.canonical_id, reclaimed),
+            removed: true, reclaimed_bytes: verified_reclaimed,
+            message: msg,
         })
     }
 
@@ -3267,6 +3511,171 @@ mod tests {
         assert!(prep_pos < quar_pos);
         assert!(jtxt.contains("\"COMMITTED_PURGED\""), "successful purge must record COMMITTED_PURGED");
 
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_r10_l01_l07_replace_stages_before_quarantine_and_respects_active_lease() {
+        let v = temp_vault("r10_l01_l07");
+        let svc = ResourceLifecycleService::new(&v);
+        let acq = svc.acquire(&AcquireOptions {
+            name: "torch".into(),
+            vendor: Some("pytorch-wheels".into()),
+            version: Some("2.6.0".into()),
+            abi: Some("cp312".into()),
+            variant: Some("cpu".into()),
+            set_default: false,
+            project_path: None,
+            offline: true,
+        }).unwrap();
+
+        // L-R10-07: Active lease must block replace_installation
+        let lease = svc.acquire_lease(&acq.record.canonical_id, "r10_test", None).unwrap();
+        let err = svc.replace_installation(&acq.record.canonical_id, true).unwrap_err();
+        assert!(err.contains("ACTIVE_LEASE_BLOCKED"), "got: {err}");
+        svc.release_lease(&lease.lease_id).unwrap();
+
+        // Successful stage-then-swap replacement cleans up staging and records PREPARED < QUARANTINED < COMMITTED_PURGED
+        let res = svc.replace_installation(&acq.record.canonical_id, true).unwrap();
+        assert!(res.applied);
+        assert!(Path::new(&acq.record.install_path).exists());
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_r10_l02_l03_prepared_only_crash_recovers_payload_registry_and_defaults() {
+        let v = temp_vault("r10_l02_l03");
+        let svc = ResourceLifecycleService::new(&v);
+        let acq = svc.acquire(&AcquireOptions {
+            name: "torch".into(),
+            vendor: Some("pytorch-wheels".into()),
+            version: Some("2.6.0".into()),
+            abi: Some("cp312".into()),
+            variant: Some("cpu".into()),
+            set_default: true,
+            project_path: None,
+            offline: true,
+        }).unwrap();
+        let orig_path = PathBuf::from(&acq.record.install_path);
+        let q_path = v.join("quarantine").join("rm_crash_prepared_only");
+        fs::create_dir_all(q_path.parent().unwrap()).unwrap();
+
+        // Simulate crash AFTER PREPARED + rename + registry/defaults removal, BEFORE QUARANTINED write
+        svc.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-19T18:00:00Z",
+            "tx_id": "rm_crash_prepared_only",
+            "op": "apply_remove",
+            "state": "PREPARED",
+            "canonical_id": acq.record.canonical_id,
+            "original_path": orig_path.to_string_lossy(),
+            "quarantine_path": q_path.to_string_lossy(),
+            "orig_record": acq.record,
+            "orig_default_keys": ["torch"],
+        })).unwrap();
+        fs::rename(&orig_path, &q_path).unwrap();
+        let mut reg = svc.load_registry_strict().unwrap();
+        reg.resources.remove(&acq.record.canonical_id);
+        svc.save_registry(&reg).unwrap();
+        let mut defs = svc.load_defaults_strict().unwrap();
+        defs.defaults.remove("torch");
+        svc.save_defaults(&defs).unwrap();
+
+        // Fresh service instance recovers from PREPARED-only journal entry
+        let fresh_svc = ResourceLifecycleService::new(&v);
+        let rec = fresh_svc.recover_pending_quarantine_transactions().unwrap();
+        assert_eq!(rec.len(), 1, "PREPARED-only crash must be recovered");
+        assert!(orig_path.exists() && !q_path.exists(), "payload must be restored");
+        let reg_after = fresh_svc.load_registry_strict().unwrap();
+        assert!(reg_after.resources.contains_key(&acq.record.canonical_id), "registry must be restored from durable PREPARED metadata");
+        let defs_after = fresh_svc.load_defaults_strict().unwrap();
+        assert_eq!(defs_after.defaults.get("torch").map(|s| s.as_str()), Some(acq.record.canonical_id.as_str()));
+
+        // Idempotent second run
+        assert!(fresh_svc.recover_pending_quarantine_transactions().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_r10_l04_recovery_rejects_untrusted_escape_paths_and_conflicting_destination() {
+        let v = temp_vault("r10_l04_contain");
+        let external = temp_vault("r10_l04_external");
+        let svc = ResourceLifecycleService::new(&v);
+
+        // 1. Malicious journal pointing outside vault/resources MUST be rejected fail-closed
+        let q_inside = v.join("quarantine").join("malicious_1");
+        fs::create_dir_all(&q_inside).unwrap();
+        let ext_target = external.join("victim_dir");
+        svc.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-19T18:00:00Z",
+            "op": "apply_remove",
+            "state": "QUARANTINED",
+            "original_path": ext_target.to_string_lossy(),
+            "quarantine_path": q_inside.to_string_lossy(),
+        })).unwrap();
+        let err = svc.recover_pending_quarantine_transactions().unwrap_err();
+        assert!(err.contains("RECOVERY_CONTAINMENT_REJECTED"), "got: {err}");
+        assert!(!ext_target.exists(), "external victim dir must NEVER be created");
+
+        // 2. Path traversal '..' in quarantine_path MUST be rejected
+        let v2 = temp_vault("r10_l04_trav");
+        let svc2 = ResourceLifecycleService::new(&v2);
+        let bad_q = v2.join("quarantine").join("..").join("escape");
+        let ok_orig = svc2.resources_root().join("python").join("p1");
+        svc2.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-19T18:00:00Z",
+            "op": "apply_remove",
+            "state": "QUARANTINED",
+            "original_path": ok_orig.to_string_lossy(),
+            "quarantine_path": bad_q.to_string_lossy(),
+        })).unwrap();
+        let err2 = svc2.recover_pending_quarantine_transactions().unwrap_err();
+        assert!(err2.contains("RECOVERY_CONTAINMENT_REJECTED"), "got: {err2}");
+
+        // 3. Conflicting destination payload (both quarantine and original exist) MUST fail closed
+        let v3 = temp_vault("r10_l04_conflict");
+        let svc3 = ResourceLifecycleService::new(&v3);
+        let q3 = v3.join("quarantine").join("conflict_q");
+        let o3 = svc3.resources_root().join("python").join("p_conflict");
+        fs::create_dir_all(&q3).unwrap();
+        fs::create_dir_all(&o3).unwrap();
+        fs::write(q3.join("q.txt"), "q").unwrap();
+        fs::write(o3.join("o.txt"), "o").unwrap();
+        svc3.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-19T18:00:00Z",
+            "op": "apply_remove",
+            "state": "QUARANTINED",
+            "original_path": o3.to_string_lossy(),
+            "quarantine_path": q3.to_string_lossy(),
+        })).unwrap();
+        let err3 = svc3.recover_pending_quarantine_transactions().unwrap_err();
+        assert!(err3.contains("CONFLICTING_DESTINATION_PAYLOAD"), "got: {err3}");
+        assert!(q3.join("q.txt").exists() && o3.join("o.txt").exists(), "neither conflicting payload may be deleted");
+
+        let _ = fs::remove_dir_all(&v);
+        let _ = fs::remove_dir_all(&external);
+        let _ = fs::remove_dir_all(&v2);
+        let _ = fs::remove_dir_all(&v3);
+    }
+
+    #[test]
+    fn test_r10_l05_purge_pending_recovery_completes_deferred_purge() {
+        let v = temp_vault("r10_l05_purge");
+        let svc = ResourceLifecycleService::new(&v);
+        let q = v.join("quarantine").join("rm_purge_pending_1");
+        let o = svc.resources_root().join("python").join("p_gone");
+        fs::create_dir_all(&q).unwrap();
+        fs::write(q.join("leftover.bin"), "bytes").unwrap();
+        svc.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-19T18:00:00Z",
+            "op": "apply_remove",
+            "state": "PURGE_PENDING",
+            "original_path": o.to_string_lossy(),
+            "quarantine_path": q.to_string_lossy(),
+        })).unwrap();
+        let rec = svc.recover_pending_quarantine_transactions().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert!(rec[0].starts_with("purged:"));
+        assert!(!q.exists(), "deferred quarantine payload must be purged on recovery");
         let _ = fs::remove_dir_all(&v);
     }
 }

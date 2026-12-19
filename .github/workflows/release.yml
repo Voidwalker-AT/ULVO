@@ -34,6 +34,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $sha = git rev-parse HEAD
           Write-Host "Frozen commit: $sha"
+          python -m pip install --quiet PyYAML
           python scripts/release_preflight.py --repo-root . --git-ref "${{ github.ref }}"
           if ($LASTEXITCODE -ne 0) { throw "ULVO release preflight failed with exit code $LASTEXITCODE" }
 

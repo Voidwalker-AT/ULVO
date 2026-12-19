@@ -17,7 +17,7 @@ def _extract_regex(path: pathlib.Path, pattern: str) -> str | None:
 
 
 def _tag_matches_version(tag_ver: str, canonical: str) -> bool:
-    return tag_ver == canonical or tag_ver.startswith(f"{canonical}-")
+    return tag_ver == canonical
 
 
 def check_version_alignment(repo_root: pathlib.Path, git_ref: str = "") -> tuple[bool, dict]:
@@ -56,6 +56,31 @@ def check_version_alignment(repo_root: pathlib.Path, git_ref: str = "") -> tuple
     }
 
 
+def _is_disabled_if(val: object) -> bool:
+    if val is False:
+        return True
+    if isinstance(val, str):
+        norm = val.strip().lower().replace(" ", "")
+        if norm in {"false", "${{false}}", "0", "never"}:
+            return True
+    return False
+
+
+def _has_real_command(run_text: str, marker: str) -> bool:
+    if marker == "actions/upload-artifact" or marker == "actions/download-artifact" or marker == "SHA256SUMS.txt" or marker == "utavo_installer.iss" or marker == "ulvo_installer.iss" or marker == "test_ulvo_packaging_contract.py" or marker == "LASTEXITCODE":
+        return marker in run_text
+    for raw in run_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        low = line.lower()
+        if low.startswith(("echo ", "write-host ", "write-output ", "printf ", "rem ", "::")):
+            continue
+        if marker in line:
+            return True
+    return False
+
+
 def _job_run_text(job: dict) -> str:
     parts = []
     for step in job.get("steps") or []:
@@ -83,6 +108,8 @@ def check_workflow_integrity(workflow_path: pathlib.Path) -> tuple[bool, dict]:
     if not isinstance(bv, dict):
         reasons.append("missing_build_and_verify_job")
     else:
+        if _is_disabled_if(bv.get("if")):
+            reasons.append("forbidden_disabled_job_if:build-and-verify")
         if bv.get("continue-on-error") is True:
             reasons.append("forbidden_continue_on_error_in_build_and_verify")
         for step in bv.get("steps") or []:
@@ -100,7 +127,7 @@ def check_workflow_integrity(workflow_path: pathlib.Path) -> tuple[bool, dict]:
             ("LASTEXITCODE", "build_job_missing_native_exit_checks"),
             ("actions/upload-artifact", "build_job_missing_artifact_upload"),
         ):
-            if marker not in bt:
+            if not _has_real_command(bt, marker):
                 reasons.append(code)
 
     pub = jobs.get("publish-release")
