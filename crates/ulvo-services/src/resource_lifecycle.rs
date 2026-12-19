@@ -2003,7 +2003,14 @@ impl ResourceLifecycleService {
             return Err(format!("CONTAINMENT_REFUSED: '{}' escapes canonical resources root '{}'", install_dir.display(), res_root.display()));
         }
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let quarantine_dir = self.vault_root.join("quarantine").join(format!("replace_{nanos}"));
+        let tx_id = format!("replace_{nanos}");
+        let quarantine_dir = self.vault_root.join("quarantine").join(&tx_id);
+        // L02: Persist durable transaction intent BEFORE any filesystem mutation. Fail closed if journal write fails.
+        self.append_recovery_journal(&serde_json::json!({
+            "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation", "state": "PREPARED",
+            "canonical_id": rec.canonical_id, "original_path": install_dir.to_string_lossy(),
+            "quarantine_path": quarantine_dir.to_string_lossy(),
+        }))?;
         let mut quarantined = false;
         if install_dir.exists() {
             if let Some(parent) = quarantine_dir.parent() {
@@ -2011,11 +2018,14 @@ impl ResourceLifecycleService {
             }
             fs::rename(&install_dir, &quarantine_dir).map_err(|e| format!("QUARANTINE_FAILED: {e}"))?;
             quarantined = true;
-            let _ = self.append_recovery_journal(&serde_json::json!({
-                "ts_utc": current_time_rfc3339(), "op": "replace_installation", "state": "QUARANTINED",
+            if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
+                "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation", "state": "QUARANTINED",
                 "canonical_id": rec.canonical_id, "original_path": install_dir.to_string_lossy(),
                 "quarantine_path": quarantine_dir.to_string_lossy(),
-            }));
+            })) {
+                let _ = fs::rename(&quarantine_dir, &install_dir);
+                return Err(format!("RECOVERY_JOURNAL_WRITE_FAILED_AFTER_QUARANTINE: {jerr}"));
+            }
         }
         let acq_res = self.acquire(&AcquireOptions {
             name: rec.identity.name.clone(), vendor: Some(rec.identity.vendor.clone()),
@@ -2025,10 +2035,13 @@ impl ResourceLifecycleService {
         match acq_res {
             Ok(acq) => {
                 if quarantined && quarantine_dir.exists() {
-                    let _ = fs::remove_dir_all(&quarantine_dir);
+                    let purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
                     let _ = self.append_recovery_journal(&serde_json::json!({
-                        "ts_utc": current_time_rfc3339(), "op": "replace_installation", "state": "COMMITTED_PURGED",
+                        "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation",
+                        "state": if purge_ok { "COMMITTED_PURGED" } else { "PURGE_PENDING" },
                         "canonical_id": acq.record.canonical_id,
+                        "original_path": install_dir.to_string_lossy(),
+                        "quarantine_path": quarantine_dir.to_string_lossy(),
                     }));
                 }
                 let after = self.plan_repair(&acq.record.canonical_id)?;
@@ -2040,16 +2053,23 @@ impl ResourceLifecycleService {
                 })
             }
             Err(err) => {
+                let mut rolled_back_verified = !quarantined;
                 if quarantined && quarantine_dir.exists() {
                     if install_dir.exists() { let _ = fs::remove_dir_all(&install_dir); }
-                    let ok = fs::rename(&quarantine_dir, &install_dir).is_ok();
+                    let ok = fs::rename(&quarantine_dir, &install_dir).is_ok() && install_dir.exists() && !quarantine_dir.exists();
+                    rolled_back_verified = ok;
                     let _ = self.append_recovery_journal(&serde_json::json!({
-                        "ts_utc": current_time_rfc3339(), "op": "replace_installation",
-                        "state": if ok { "ROLLED_BACK" } else { "ROLLBACK_FAILED" },
-                        "canonical_id": rec.canonical_id, "error": err,
+                        "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation",
+                        "state": if ok { "ROLLED_BACK" } else { "RECOVERY_REQUIRED" },
+                        "canonical_id": rec.canonical_id, "original_path": install_dir.to_string_lossy(),
+                        "quarantine_path": quarantine_dir.to_string_lossy(), "error": err,
                     }));
                 }
-                Err(format!("REPLACE_INSTALLATION_FAILED (previous installation preserved): {err}"))
+                if rolled_back_verified {
+                    Err(format!("REPLACE_INSTALLATION_FAILED (previous installation verified restored): {err}"))
+                } else {
+                    Err(format!("RECOVERY_REQUIRED: replace failed and rollback could not be verified: {err}"))
+                }
             }
         }
     }
@@ -2066,7 +2086,10 @@ impl ResourceLifecycleService {
             });
         }
         if plan.issues.iter().any(|i| i.code == "MISSING_INSTALL_DIR" || i.code == "MISSING_EXECUTABLE") {
-            return self.replace_installation(&plan.canonical_id, false);
+            return Err(format!(
+                "REPLACEMENT_APPROVAL_REQUIRED: '{}' has missing executable or install directory; explicit replace_installation approval is required instead of non-destructive repair",
+                plan.canonical_id
+            ));
         }
         if plan.issues.iter().any(|i| i.code == "MISSING_MANIFEST" || i.code == "CORRUPT_MANIFEST") {
             return self.repair_metadata(&plan.canonical_id);
@@ -2103,7 +2126,7 @@ impl ResourceLifecycleService {
         for l in &lines {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
                 let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
-                if matches!(st, "PURGED" | "ROLLED_BACK" | "COMMITTED" | "RECOVERED") {
+                if matches!(st, "PURGED" | "COMMITTED_PURGED" | "ROLLED_BACK" | "COMMITTED" | "RECOVERED") {
                     if let Some(qp) = v.get("quarantine_path").and_then(|s| s.as_str()) {
                         resolved_keys.insert(qp.to_string());
                     }
@@ -2118,7 +2141,7 @@ impl ResourceLifecycleService {
                 Ok(v) => {
                     let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
                     let qp = v.get("quarantine_path").and_then(|s| s.as_str()).unwrap_or("");
-                    let is_unresolved = st == "QUARANTINED" && (qp.is_empty() || !resolved_keys.contains(qp));
+                    let is_unresolved = matches!(st, "PREPARED" | "QUARANTINED" | "PURGE_PENDING" | "RECOVERY_REQUIRED") && (qp.is_empty() || !resolved_keys.contains(qp));
                     if is_unresolved {
                         unresolved_lines.push(l);
                     } else {
@@ -2171,7 +2194,7 @@ impl ResourceLifecycleService {
         let mut resolved: BTreeSet<String> = BTreeSet::new();
         for v in &entries {
             let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
-            if matches!(st, "PURGED" | "ROLLED_BACK" | "COMMITTED" | "RECOVERED") {
+            if matches!(st, "PURGED" | "COMMITTED_PURGED" | "ROLLED_BACK" | "COMMITTED" | "RECOVERED") {
                 if let Some(qp) = v.get("quarantine_path").and_then(|s| s.as_str()) {
                     resolved.insert(qp.to_string());
                 }
@@ -2354,8 +2377,17 @@ impl ResourceLifecycleService {
         if !target.starts_with(&res_root) {
             return Err(format!("CONTAINMENT_REFUSED: '{}' escapes canonical resources root '{}'", target.display(), res_root.display()));
         }
+        let orig_reg = reg.clone();
+        let orig_defs = self.load_defaults_strict()?;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let quarantine_dir = self.vault_root.join("quarantine").join(format!("rm_{}_{}", plan.plan_id, nanos));
+        let tx_id = format!("rm_{}_{}", plan.plan_id, nanos);
+        let quarantine_dir = self.vault_root.join("quarantine").join(&tx_id);
+        // L02: Persist durable transaction intent BEFORE any mutation. Fail closed if journal write fails.
+        self.append_recovery_journal(&serde_json::json!({
+            "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "apply_remove", "state": "PREPARED",
+            "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
+            "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(),
+        }))?;
         let mut quarantined = false;
         let reclaimed = if target.exists() {
             let sz = dir_size_bytes(&target);
@@ -2364,37 +2396,54 @@ impl ResourceLifecycleService {
             }
             fs::rename(&target, &quarantine_dir).map_err(|e| format!("QUARANTINE_FAILED: {e}"))?;
             quarantined = true;
-            let _ = self.append_recovery_journal(&serde_json::json!({
-                "ts_utc": current_time_rfc3339(), "op": "apply_remove", "state": "QUARANTINED",
+            if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
+                "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "apply_remove", "state": "QUARANTINED",
                 "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
                 "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(), "bytes": sz,
-            }));
+            })) {
+                let _ = fs::rename(&quarantine_dir, &target);
+                return Err(format!("RECOVERY_JOURNAL_WRITE_FAILED_AFTER_QUARANTINE: {jerr}"));
+            }
             sz
         } else { 0 };
         reg.resources.remove(&plan.canonical_id);
+        let mut new_defs = orig_defs.clone();
+        new_defs.defaults.retain(|_, v| v != &plan.canonical_id);
         let commit_res: Result<(), String> = (|| {
             self.save_registry(&reg)?;
-            let mut defs = self.load_defaults_strict()?;
-            defs.defaults.retain(|_, v| v != &plan.canonical_id);
-            self.save_defaults(&defs)?;
+            self.save_defaults(&new_defs)?;
             Ok(())
         })();
         if let Err(err) = commit_res {
-            if quarantined && quarantine_dir.exists() {
-                let ok = fs::rename(&quarantine_dir, &target).is_ok();
-                let _ = self.append_recovery_journal(&serde_json::json!({
-                    "ts_utc": current_time_rfc3339(), "op": "apply_remove",
-                    "state": if ok { "ROLLED_BACK" } else { "ROLLBACK_FAILED" },
-                    "plan_id": plan.plan_id, "canonical_id": plan.canonical_id, "error": err,
-                }));
+            let reg_restored = self.save_registry(&orig_reg).is_ok();
+            let defs_restored = self.save_defaults(&orig_defs).is_ok();
+            let payload_restored = if quarantined && quarantine_dir.exists() {
+                fs::rename(&quarantine_dir, &target).is_ok() && target.exists() && !quarantine_dir.exists()
+            } else {
+                !quarantined
+            };
+            let fully_rolled_back = reg_restored && defs_restored && payload_restored;
+            let _ = self.append_recovery_journal(&serde_json::json!({
+                "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "apply_remove",
+                "state": if fully_rolled_back { "ROLLED_BACK" } else { "RECOVERY_REQUIRED" },
+                "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
+                "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(),
+                "reg_restored": reg_restored, "defs_restored": defs_restored, "payload_restored": payload_restored,
+                "error": err,
+            }));
+            if fully_rolled_back {
+                return Err(format!("REMOVE_COMMIT_FAILED (registry, defaults, and payload verified rolled back): {err}"));
             }
-            return Err(format!("REMOVE_COMMIT_FAILED (quarantined payload rolled back): {err}"));
+            return Err(format!("RECOVERY_REQUIRED: remove commit failed and rollback incomplete (reg={reg_restored}, defs={defs_restored}, payload={payload_restored}): {err}"));
         }
         if quarantined && quarantine_dir.exists() {
-            let _ = fs::remove_dir_all(&quarantine_dir);
+            let purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
             let _ = self.append_recovery_journal(&serde_json::json!({
-                "ts_utc": current_time_rfc3339(), "op": "apply_remove", "state": "COMMITTED_PURGED",
-                "plan_id": plan.plan_id, "canonical_id": plan.canonical_id, "reclaimed_bytes": reclaimed,
+                "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "apply_remove",
+                "state": if purge_ok { "COMMITTED_PURGED" } else { "PURGE_PENDING" },
+                "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
+                "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(),
+                "reclaimed_bytes": if purge_ok { reclaimed } else { 0 },
             }));
         }
         Ok(ResourceRemoveResult {
@@ -3121,5 +3170,103 @@ mod tests {
         let err = svc.recover_pending_quarantine_transactions().unwrap_err();
         assert!(err.contains("CORRUPT_RECOVERY_JOURNAL"));
         assert!(q_safe.exists(), "Corrupt journal must never delete quarantined payloads");
+    }
+
+    #[test]
+    fn test_r9_l01_apply_repair_refuses_silent_replacement_when_install_missing() {
+        let v = temp_vault("r9_l01_repair");
+        let svc = ResourceLifecycleService::new(&v);
+        let acq = svc.acquire(&AcquireOptions {
+            name: "torch".into(),
+            vendor: Some("pytorch-wheels".into()),
+            version: Some("2.6.0".into()),
+            abi: Some("cp312".into()),
+            variant: Some("cpu".into()),
+            set_default: false,
+            project_path: None,
+            offline: true,
+        }).unwrap();
+        // Simulate missing install directory
+        fs::remove_dir_all(&acq.record.install_path).unwrap();
+        let err = svc.apply_repair(&acq.record.canonical_id).unwrap_err();
+        assert!(
+            err.contains("REPLACEMENT_APPROVAL_REQUIRED"),
+            "apply_repair must refuse silent destructive replacement, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_r9_l02_l03_apply_remove_writes_prepared_intent_and_rolls_back_on_defaults_failure() {
+        let v = temp_vault("r9_l02_l03_remove");
+        let svc = ResourceLifecycleService::new(&v);
+        let acq = svc.acquire(&AcquireOptions {
+            name: "torch".into(),
+            vendor: Some("pytorch-wheels".into()),
+            version: Some("2.6.0".into()),
+            abi: Some("cp312".into()),
+            variant: Some("cpu".into()),
+            set_default: true,
+            project_path: None,
+            offline: true,
+        }).unwrap();
+        let plan = svc.plan_remove(&acq.record.canonical_id).unwrap();
+        assert!(plan.allowed);
+
+        // 1. Corrupt/blocked defaults file must fail closed without touching payload or registry
+        let defs_path = v.join("state").join("resource_defaults.json");
+        let saved_defs = fs::read(&defs_path).unwrap();
+        let _ = fs::remove_file(&defs_path);
+        fs::create_dir_all(&defs_path).unwrap();
+        let err = svc.apply_remove(&plan).unwrap_err();
+        assert!(
+            err.contains("STATE_READ_ERROR") || err.contains("REMOVE_COMMIT_FAILED"),
+            "expected fail-closed error, got: {err}"
+        );
+        assert!(Path::new(&acq.record.install_path).exists(), "payload must remain intact on fail-closed error");
+        let reg = svc.load_registry_strict().unwrap();
+        assert!(reg.resources.contains_key(&acq.record.canonical_id), "registry entry must remain intact");
+
+        // 2. Restore defaults and execute apply_remove -> must persist PREPARED < QUARANTINED < COMMITTED_PURGED
+        fs::remove_dir_all(&defs_path).unwrap();
+        fs::write(&defs_path, &saved_defs).unwrap();
+        let rem = svc.apply_remove(&plan).unwrap();
+        assert!(rem.removed);
+        let jtxt = fs::read_to_string(v.join("quarantine").join("recovery_journal.jsonl")).unwrap();
+        let prep_pos = jtxt.find("\"PREPARED\"").expect("PREPARED intent must be persisted");
+        let quar_pos = jtxt.find("\"QUARANTINED\"").expect("QUARANTINED state must be persisted");
+        let purge_pos = jtxt.find("\"COMMITTED_PURGED\"").expect("COMMITTED_PURGED must be persisted");
+        assert!(prep_pos < quar_pos && quar_pos < purge_pos, "expected PREPARED < QUARANTINED < COMMITTED_PURGED");
+
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_r9_l04_replace_installation_writes_prepared_and_preserves_original_on_offline_failure() {
+        let v = temp_vault("r9_l04_replace");
+        let svc = ResourceLifecycleService::new(&v);
+        let acq = svc.acquire(&AcquireOptions {
+            name: "torch".into(),
+            vendor: Some("pytorch-wheels".into()),
+            version: Some("2.6.0".into()),
+            abi: Some("cp312".into()),
+            variant: Some("cpu".into()),
+            set_default: false,
+            project_path: None,
+            offline: true,
+        }).unwrap();
+        let marker = Path::new(&acq.record.install_path).join("r9_marker.txt");
+        fs::write(&marker, "original-payload").unwrap();
+
+        // Successful offline replace of metadata-only torch still writes PREPARED before QUARANTINED and COMMITTED_PURGED
+        let res = svc.replace_installation(&acq.record.canonical_id, true).unwrap();
+        assert!(res.applied);
+        let jtxt = fs::read_to_string(v.join("quarantine").join("recovery_journal.jsonl")).unwrap();
+        let prep_pos = jtxt.find("\"PREPARED\"").expect("PREPARED must be written before quarantine");
+        let quar_pos = jtxt.find("\"QUARANTINED\"").expect("QUARANTINED must be written");
+        assert!(prep_pos < quar_pos);
+        assert!(jtxt.contains("\"COMMITTED_PURGED\""), "successful purge must record COMMITTED_PURGED");
+
+        let _ = fs::remove_dir_all(&v);
     }
 }

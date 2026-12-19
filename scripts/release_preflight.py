@@ -1,11 +1,12 @@
-"""Fail-closed release preflight for ULVO (version alignment & CI workflow integrity)."""
+"""Fail-closed structural release preflight for ULVO (exact version/tag & YAML workflow integrity)."""
 from __future__ import annotations
 
 import argparse
 import json
 import pathlib
 import re
-import sys
+
+import yaml
 
 
 def _extract_regex(path: pathlib.Path, pattern: str) -> str | None:
@@ -13,6 +14,10 @@ def _extract_regex(path: pathlib.Path, pattern: str) -> str | None:
         return None
     m = re.search(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
     return m.group(1) if m else None
+
+
+def _tag_matches_version(tag_ver: str, canonical: str) -> bool:
+    return tag_ver == canonical or tag_ver.startswith(f"{canonical}-")
 
 
 def check_version_alignment(repo_root: pathlib.Path, git_ref: str = "") -> tuple[bool, dict]:
@@ -41,7 +46,7 @@ def check_version_alignment(repo_root: pathlib.Path, git_ref: str = "") -> tuple
     canonical = next(iter(unique)) if len(unique) == 1 else None
     if git_ref.startswith("refs/tags/v") and canonical:
         tag_ver = git_ref.removeprefix("refs/tags/v")
-        if not tag_ver.startswith(canonical):
+        if not _tag_matches_version(tag_ver, canonical):
             reasons.append(f"tag_version_mismatch:tag={tag_ver}!=canonical={canonical}")
     return len(reasons) == 0, {
         "ok": len(reasons) == 0,
@@ -51,37 +56,75 @@ def check_version_alignment(repo_root: pathlib.Path, git_ref: str = "") -> tuple
     }
 
 
+def _job_run_text(job: dict) -> str:
+    parts = []
+    for step in job.get("steps") or []:
+        if isinstance(step, dict):
+            if step.get("run"):
+                parts.append(str(step["run"]))
+            if step.get("uses"):
+                parts.append(f"USES:{step['uses']}")
+    return "\n".join(parts)
+
+
 def check_workflow_integrity(workflow_path: pathlib.Path) -> tuple[bool, dict]:
     reasons: list[str] = []
     if not workflow_path.is_file():
         return False, {"ok": False, "reasons": [f"workflow_missing:{workflow_path}"]}
-    text = workflow_path.read_text(encoding="utf-8")
+    try:
+        doc = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, {"ok": False, "reasons": [f"workflow_yaml_invalid:{exc}"]}
+    if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
+        return False, {"ok": False, "reasons": ["workflow_missing_jobs_map"]}
 
-    if "build-and-verify:" not in text:
+    jobs: dict = doc["jobs"]
+    bv = jobs.get("build-and-verify")
+    if not isinstance(bv, dict):
         reasons.append("missing_build_and_verify_job")
     else:
-        build_section = text.split("build-and-verify:", 1)[1].split("publish-release:", 1)[0]
-        if "continue-on-error: true" in build_section:
+        if bv.get("continue-on-error") is True:
             reasons.append("forbidden_continue_on_error_in_build_and_verify")
-        if "LASTEXITCODE" not in build_section:
-            reasons.append("missing_native_exit_code_checks")
+        for step in bv.get("steps") or []:
+            if isinstance(step, dict) and step.get("continue-on-error") is True:
+                reasons.append("forbidden_step_continue_on_error_in_build_and_verify")
+        bt = _job_run_text(bv)
+        for marker, code in (
+            ("cargo test", "build_job_missing_cargo_test"),
+            ("cargo build --release -p ulvo-cli", "build_job_missing_cli_release_build"),
+            ("npm run build", "build_job_missing_frontend_build"),
+            ("cargo build --release -p ulvo-desktop", "build_job_missing_desktop_build"),
+            ("test_ulvo_packaging_contract.py", "build_job_missing_packaging_contract"),
+            ("ulvo_installer.iss", "build_job_missing_installer_build"),
+            ("SHA256SUMS.txt", "build_job_missing_sha256_manifest"),
+            ("LASTEXITCODE", "build_job_missing_native_exit_checks"),
+            ("actions/upload-artifact", "build_job_missing_artifact_upload"),
+        ):
+            if marker not in bt:
+                reasons.append(code)
 
-    if "publish-release:" not in text:
+    pub = jobs.get("publish-release")
+    if not isinstance(pub, dict):
         reasons.append("missing_publish_job")
     else:
-        pub_section = text.split("publish-release:", 1)[1].split("linux-portability-assessment:", 1)[0]
-        if "if: startsWith(github.ref, 'refs/tags/v')" not in pub_section:
-            reasons.append("publish_job_not_tag_gated")
-        if "needs: build-and-verify" not in pub_section:
+        cond = str(pub.get("if") or "").strip()
+        if cond != "startsWith(github.ref, 'refs/tags/v')":
+            reasons.append(f"publish_job_invalid_if_condition:{cond}")
+        needs = pub.get("needs")
+        needs_set = {needs} if isinstance(needs, str) else (set(needs) if isinstance(needs, list) else set())
+        if "build-and-verify" not in needs_set:
             reasons.append("publish_job_missing_build_and_verify_need")
-        if "SHA256SUMS.txt" not in pub_section:
+        pt = _job_run_text(pub)
+        if "SHA256SUMS.txt" not in pt:
             reasons.append("publish_job_missing_sha256_reverification")
+        if "actions/download-artifact" not in pt:
+            reasons.append("publish_job_missing_artifact_download")
 
     return len(reasons) == 0, {"ok": len(reasons) == 0, "reasons": reasons}
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Fail-closed ULVO release preflight")
+    ap = argparse.ArgumentParser(description="Fail-closed structural ULVO release preflight")
     ap.add_argument("--repo-root", type=pathlib.Path, default=pathlib.Path("."))
     ap.add_argument("--git-ref", default="")
     args = ap.parse_args(argv)

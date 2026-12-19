@@ -4492,7 +4492,7 @@ impl ProjectOrchestrator {
         };
 
         let receipts_dir = self.vault_root.join("receipts");
-        let _ = std::fs::create_dir_all(&receipts_dir);
+        let dir_ok = std::fs::create_dir_all(&receipts_dir).is_ok();
         let receipt_file = receipts_dir.join(format!("reclamation-receipt-{plan_id}.json"));
 
         let mut receipt = ReclamationApplyReceipt {
@@ -4507,14 +4507,16 @@ impl ProjectOrchestrator {
             physical_bytes_reclaimed,
             volume_free_bytes_delta,
             results,
-            receipt_path: Some(receipt_file.to_string_lossy().into_owned()),
+            receipt_path: None,
         };
 
-        if let Ok(json) = serde_json::to_string_pretty(&receipt) {
-            if ulvo_adapters::reject_links(&receipt_file).is_ok() {
-                let _ = ulvo_adapters::write_atomic(&receipt_file, json.as_bytes());
-            } else {
-                receipt.receipt_path = None;
+        if dir_ok && ulvo_adapters::reject_links(&receipt_file).is_ok() {
+            let mut to_persist = receipt.clone();
+            to_persist.receipt_path = Some(receipt_file.to_string_lossy().into_owned());
+            if let Ok(json) = serde_json::to_string_pretty(&to_persist) {
+                if ulvo_adapters::write_atomic(&receipt_file, json.as_bytes()).is_ok() && receipt_file.is_file() {
+                    receipt.receipt_path = Some(receipt_file.to_string_lossy().into_owned());
+                }
             }
         }
         Ok(receipt)
@@ -6145,4 +6147,33 @@ Version: 0.1.0
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+
+    #[test]
+    fn test_r9_l07_reclamation_receipt_path_is_none_when_receipt_persist_fails() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ulvo_r9_l07_{}__{}", std::process::id(), nanos));
+        let vault = tmp.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let orch = ProjectOrchestrator::new(vault.clone()).unwrap();
+
+        let preview = orch
+            .preview_reclamation_plan(ulvo_core::lifecycle::ReclamationPlanKind::CacheGc, None)
+            .unwrap();
+
+        // Block receipt file creation by placing a directory at the exact receipt file path
+        let receipt_blocker = vault
+            .join("receipts")
+            .join(format!("reclamation-receipt-{}.json", preview.plan_id));
+        std::fs::create_dir_all(&receipt_blocker).unwrap();
+
+        let receipt = orch
+            .apply_reclamation_plan(&preview.plan_id, Some(ulvo_core::lifecycle::ReclamationPlanKind::CacheGc))
+            .unwrap();
+        assert!(
+            receipt.receipt_path.is_none(),
+            "receipt_path must be None when receipt file could not be persisted, got: {:?}",
+            receipt.receipt_path
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
