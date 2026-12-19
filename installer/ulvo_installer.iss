@@ -3,7 +3,7 @@
 ; Preserves historical AppId for clean in-place upgrades and never deletes user vaults.
 
 #ifndef AppVersion
-  #define AppVersion "1.6.4"
+  #define AppVersion "1.6.5"
 #endif
 
 #define AppName "ULVO"

@@ -28,19 +28,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Freeze source identity & validate version
+      - name: Freeze source identity & run fail-closed release preflight
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $sha = git rev-parse HEAD
           Write-Host "Frozen commit: $sha"
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          Write-Host "Workspace version: $ver"
-          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            $tagVer = "${{ github.ref_name }}".TrimStart("v")
-            if (-not $tagVer.StartsWith($ver)) {
-              throw "Tag version $tagVer does not match Cargo.toml version $ver"
-            }
-          }
+          python scripts/release_preflight.py --repo-root . --git-ref "${{ github.ref }}"
+          if ($LASTEXITCODE -ne 0) { throw "ULVO release preflight failed with exit code $LASTEXITCODE" }
 
       - name: Set up Rust stable & Node.js 20
         uses: dtolnay/rust-toolchain@stable
@@ -64,15 +59,22 @@ jobs:
       - name: Build ULVO Desktop frontend & Tauri binary (x64)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           Push-Location apps/ulvo-desktop
           if (Test-Path package-lock.json) { npm ci } else { npm install --no-audit --no-fund }
+          if ($LASTEXITCODE -ne 0) { throw "npm install/ci failed with exit code $LASTEXITCODE" }
           npm run build
+          if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
           Pop-Location
           cargo build --release -p ulvo-desktop --features custom-protocol
+          if ($LASTEXITCODE -ne 0) { throw "cargo build ulvo-desktop failed with exit code $LASTEXITCODE" }
 
       - name: Verify ULVO packaging contract
         shell: pwsh
-        run: python scripts/test_ulvo_packaging_contract.py
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/test_ulvo_packaging_contract.py
+          if ($LASTEXITCODE -ne 0) { throw "ULVO packaging contract verification failed with exit code $LASTEXITCODE" }
 
       - name: Stage portable ZIP, Inno Setup x64 installer, and SHA256SUMS
         shell: pwsh
@@ -120,11 +122,17 @@ jobs:
           foreach ($f in @("ulvo.exe", "ulvo-agent.exe", "ulvo-desktop.exe", "unins000.exe")) {
             if (-not (Test-Path (Join-Path $instDir $f))) { throw "Installed file missing: $f" }
           }
-          & (Join-Path $instDir "ulvo.exe") --version
-          & (Join-Path $instDir "ulvo-agent.exe") --version
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $uVer = (& (Join-Path $instDir "ulvo.exe") --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $uVer -notmatch [regex]::Escape($cargoVer)) { throw "Installed ulvo.exe version mismatch: $uVer (expected $cargoVer, rc=$LASTEXITCODE)" }
+          $aVer = (& (Join-Path $instDir "ulvo-agent.exe") --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $aVer -notmatch [regex]::Escape($cargoVer)) { throw "Installed ulvo-agent.exe version mismatch: $aVer (expected $cargoVer, rc=$LASTEXITCODE)" }
           & (Join-Path $instDir "ulvo.exe") catalog search pytorch --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "ulvo catalog search failed with exit code $LASTEXITCODE" }
           & (Join-Path $instDir "ulvo.exe") telemetry status --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "ulvo telemetry status failed with exit code $LASTEXITCODE" }
           & (Join-Path $instDir "ulvo.exe") legal privacy | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "ulvo legal privacy failed with exit code $LASTEXITCODE" }
           $u = Start-Process -FilePath (Join-Path $instDir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "ULVO silent uninstall failed with exit code $($u.ExitCode)" }
           for ($i = 0; $i -lt 10 -and (Test-Path (Join-Path $instDir "ulvo.exe")); $i++) { Start-Sleep -Milliseconds 500 }
@@ -133,10 +141,15 @@ jobs:
       - name: Distribution acceptance smoke test
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           dist/stage/ulvo.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "staged ulvo.exe --version failed" }
           dist/stage/ulvo.exe catalog search pytorch --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "staged ulvo.exe catalog search failed" }
           dist/stage/ulvo.exe telemetry status --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "staged ulvo.exe telemetry status failed" }
           dist/stage/ulvo.exe legal privacy | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "staged ulvo.exe legal privacy failed" }
 
       - name: Upload immutable verified release artifacts
         uses: actions/upload-artifact@v4
@@ -161,6 +174,17 @@ jobs:
         with:
           name: ulvo-verified-release-assets
           path: dist
+
+      - name: Re-verify SHA-256 manifest before GitHub Release publish
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($line in (Get-Content dist/SHA256SUMS.txt)) {
+            if (-not $line.Trim()) { continue }
+            $parts = $line -split "\s+", 2
+            $actual = (Get-FileHash (Join-Path "dist" $parts[1].Trim()) -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $parts[0].ToLower()) { throw "SHA-256 mismatch before publish for $($parts[1])" }
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

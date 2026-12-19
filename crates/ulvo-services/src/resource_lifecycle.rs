@@ -2011,7 +2011,7 @@ impl ResourceLifecycleService {
             }
             fs::rename(&install_dir, &quarantine_dir).map_err(|e| format!("QUARANTINE_FAILED: {e}"))?;
             quarantined = true;
-            self.append_recovery_journal(&serde_json::json!({
+            let _ = self.append_recovery_journal(&serde_json::json!({
                 "ts_utc": current_time_rfc3339(), "op": "replace_installation", "state": "QUARANTINED",
                 "canonical_id": rec.canonical_id, "original_path": install_dir.to_string_lossy(),
                 "quarantine_path": quarantine_dir.to_string_lossy(),
@@ -2026,7 +2026,7 @@ impl ResourceLifecycleService {
             Ok(acq) => {
                 if quarantined && quarantine_dir.exists() {
                     let _ = fs::remove_dir_all(&quarantine_dir);
-                    self.append_recovery_journal(&serde_json::json!({
+                    let _ = self.append_recovery_journal(&serde_json::json!({
                         "ts_utc": current_time_rfc3339(), "op": "replace_installation", "state": "COMMITTED_PURGED",
                         "canonical_id": acq.record.canonical_id,
                     }));
@@ -2043,7 +2043,7 @@ impl ResourceLifecycleService {
                 if quarantined && quarantine_dir.exists() {
                     if install_dir.exists() { let _ = fs::remove_dir_all(&install_dir); }
                     let ok = fs::rename(&quarantine_dir, &install_dir).is_ok();
-                    self.append_recovery_journal(&serde_json::json!({
+                    let _ = self.append_recovery_journal(&serde_json::json!({
                         "ts_utc": current_time_rfc3339(), "op": "replace_installation",
                         "state": if ok { "ROLLED_BACK" } else { "ROLLBACK_FAILED" },
                         "canonical_id": rec.canonical_id, "error": err,
@@ -2079,14 +2079,132 @@ impl ResourceLifecycleService {
         })
     }
 
-    fn append_recovery_journal(&self, entry: &serde_json::Value) {
+    fn append_recovery_journal(&self, entry: &serde_json::Value) -> Result<(), String> {
         let qdir = self.vault_root.join("quarantine");
-        if fs::create_dir_all(&qdir).is_err() { return; }
+        fs::create_dir_all(&qdir).map_err(|e| format!("RECOVERY_JOURNAL_DIR_FAILED: {e}"))?;
         let jpath = qdir.join("recovery_journal.jsonl");
-        let mut lines: Vec<String> = fs::read_to_string(&jpath).ok().map(|s| s.lines().map(|l| l.to_string()).collect()).unwrap_or_default();
-        if let Ok(encoded) = serde_json::to_string(entry) { lines.push(encoded); }
-        if lines.len() > 200 { lines = lines.split_off(lines.len() - 200); }
-        let _ = fs::write(&jpath, format!("{}\n", lines.join("\n")));
+        let mut lines: Vec<String> = if jpath.exists() {
+            fs::read_to_string(&jpath)
+                .map_err(|e| format!("RECOVERY_JOURNAL_READ_FAILED: {e}"))?
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let encoded = serde_json::to_string(entry)
+            .map_err(|e| format!("RECOVERY_JOURNAL_ENCODE_FAILED: {e}"))?;
+        lines.push(encoded);
+
+        // Identify resolved quarantine paths so ONLY completed historical entries are compacted.
+        // Unresolved QUARANTINED entries (and any corrupt lines) are NEVER evicted.
+        let mut resolved_keys: BTreeSet<String> = BTreeSet::new();
+        for l in &lines {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
+                let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                if matches!(st, "PURGED" | "ROLLED_BACK" | "COMMITTED" | "RECOVERED") {
+                    if let Some(qp) = v.get("quarantine_path").and_then(|s| s.as_str()) {
+                        resolved_keys.insert(qp.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut unresolved_lines: Vec<String> = Vec::new();
+        let mut completed_lines: Vec<String> = Vec::new();
+        for l in lines {
+            match serde_json::from_str::<serde_json::Value>(&l) {
+                Ok(v) => {
+                    let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                    let qp = v.get("quarantine_path").and_then(|s| s.as_str()).unwrap_or("");
+                    let is_unresolved = st == "QUARANTINED" && (qp.is_empty() || !resolved_keys.contains(qp));
+                    if is_unresolved {
+                        unresolved_lines.push(l);
+                    } else {
+                        completed_lines.push(l);
+                    }
+                }
+                Err(_) => {
+                    // Preserve corrupt lines fail-closed so recovery detects corruption rather than silently dropping
+                    unresolved_lines.push(l);
+                }
+            }
+        }
+
+        const MAX_COMPLETED_HISTORY: usize = 200;
+        if completed_lines.len() > MAX_COMPLETED_HISTORY {
+            completed_lines = completed_lines.split_off(completed_lines.len() - MAX_COMPLETED_HISTORY);
+        }
+
+        let mut final_lines = unresolved_lines;
+        final_lines.extend(completed_lines);
+
+        let tmp_path = qdir.join("recovery_journal.jsonl.tmp");
+        let payload = format!("{}\n", final_lines.join("\n"));
+        fs::write(&tmp_path, payload).map_err(|e| format!("RECOVERY_JOURNAL_WRITE_FAILED: {e}"))?;
+        if jpath.exists() {
+            let _ = fs::remove_file(&jpath);
+        }
+        fs::rename(&tmp_path, &jpath).map_err(|e| format!("RECOVERY_JOURNAL_COMMIT_FAILED: {e}"))?;
+        Ok(())
+    }
+
+    pub fn recover_pending_quarantine_transactions(&self) -> Result<Vec<String>, String> {
+        let jpath = self.vault_root.join("quarantine").join("recovery_journal.jsonl");
+        if !jpath.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&jpath)
+            .map_err(|e| format!("RECOVERY_JOURNAL_READ_FAILED: {e}"))?;
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        for (idx, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+                format!("CORRUPT_RECOVERY_JOURNAL at line {}: {e} (fail-closed: quarantined payloads preserved)", idx + 1)
+            })?;
+            entries.push(val);
+        }
+
+        let mut resolved: BTreeSet<String> = BTreeSet::new();
+        for v in &entries {
+            let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            if matches!(st, "PURGED" | "ROLLED_BACK" | "COMMITTED" | "RECOVERED") {
+                if let Some(qp) = v.get("quarantine_path").and_then(|s| s.as_str()) {
+                    resolved.insert(qp.to_string());
+                }
+            }
+        }
+
+        let mut recovered: Vec<String> = Vec::new();
+        for v in &entries {
+            let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            if st != "QUARANTINED" {
+                continue;
+            }
+            let qp = v.get("quarantine_path").and_then(|s| s.as_str()).unwrap_or("");
+            let orig = v.get("original_path").and_then(|s| s.as_str()).unwrap_or("");
+            if qp.is_empty() || resolved.contains(qp) {
+                continue;
+            }
+            let qpath = Path::new(qp);
+            let opath = Path::new(orig);
+            if qpath.exists() && !orig.is_empty() && !opath.exists() {
+                fs::rename(qpath, opath).map_err(|e| format!("QUARANTINE_RECOVERY_RENAME_FAILED: {e}"))?;
+                let _ = self.append_recovery_journal(&serde_json::json!({
+                    "ts_utc": current_time_rfc3339(),
+                    "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
+                    "state": "RECOVERED",
+                    "original_path": orig,
+                    "quarantine_path": qp,
+                }))?;
+                resolved.insert(qp.to_string());
+                recovered.push(orig.to_string());
+            }
+        }
+        Ok(recovered)
     }
 
     fn evaluate_tracked_project_references(canonical_id: &str, tracked_projects: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
@@ -2246,7 +2364,7 @@ impl ResourceLifecycleService {
             }
             fs::rename(&target, &quarantine_dir).map_err(|e| format!("QUARANTINE_FAILED: {e}"))?;
             quarantined = true;
-            self.append_recovery_journal(&serde_json::json!({
+            let _ = self.append_recovery_journal(&serde_json::json!({
                 "ts_utc": current_time_rfc3339(), "op": "apply_remove", "state": "QUARANTINED",
                 "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
                 "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(), "bytes": sz,
@@ -2264,7 +2382,7 @@ impl ResourceLifecycleService {
         if let Err(err) = commit_res {
             if quarantined && quarantine_dir.exists() {
                 let ok = fs::rename(&quarantine_dir, &target).is_ok();
-                self.append_recovery_journal(&serde_json::json!({
+                let _ = self.append_recovery_journal(&serde_json::json!({
                     "ts_utc": current_time_rfc3339(), "op": "apply_remove",
                     "state": if ok { "ROLLED_BACK" } else { "ROLLBACK_FAILED" },
                     "plan_id": plan.plan_id, "canonical_id": plan.canonical_id, "error": err,
@@ -2274,7 +2392,7 @@ impl ResourceLifecycleService {
         }
         if quarantined && quarantine_dir.exists() {
             let _ = fs::remove_dir_all(&quarantine_dir);
-            self.append_recovery_journal(&serde_json::json!({
+            let _ = self.append_recovery_journal(&serde_json::json!({
                 "ts_utc": current_time_rfc3339(), "op": "apply_remove", "state": "COMMITTED_PURGED",
                 "plan_id": plan.plan_id, "canonical_id": plan.canonical_id, "reclaimed_bytes": reclaimed,
             }));
@@ -2945,5 +3063,63 @@ mod tests {
         let err = verify_final_installed_executable(&missing, "python").unwrap_err();
         assert!(err.contains("FINAL_INSTALL_VERIFICATION_FAILED"));
         let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_l02_recovery_journal_never_evicts_unresolved_transactions() {
+        let dir_path = std::env::temp_dir().join(format!("ulvo_l02_test_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir_path).unwrap();
+        let svc = ResourceLifecycleService::new(dir_path.clone());
+        let q1 = dir_path.join("quarantine").join("unresolved_1");
+        let orig1 = dir_path.join("runtimes").join("py_orig_1");
+        fs::create_dir_all(&q1).unwrap();
+        fs::create_dir_all(orig1.parent().unwrap()).unwrap();
+        fs::write(q1.join("marker.txt"), "keep-me").unwrap();
+
+        // 1 unresolved transaction followed by 205 completed transactions
+        svc.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-19T00:00:00Z", "op": "replace_installation", "state": "QUARANTINED",
+            "original_path": orig1.to_string_lossy(), "quarantine_path": q1.to_string_lossy(),
+        })).unwrap();
+        for i in 0..205 {
+            let qp = format!("done_q_{i}");
+            svc.append_recovery_journal(&serde_json::json!({
+                "ts_utc": "2026-12-19T00:01:00Z", "op": "apply_remove", "state": "PURGED",
+                "quarantine_path": qp,
+            })).unwrap();
+        }
+        let jtxt = fs::read_to_string(dir_path.join("quarantine").join("recovery_journal.jsonl")).unwrap();
+        assert!(jtxt.contains("unresolved_1"), "Unresolved transaction MUST NOT be evicted by 200-entry compaction");
+
+        // Recovery restores original_path and is idempotent on repeat
+        let rec1 = svc.recover_pending_quarantine_transactions().unwrap();
+        assert_eq!(rec1.len(), 1);
+        assert!(orig1.join("marker.txt").exists());
+        let rec2 = svc.recover_pending_quarantine_transactions().unwrap();
+        assert!(rec2.is_empty(), "Repeated recovery must be idempotent");
+    }
+
+    #[test]
+    fn test_l02_recovery_journal_preserves_over_200_unresolved_and_corrupt_fails_closed() {
+        let dir_path = std::env::temp_dir().join(format!("ulvo_l02_test_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir_path).unwrap();
+        let svc = ResourceLifecycleService::new(dir_path.clone());
+        for i in 0..210 {
+            svc.append_recovery_journal(&serde_json::json!({
+                "ts_utc": "2026-12-19T00:00:00Z", "op": "apply_remove", "state": "QUARANTINED",
+                "quarantine_path": format!("unres_{i}"),
+            })).unwrap();
+        }
+        let jpath = dir_path.join("quarantine").join("recovery_journal.jsonl");
+        let lines: Vec<String> = fs::read_to_string(&jpath).unwrap().lines().map(|s| s.to_string()).collect();
+        assert_eq!(lines.len(), 210, "All 210 unresolved transactions must remain durable");
+
+        // Corrupt journal must fail closed without deleting quarantined payloads
+        let q_safe = dir_path.join("quarantine").join("keep_safe");
+        fs::create_dir_all(&q_safe).unwrap();
+        fs::write(&jpath, "{not-valid-json\n").unwrap();
+        let err = svc.recover_pending_quarantine_transactions().unwrap_err();
+        assert!(err.contains("CORRUPT_RECOVERY_JOURNAL"));
+        assert!(q_safe.exists(), "Corrupt journal must never delete quarantined payloads");
     }
 }
