@@ -1,0 +1,24 @@
+{
+  "version": "1.6.5",
+  "description": "ULVO - Unified Local Vault and Orchestrator for isolated local runtimes and toolchains",
+  "homepage": "https://github.com/Voidwalker-AT/ULVO",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Voidwalker-AT/ULVO/releases/download/v1.6.5/ulvo-1.6.5-x86_64-pc-windows-gnu.zip",
+      "hash": "PENDING_RELEASE_ARTIFACT_SHA256"
+    }
+  },
+  "bin": [
+    "ulvo.exe",
+    "ulvo-agent.exe"
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/Voidwalker-AT/ULVO/releases/download/v$version/ulvo-$version-x86_64-pc-windows-gnu.zip"
+      }
+    }
+  }
+}

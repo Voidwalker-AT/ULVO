@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: VoidwalkerAT.ULVO
+PackageVersion: 1.6.5
+PackageLocale: en-US
+Publisher: Voidwalker-AT
+PublisherUrl: https://github.com/Voidwalker-AT
+PackageName: ULVO
+PackageUrl: https://github.com/Voidwalker-AT/ULVO
+License: MIT
+ShortDescription: Unified Local Vault and Orchestrator for isolated local runtimes and toolchains.
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

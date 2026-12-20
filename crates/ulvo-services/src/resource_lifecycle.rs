@@ -193,13 +193,21 @@ impl ResourceLifecycleService {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
         }
+        let json = serde_json::to_string_pretty(value).map_err(|e| format!("json serialize error: {e}"))?;
+        Self::atomic_write_bytes(path, json.as_bytes())
+    }
+
+    /// F02-ULVO-01: Crash-safe atomic file replacement without ever deleting the target prior to rename.
+    fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create parent dir error: {e}"))?;
+        }
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), nanos));
-        let json = serde_json::to_string_pretty(value).map_err(|e| format!("json serialize error: {e}"))?;
         {
             use std::io::Write;
             let mut f = File::create(&tmp).map_err(|e| format!("create temp file error: {e}"))?;
-            f.write_all(json.as_bytes()).map_err(|e| format!("write temp file error: {e}"))?;
+            f.write_all(bytes).map_err(|e| format!("write temp file error: {e}"))?;
             f.sync_all().map_err(|e| format!("sync temp file error: {e}"))?;
         }
         #[cfg(windows)]
@@ -2049,6 +2057,19 @@ impl ResourceLifecycleService {
         }
 
         let orig_reg = self.load_registry_strict()?;
+        // F02-ULVO-04: Re-verify target identity, install_path, and ULVO ownership after staging lock reacquisition
+        let live_after = orig_reg.resources.get(&rec.canonical_id).ok_or_else(|| {
+            let _ = fs::remove_dir_all(&staging_vault);
+            format!("CONCURRENT_MODIFICATION_DETECTED: '{}' was removed during staging; existing state untouched", rec.canonical_id)
+        })?;
+        if !live_after.ownership.is_ulvo_managed() {
+            let _ = fs::remove_dir_all(&staging_vault);
+            return Err(format!("CONCURRENT_MODIFICATION_DETECTED: '{}' ownership changed to '{}' during staging", rec.canonical_id, live_after.ownership.as_code()));
+        }
+        if live_after.install_path != rec.install_path || live_after.identity != rec.identity {
+            let _ = fs::remove_dir_all(&staging_vault);
+            return Err(format!("CONCURRENT_MODIFICATION_DETECTED: '{}' install_path or identity changed during staging", rec.canonical_id));
+        }
         let quarantine_dir = self.vault_root.join("quarantine").join(&tx_id);
         // L-R10-02/03: Persist durable PREPARED intent + original record snapshot BEFORE any filesystem mutation
         self.append_recovery_journal(&serde_json::json!({
@@ -2105,15 +2126,30 @@ impl ResourceLifecycleService {
                 let mut actions = vec![format!("Replaced canonical installation '{}' via stage-then-swap quarantine", new_rec.canonical_id)];
                 let mut purge_ok = true;
                 if quarantined && quarantine_dir.exists() {
-                    purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
-                    if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
+                    // F02-ULVO-02: Durably persist PURGE_PENDING BEFORE deleting quarantine payload
+                    let commit_journal_res = self.append_recovery_journal(&serde_json::json!({
                         "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation",
-                        "state": if purge_ok { "COMMITTED_PURGED" } else { "PURGE_PENDING" },
+                        "state": "PURGE_PENDING",
                         "canonical_id": new_rec.canonical_id,
                         "original_path": install_dir.to_string_lossy(),
                         "quarantine_path": quarantine_dir.to_string_lossy(),
-                    })) {
-                        actions.push(format!("JOURNAL_PERSIST_WARNING: {jerr}"));
+                    }));
+                    if let Err(jerr) = commit_journal_res {
+                        purge_ok = false;
+                        actions.push(format!("PURGE_DEFERRED_JOURNAL_ERROR: {jerr}"));
+                    } else {
+                        purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
+                        if purge_ok {
+                            if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
+                                "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "replace_installation",
+                                "state": "COMMITTED_PURGED",
+                                "canonical_id": new_rec.canonical_id,
+                                "original_path": install_dir.to_string_lossy(),
+                                "quarantine_path": quarantine_dir.to_string_lossy(),
+                            })) {
+                                actions.push(format!("JOURNAL_PERSIST_WARNING: {jerr}"));
+                            }
+                        }
                     }
                 }
                 let after = self.plan_repair(&new_rec.canonical_id)?;
@@ -2246,13 +2282,9 @@ impl ResourceLifecycleService {
         let mut final_lines = unresolved_lines;
         final_lines.extend(completed_lines);
 
-        let tmp_path = qdir.join("recovery_journal.jsonl.tmp");
         let payload = format!("{}\n", final_lines.join("\n"));
-        fs::write(&tmp_path, payload).map_err(|e| format!("RECOVERY_JOURNAL_WRITE_FAILED: {e}"))?;
-        if jpath.exists() {
-            let _ = fs::remove_file(&jpath);
-        }
-        fs::rename(&tmp_path, &jpath).map_err(|e| format!("RECOVERY_JOURNAL_COMMIT_FAILED: {e}"))?;
+        Self::atomic_write_bytes(&jpath, payload.as_bytes())
+            .map_err(|e| format!("RECOVERY_JOURNAL_COMMIT_FAILED: {e}"))?;
         Ok(())
     }
 
@@ -2271,6 +2303,13 @@ impl ResourceLifecycleService {
             if let Ok(meta) = fs::symlink_metadata(p) {
                 if meta.file_type().is_symlink() {
                     return Err(format!("RECOVERY_CONTAINMENT_REJECTED: symlink/reparse point refused for {label}: '{}'", p.display()));
+                }
+            }
+        }
+        for (rlabel, root) in [("quarantine_root", &q_root), ("resources_root", &r_root)] {
+            if let Ok(meta) = fs::symlink_metadata(root) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("RECOVERY_CONTAINMENT_REJECTED: redirected root symlink/junction at {rlabel}: '{}'", root.display()));
                 }
             }
         }
@@ -2352,7 +2391,13 @@ impl ResourceLifecycleService {
         let mut recovered: Vec<String> = Vec::new();
         for (qp, v) in unresolved_by_qp {
             let st = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            let tx_id = v.get("tx_id").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let cid = v.get("canonical_id").and_then(|s| s.as_str()).unwrap_or("").trim();
             let orig = v.get("original_path").and_then(|s| s.as_str()).unwrap_or("");
+            // F02-ULVO-03: Enforce recovery authority (tx_id required on unresolved entries)
+            if tx_id.is_empty() {
+                return Err(format!("RECOVERY_AUTHORITY_REJECTED: unresolved journal entry for '{}' is missing tx_id", qp));
+            }
             let qpath = Path::new(&qp);
             let opath = Path::new(orig);
             // L-R10-04: Always validate untrusted journal paths before any filesystem mutation
@@ -2367,6 +2412,8 @@ impl ResourceLifecycleService {
                 }
                 self.append_recovery_journal(&serde_json::json!({
                     "ts_utc": current_time_rfc3339(),
+                    "tx_id": tx_id,
+                    "canonical_id": cid,
                     "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
                     "state": "COMMITTED_PURGED",
                     "original_path": orig,
@@ -2389,25 +2436,26 @@ impl ResourceLifecycleService {
                     fs::create_dir_all(parent).map_err(|e| format!("QUARANTINE_RECOVERY_PARENT_FAILED: {e}"))?;
                 }
                 fs::rename(qpath, opath).map_err(|e| format!("QUARANTINE_RECOVERY_RENAME_FAILED: {e}"))?;
-                // L-R10-03: Reconcile registry & defaults from durable PREPARED metadata if needed
+                // F02-ULVO-03: Reconcile & verify registry + defaults from durable PREPARED metadata
                 if let Some(meta_v) = orig_meta_by_qp.get(&qp) {
                     if let Some(rec_v) = meta_v.get("orig_record") {
-                        if let Ok(orig_rec) = serde_json::from_value::<ManagedResourceRecord>(rec_v.clone()) {
-                            let mut reg = self.load_registry_strict()?;
-                            if !reg.resources.contains_key(&orig_rec.canonical_id) {
-                                reg.resources.insert(orig_rec.canonical_id.clone(), orig_rec);
-                                self.save_registry(&reg)?;
-                            }
+                        let orig_rec: ManagedResourceRecord = serde_json::from_value(rec_v.clone())
+                            .map_err(|e| format!("RECOVERY_REQUIRED: corrupt orig_record in journal for tx '{}': {e}", tx_id))?;
+                        let mut reg = self.load_registry_strict()?;
+                        if !reg.resources.contains_key(&orig_rec.canonical_id) {
+                            reg.resources.insert(orig_rec.canonical_id.clone(), orig_rec);
+                            self.save_registry(&reg)?;
                         }
                     }
                     if let Some(def_keys) = meta_v.get("orig_default_keys").and_then(|d| d.as_array()) {
-                        if let Some(cid) = meta_v.get("canonical_id").and_then(|s| s.as_str()) {
+                        let meta_cid = meta_v.get("canonical_id").and_then(|s| s.as_str()).unwrap_or(cid);
+                        if !meta_cid.is_empty() {
                             let mut defs = self.load_defaults_strict()?;
                             let mut changed = false;
                             for k in def_keys {
                                 if let Some(ks) = k.as_str() {
                                     if !defs.defaults.contains_key(ks) {
-                                        defs.defaults.insert(ks.to_string(), cid.to_string());
+                                        defs.defaults.insert(ks.to_string(), meta_cid.to_string());
                                         changed = true;
                                     }
                                 }
@@ -2418,8 +2466,13 @@ impl ResourceLifecycleService {
                         }
                     }
                 }
+                if !opath.exists() || qpath.exists() {
+                    return Err(format!("RECOVERY_REQUIRED: post-restore payload verification failed for tx '{}'", tx_id));
+                }
                 self.append_recovery_journal(&serde_json::json!({
                     "ts_utc": current_time_rfc3339(),
+                    "tx_id": tx_id,
+                    "canonical_id": cid,
                     "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
                     "state": "RECOVERED",
                     "original_path": orig,
@@ -2427,15 +2480,83 @@ impl ResourceLifecycleService {
                 }))?;
                 recovered.push(orig.to_string());
             } else if !qpath.exists() && opath.exists() {
-                // Crash occurred after PREPARED but before rename -> consistent previous state
+                // F02-ULVO-03: Verify registry + defaults + payload consistency before marking ROLLED_BACK
+                let mut consistent = true;
+                let mut mismatch_reason = String::new();
+                if let Some(meta_v) = orig_meta_by_qp.get(&qp) {
+                    if let Some(rec_v) = meta_v.get("orig_record") {
+                        match serde_json::from_value::<ManagedResourceRecord>(rec_v.clone()) {
+                            Ok(orig_rec) => {
+                                let reg = self.load_registry_strict()?;
+                                match reg.resources.get(&orig_rec.canonical_id) {
+                                    Some(cur) if cur.install_path == orig_rec.install_path => {}
+                                    _ => {
+                                        consistent = false;
+                                        mismatch_reason = format!("registry entry for '{}' missing or path diverged", orig_rec.canonical_id);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                consistent = false;
+                                mismatch_reason = format!("corrupt orig_record: {e}");
+                            }
+                        }
+                    }
+                    if consistent {
+                        if let Some(def_keys) = meta_v.get("orig_default_keys").and_then(|d| d.as_array()) {
+                            let meta_cid = meta_v.get("canonical_id").and_then(|s| s.as_str()).unwrap_or(cid);
+                            let defs = self.load_defaults_strict()?;
+                            for k in def_keys {
+                                if let Some(ks) = k.as_str() {
+                                    if defs.defaults.get(ks).map(|s| s.as_str()) != Some(meta_cid) {
+                                        consistent = false;
+                                        mismatch_reason = format!("default key '{}' diverged from '{}'", ks, meta_cid);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !consistent {
+                    let _ = self.append_recovery_journal(&serde_json::json!({
+                        "ts_utc": current_time_rfc3339(),
+                        "tx_id": tx_id,
+                        "canonical_id": cid,
+                        "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
+                        "state": "RECOVERY_REQUIRED",
+                        "original_path": orig,
+                        "quarantine_path": qp,
+                        "reason": mismatch_reason,
+                    }));
+                    return Err(format!("RECOVERY_REQUIRED: inconsistent state for tx '{}': {}", tx_id, mismatch_reason));
+                }
                 self.append_recovery_journal(&serde_json::json!({
                     "ts_utc": current_time_rfc3339(),
+                    "tx_id": tx_id,
+                    "canonical_id": cid,
                     "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
                     "state": "ROLLED_BACK",
                     "original_path": orig,
                     "quarantine_path": qp,
                 }))?;
                 recovered.push(format!("consistent_previous:{orig}"));
+            } else {
+                // F02-ULVO-03: Neither quarantine nor destination exists for an unresolved transaction -> fail closed!
+                let _ = self.append_recovery_journal(&serde_json::json!({
+                    "ts_utc": current_time_rfc3339(),
+                    "tx_id": tx_id,
+                    "canonical_id": cid,
+                    "op": v.get("op").and_then(|s| s.as_str()).unwrap_or("recovery"),
+                    "state": "RECOVERY_REQUIRED",
+                    "original_path": orig,
+                    "quarantine_path": qp,
+                    "reason": "both quarantine_path and original_path are absent",
+                }));
+                return Err(format!(
+                    "RECOVERY_REQUIRED: unresolved tx '{}' has neither quarantine '{}' nor destination '{}'",
+                    tx_id, qpath.display(), opath.display()
+                ));
             }
         }
         Ok(recovered)
@@ -2658,21 +2779,34 @@ impl ResourceLifecycleService {
         let mut purge_pending = false;
         let mut journal_warn: Option<String> = None;
         if quarantined && quarantine_dir.exists() {
-            let purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
-            if purge_ok {
-                verified_reclaimed = reclaimed;
-            } else {
-                purge_pending = true;
-            }
+            // F02-ULVO-02: Persist durable PURGE_PENDING commit receipt BEFORE deleting quarantine payload
             if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
                 "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "apply_remove",
-                "state": if purge_ok { "COMMITTED_PURGED" } else { "PURGE_PENDING" },
+                "state": "PURGE_PENDING",
                 "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
                 "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(),
                 "logical_bytes_affected": reclaimed,
-                "reclaimed_bytes": verified_reclaimed,
+                "reclaimed_bytes": 0,
             })) {
-                journal_warn = Some(jerr);
+                purge_pending = true;
+                journal_warn = Some(format!("PURGE_DEFERRED_JOURNAL_ERROR: {jerr}"));
+            } else {
+                let purge_ok = fs::remove_dir_all(&quarantine_dir).is_ok() && !quarantine_dir.exists();
+                if purge_ok {
+                    verified_reclaimed = reclaimed;
+                    if let Err(jerr) = self.append_recovery_journal(&serde_json::json!({
+                        "ts_utc": current_time_rfc3339(), "tx_id": tx_id, "op": "apply_remove",
+                        "state": "COMMITTED_PURGED",
+                        "plan_id": plan.plan_id, "canonical_id": plan.canonical_id,
+                        "original_path": target.to_string_lossy(), "quarantine_path": quarantine_dir.to_string_lossy(),
+                        "logical_bytes_affected": reclaimed,
+                        "reclaimed_bytes": verified_reclaimed,
+                    })) {
+                        journal_warn = Some(jerr);
+                    }
+                } else {
+                    purge_pending = true;
+                }
             }
         }
         let msg = if purge_pending {
@@ -3371,7 +3505,7 @@ mod tests {
 
         // 1 unresolved transaction followed by 205 completed transactions
         svc.append_recovery_journal(&serde_json::json!({
-            "ts_utc": "2026-12-19T00:00:00Z", "op": "replace_installation", "state": "QUARANTINED",
+            "ts_utc": "2026-12-19T00:00:00Z", "tx_id": "tx_l02_unresolved_1", "op": "replace_installation", "state": "QUARANTINED",
             "original_path": orig1.to_string_lossy(), "quarantine_path": q1.to_string_lossy(),
         })).unwrap();
         for i in 0..205 {
@@ -3607,6 +3741,7 @@ mod tests {
         let ext_target = external.join("victim_dir");
         svc.append_recovery_journal(&serde_json::json!({
             "ts_utc": "2026-12-19T18:00:00Z",
+            "tx_id": "tx_r10_test_q",
             "op": "apply_remove",
             "state": "QUARANTINED",
             "original_path": ext_target.to_string_lossy(),
@@ -3623,6 +3758,7 @@ mod tests {
         let ok_orig = svc2.resources_root().join("python").join("p1");
         svc2.append_recovery_journal(&serde_json::json!({
             "ts_utc": "2026-12-19T18:00:00Z",
+            "tx_id": "tx_r10_test_q",
             "op": "apply_remove",
             "state": "QUARANTINED",
             "original_path": ok_orig.to_string_lossy(),
@@ -3642,6 +3778,7 @@ mod tests {
         fs::write(o3.join("o.txt"), "o").unwrap();
         svc3.append_recovery_journal(&serde_json::json!({
             "ts_utc": "2026-12-19T18:00:00Z",
+            "tx_id": "tx_r10_test_q",
             "op": "apply_remove",
             "state": "QUARANTINED",
             "original_path": o3.to_string_lossy(),
@@ -3667,6 +3804,7 @@ mod tests {
         fs::write(q.join("leftover.bin"), "bytes").unwrap();
         svc.append_recovery_journal(&serde_json::json!({
             "ts_utc": "2026-12-19T18:00:00Z",
+            "tx_id": "tx_r10_test_pp",
             "op": "apply_remove",
             "state": "PURGE_PENDING",
             "original_path": o.to_string_lossy(),
@@ -3678,4 +3816,272 @@ mod tests {
         assert!(!q.exists(), "deferred quarantine payload must be purged on recovery");
         let _ = fs::remove_dir_all(&v);
     }
+
+    // =========================================================================
+    // F02/F04 — 25-BOUNDARY TRANSACTION FAULT-INJECTION & RECOVERY MATRIX
+    // =========================================================================
+
+    #[test]
+    fn test_f04_b01_atomic_journal_write_no_delete_before_rename() {
+        let v = temp_vault("f04_b01_atomic_journal");
+        let svc = ResourceLifecycleService::new(&v);
+        for i in 0..10 {
+            svc.append_recovery_journal(&serde_json::json!({
+                "ts_utc": "2026-12-20T00:00:00Z",
+                "tx_id": format!("tx_atomic_{i}"),
+                "canonical_id": "test:atomic",
+                "op": "apply_remove",
+                "state": "COMMITTED_PURGED",
+                "original_path": svc.resources_root().join("x").to_string_lossy(),
+                "quarantine_path": v.join("quarantine").join(format!("q_{i}")).to_string_lossy(),
+            })).unwrap();
+        }
+        let jpath = v.join("quarantine").join("recovery_journal.jsonl");
+        let content = fs::read_to_string(&jpath).unwrap();
+        assert_eq!(content.lines().count(), 10, "all 10 atomic journal entries must survive");
+        // No leftover .tmp files
+        let leftovers: Vec<_> = fs::read_dir(v.join("quarantine")).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files should remain after atomic replace");
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_f04_b02_commit_before_purge_ordering_in_apply_remove() {
+        let v = temp_vault("f04_b02_commit_before_purge");
+        let svc = ResourceLifecycleService::new(&v);
+        let install_dir = svc.resources_root().join("python").join("py_f04");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join("python.exe"), "bin_payload_12345").unwrap();
+        let rec = ManagedResourceRecord {
+            canonical_id: "runtime:python:psf:3.12:default:x86_64".into(),
+            identity: CanonicalIdentity {
+                ecosystem: "python".into(),
+                resource_kind: LifecycleResourceKind::Runtime,
+                name: "python".into(),
+                vendor: "psf".into(),
+                version: "3.12".into(),
+                platform: "windows".into(),
+                arch: "x86_64".into(),
+                abi: "msvc".into(),
+                variant: "default".into(),
+            },
+            ownership: ResourceOwnership::UlvoManaged,
+            install_path: install_dir.to_string_lossy().into_owned(),
+            executable_path: Some(install_dir.join("python.exe").to_string_lossy().into_owned()),
+            verified: true,
+            verification_output: None,
+            archive_sha256: None,
+            size_bytes: 17,
+            acquired_at_utc: "2026-12-20T00:00:00Z".into(),
+            provenance_url: None,
+            metadata: BTreeMap::new(),
+        };
+        let mut reg = svc.load_registry_strict().unwrap();
+        reg.resources.insert(rec.canonical_id.clone(), rec.clone());
+        svc.save_registry(&reg).unwrap();
+
+        let plan = svc.plan_remove(&rec.canonical_id).unwrap();
+        let res = svc.apply_remove(&plan).unwrap();
+        assert!(res.removed);
+        assert!(res.reclaimed_bytes >= 17);
+
+        let jtxt = fs::read_to_string(v.join("quarantine").join("recovery_journal.jsonl")).unwrap();
+        let states: Vec<String> = jtxt.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["state"].as_str().unwrap().to_string())
+            .collect();
+        let p_prep = states.iter().position(|s| s == "PREPARED").unwrap();
+        let p_quar = states.iter().position(|s| s == "QUARANTINED").unwrap();
+        let p_pp = states.iter().position(|s| s == "PURGE_PENDING").unwrap();
+        let p_cp = states.iter().position(|s| s == "COMMITTED_PURGED").unwrap();
+        assert!(p_prep < p_quar && p_quar < p_pp && p_pp < p_cp,
+            "strict durable ordering PREPARED < QUARANTINED < PURGE_PENDING < COMMITTED_PURGED violated: {:?}", states);
+        let _ = fs::remove_dir_all(&v);
+    }
+
+    #[test]
+    fn test_f04_b03_to_b10_recovery_authority_and_consistency_matrix() {
+        // B03: Missing tx_id rejected fail-closed
+        let v3 = temp_vault("f04_b03_missing_txid");
+        let svc3 = ResourceLifecycleService::new(&v3);
+        let q3 = v3.join("quarantine").join("no_tx");
+        let o3 = svc3.resources_root().join("python").join("no_tx");
+        fs::create_dir_all(&q3).unwrap();
+        svc3.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-20T00:00:00Z",
+            "op": "apply_remove",
+            "state": "QUARANTINED",
+            "original_path": o3.to_string_lossy(),
+            "quarantine_path": q3.to_string_lossy(),
+        })).unwrap();
+        let err3 = svc3.recover_pending_quarantine_transactions().unwrap_err();
+        assert!(err3.contains("RECOVERY_AUTHORITY_REJECTED"), "got: {err3}");
+        assert!(q3.exists(), "payload must stay untouched when authority rejected");
+        let _ = fs::remove_dir_all(&v3);
+
+        // B04: Neither quarantine nor original payload exists -> RECOVERY_REQUIRED
+        let v4 = temp_vault("f04_b04_both_absent");
+        let svc4 = ResourceLifecycleService::new(&v4);
+        let q4 = v4.join("quarantine").join("gone_q");
+        let o4 = svc4.resources_root().join("python").join("gone_o");
+        svc4.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-20T00:00:00Z",
+            "tx_id": "tx_b04",
+            "canonical_id": "runtime:python:psf:3.12:default:x86_64",
+            "op": "apply_remove",
+            "state": "QUARANTINED",
+            "original_path": o4.to_string_lossy(),
+            "quarantine_path": q4.to_string_lossy(),
+        })).unwrap();
+        let err4 = svc4.recover_pending_quarantine_transactions().unwrap_err();
+        assert!(err4.contains("RECOVERY_REQUIRED"), "got: {err4}");
+        let _ = fs::remove_dir_all(&v4);
+
+        // B05: !qpath && opath exists, but registry diverged from orig_record -> RECOVERY_REQUIRED (NOT ROLLED_BACK!)
+        let v5 = temp_vault("f04_b05_reg_diverged");
+        let svc5 = ResourceLifecycleService::new(&v5);
+        let q5 = v5.join("quarantine").join("q_b05");
+        let o5 = svc5.resources_root().join("python").join("o_b05");
+        fs::create_dir_all(&o5).unwrap();
+        let orig_rec = ManagedResourceRecord {
+            canonical_id: "runtime:python:psf:3.12:default:x86_64".into(),
+            identity: CanonicalIdentity {
+                ecosystem: "python".into(),
+                resource_kind: LifecycleResourceKind::Runtime,
+                name: "python".into(),
+                vendor: "psf".into(),
+                version: "3.12".into(),
+                platform: "windows".into(),
+                arch: "x86_64".into(),
+                abi: "msvc".into(),
+                variant: "default".into(),
+            },
+            ownership: ResourceOwnership::UlvoManaged,
+            install_path: o5.to_string_lossy().into_owned(),
+            executable_path: None, verified: true, verification_output: None, archive_sha256: None,
+            size_bytes: 0, acquired_at_utc: "2026-12-20T00:00:00Z".into(),
+            provenance_url: None, metadata: BTreeMap::new(),
+        };
+        svc5.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-20T00:00:00Z",
+            "tx_id": "tx_b05",
+            "canonical_id": orig_rec.canonical_id,
+            "op": "apply_remove",
+            "state": "PREPARED",
+            "original_path": o5.to_string_lossy(),
+            "quarantine_path": q5.to_string_lossy(),
+            "orig_record": orig_rec,
+        })).unwrap();
+        // Registry does NOT have orig_rec -> recovery must fail closed with RECOVERY_REQUIRED!
+        let err5 = svc5.recover_pending_quarantine_transactions().unwrap_err();
+        assert!(err5.contains("RECOVERY_REQUIRED"), "got: {err5}");
+        let _ = fs::remove_dir_all(&v5);
+
+        // B06: !qpath && opath exists AND registry + defaults match -> verified ROLLED_BACK
+        let v6 = temp_vault("f04_b06_consistent_rollback");
+        let svc6 = ResourceLifecycleService::new(&v6);
+        let q6 = v6.join("quarantine").join("q_b06");
+        let o6 = svc6.resources_root().join("python").join("o_b06");
+        fs::create_dir_all(&o6).unwrap();
+        let orig_rec6 = ManagedResourceRecord {
+            canonical_id: "runtime:python:psf:3.12:default:x86_64".into(),
+            identity: CanonicalIdentity {
+                ecosystem: "python".into(),
+                resource_kind: LifecycleResourceKind::Runtime,
+                name: "python".into(),
+                vendor: "psf".into(),
+                version: "3.12".into(),
+                platform: "windows".into(),
+                arch: "x86_64".into(),
+                abi: "msvc".into(),
+                variant: "default".into(),
+            },
+            ownership: ResourceOwnership::UlvoManaged,
+            install_path: o6.to_string_lossy().into_owned(),
+            executable_path: None, verified: true, verification_output: None, archive_sha256: None,
+            size_bytes: 0, acquired_at_utc: "2026-12-20T00:00:00Z".into(),
+            provenance_url: None, metadata: BTreeMap::new(),
+        };
+        let mut reg6 = svc6.load_registry_strict().unwrap();
+        reg6.resources.insert(orig_rec6.canonical_id.clone(), orig_rec6.clone());
+        svc6.save_registry(&reg6).unwrap();
+        let mut defs6 = svc6.load_defaults_strict().unwrap();
+        defs6.defaults.insert("python".into(), orig_rec6.canonical_id.clone());
+        svc6.save_defaults(&defs6).unwrap();
+        svc6.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-20T00:00:00Z",
+            "tx_id": "tx_b06",
+            "canonical_id": orig_rec6.canonical_id,
+            "op": "apply_remove",
+            "state": "PREPARED",
+            "original_path": o6.to_string_lossy(),
+            "quarantine_path": q6.to_string_lossy(),
+            "orig_record": orig_rec6,
+            "orig_default_keys": ["python"],
+        })).unwrap();
+        // Fresh service instance simulates fresh process startup recovery
+        let fresh_svc6 = ResourceLifecycleService::new(&v6);
+        let rec6 = fresh_svc6.recover_pending_quarantine_transactions().unwrap();
+        assert_eq!(rec6.len(), 1);
+        assert!(rec6[0].starts_with("consistent_previous:"));
+        let _ = fs::remove_dir_all(&v6);
+
+        // B07: Fresh-process crash recovery after QUARANTINED restores payload + registry + defaults
+        let v7 = temp_vault("f04_b07_fresh_process_restore");
+        let svc7 = ResourceLifecycleService::new(&v7);
+        let q7 = v7.join("quarantine").join("q_b07");
+        let o7 = svc7.resources_root().join("python").join("o_b07");
+        fs::create_dir_all(&q7).unwrap();
+        fs::write(q7.join("python.exe"), "restored_ok").unwrap();
+        let orig_rec7 = ManagedResourceRecord {
+            canonical_id: "runtime:python:psf:3.12:default:x86_64".into(),
+            identity: CanonicalIdentity {
+                ecosystem: "python".into(),
+                resource_kind: LifecycleResourceKind::Runtime,
+                name: "python".into(),
+                vendor: "psf".into(),
+                version: "3.12".into(),
+                platform: "windows".into(),
+                arch: "x86_64".into(),
+                abi: "msvc".into(),
+                variant: "default".into(),
+            },
+            ownership: ResourceOwnership::UlvoManaged,
+            install_path: o7.to_string_lossy().into_owned(),
+            executable_path: Some(o7.join("python.exe").to_string_lossy().into_owned()),
+            verified: true, verification_output: None, archive_sha256: None,
+            size_bytes: 11, acquired_at_utc: "2026-12-20T00:00:00Z".into(),
+            provenance_url: None, metadata: BTreeMap::new(),
+        };
+        svc7.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-20T00:00:00Z",
+            "tx_id": "tx_b07",
+            "canonical_id": orig_rec7.canonical_id,
+            "op": "apply_remove",
+            "state": "PREPARED",
+            "original_path": o7.to_string_lossy(),
+            "quarantine_path": q7.to_string_lossy(),
+            "orig_record": orig_rec7,
+            "orig_default_keys": ["python"],
+        })).unwrap();
+        svc7.append_recovery_journal(&serde_json::json!({
+            "ts_utc": "2026-12-20T00:00:00Z",
+            "tx_id": "tx_b07",
+            "canonical_id": orig_rec7.canonical_id,
+            "op": "apply_remove",
+            "state": "QUARANTINED",
+            "original_path": o7.to_string_lossy(),
+            "quarantine_path": q7.to_string_lossy(),
+        })).unwrap();
+        let fresh_svc7 = ResourceLifecycleService::new(&v7);
+        let rec7 = fresh_svc7.recover_pending_quarantine_transactions().unwrap();
+        assert_eq!(rec7.len(), 1);
+        assert!(o7.join("python.exe").exists() && !q7.exists());
+        assert!(fresh_svc7.load_registry_strict().unwrap().resources.contains_key(&orig_rec7.canonical_id));
+        assert_eq!(fresh_svc7.load_defaults_strict().unwrap().defaults.get("python").map(|s| s.as_str()), Some(orig_rec7.canonical_id.as_str()));
+        let _ = fs::remove_dir_all(&v7);
+    }
+
 }

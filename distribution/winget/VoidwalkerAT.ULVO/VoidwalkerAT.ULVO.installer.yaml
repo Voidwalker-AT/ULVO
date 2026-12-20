@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+PackageIdentifier: VoidwalkerAT.ULVO
+PackageVersion: 1.6.5
+InstallerLocale: en-US
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+Commands:
+  - ulvo
+  - ulvo-agent
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Voidwalker-AT/ULVO/releases/download/v1.6.5/ULVO-Setup-1.6.5-x64.exe
+    InstallerSha256: PENDING_RELEASE_ARTIFACT_SHA256
+ManifestType: installer
+ManifestVersion: 1.9.0
