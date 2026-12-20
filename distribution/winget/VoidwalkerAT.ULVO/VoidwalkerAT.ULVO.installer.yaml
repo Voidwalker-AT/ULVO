@@ -11,6 +11,6 @@ Commands:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Voidwalker-AT/ULVO/releases/download/v1.6.5/ULVO-Setup-1.6.5-x64.exe
-    InstallerSha256: PENDING_RELEASE_ARTIFACT_SHA256
+    InstallerSha256: D93762461E9925EA6496ABE8DAFDAF7BB0A2924EAA12AC9D1150F3AA3870BE4D
 ManifestType: installer
 ManifestVersion: 1.9.0

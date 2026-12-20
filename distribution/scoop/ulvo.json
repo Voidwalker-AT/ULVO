@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/Voidwalker-AT/ULVO/releases/download/v1.6.5/ulvo-1.6.5-x86_64-pc-windows-gnu.zip",
-      "hash": "PENDING_RELEASE_ARTIFACT_SHA256"
+      "hash": "8e8091125516c3f77ea2f32f55cd8052ed257484d7e51d3cf8235e860c70ff73"
     }
   },
   "bin": [
