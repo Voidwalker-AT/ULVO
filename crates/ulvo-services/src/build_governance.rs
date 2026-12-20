@@ -521,7 +521,8 @@ mod tests {
 
     #[test]
     fn test_safe_clean_boundary_violation() {
-        let temp_dir = std::env::temp_dir().join("ulvo_test_boundary_guard");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("ulvo_test_boundary_guard_{}_{}", std::process::id(), nonce));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -542,7 +543,8 @@ mod tests {
 
     #[test]
     fn test_safe_clean_non_following() {
-        let temp_dir = std::env::temp_dir().join("ulvo_test_non_following");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("ulvo_test_non_following_{}_{}", std::process::id(), nonce));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -561,6 +563,33 @@ mod tests {
         assert!(bytes > 0);
         assert!(!debug.exists(), "debug directory should be cleaned");
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_l01_safe_clean_windows_junction_never_deletes_external_file() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("ulvo_l01_junction_{}_{}", std::process::id(), nonce));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let ext_dir = temp_dir.join("external_protected");
+        let target_boundary = temp_dir.join("target");
+        let debug_dir = target_boundary.join("debug");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&debug_dir).unwrap();
+        let ext_file = ext_dir.join("irreplaceable.txt");
+        std::fs::write(&ext_file, "must_survive_clean").unwrap();
+        let junc_path = debug_dir.join("ext_link");
+        let mk = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &junc_path.to_string_lossy(), &ext_dir.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink /J failed: {:?}", mk);
+
+        let res = BuildGovernanceService::safe_clean_path_non_following(&debug_dir, &target_boundary);
+        assert!(res.is_ok(), "safe_clean_path_non_following should safely unlink junction without following: {:?}", res);
+        assert!(ext_file.is_file(), "External file behind junction MUST remain intact");
+        assert_eq!(std::fs::read_to_string(&ext_file).unwrap(), "must_survive_clean");
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1,3 +1,5 @@
+<p align="left"><img src="docs/branding/ulvo-icon-128.png" alt="ULVO" width="72" height="72" /></p>
+
 # ULVO
 
 **Local-first runtime vault, execution isolation, session reuse, and plan-bound storage reclamation for developers and AI agents.**

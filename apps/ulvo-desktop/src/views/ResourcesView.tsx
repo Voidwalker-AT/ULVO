@@ -42,7 +42,11 @@ interface DistributionDescriptor {
 interface ResourceRemovePlan {
   plan_id: string;
   canonical_id: string;
+  target_path: string;
   ownership: string;
+  is_global_default: boolean;
+  active_leases: string[];
+  referencing_projects: string[];
   allowed: boolean;
   refusal_reasons: string[];
   reclaimable_bytes: number;
@@ -53,8 +57,10 @@ interface ResourceRemovePlan {
 interface ResourceRepairPlan {
   canonical_id: string;
   healthy: boolean;
-  issues: { code: string; message: string }[];
+  ownership?: string;
+  issues: Array<{ code: string; severity?: string; message: string }>;
   recommended_actions: string[];
+  [key: string]: unknown;
 }
 
 interface StorageGovernance {
